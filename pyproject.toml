@@ -45,6 +45,7 @@ dependencies = [
   "mcp>=1.0.0",
   "fastapi>=0.136.0",
   "uvicorn>=0.35.0",
+  "jsonschema>=4.23",
 ]
 
 [project.urls]
@@ -72,6 +73,7 @@ dev = [
     "pytest>=8.3.3",
     "pytest-md>=0.2.0",
     "pytest-emoji>=0.2.0",
+    "hypothesis>=6.100",
 ]
 docs = [
     "mkdocs>=1.6",
