@@ -44,9 +44,7 @@ class UIComponentSpec(BaseModel, Generic[T]):
     )
     data: T
     metadata: dict[str, Any] = Field(default_factory=dict)
-    created_at: datetime = Field(
-        default_factory=lambda: datetime.now(tz=UTC)
-    )
+    created_at: datetime = Field(default_factory=lambda: datetime.now(tz=UTC))
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
@@ -74,8 +72,11 @@ class UIDeltaEvent(BaseModel):
     operations, integer indices may appear in the path (e.g.
     ``"tasks.0.status"``). Frontend implementations apply the op
     against the previously-rendered component identified by
-    ``component_id``; an unknown id should be treated as a no-op (the
-    consumer can re-fetch via the snapshot endpoint to recover).
+    ``component_id``. A delta whose ``component_id`` is unknown, or whose
+    ``component_type`` differs from the rendered component's, means the
+    renderer is out of sync: it must refetch the snapshot rather than
+    guess. :func:`orqest.ui.view.apply_deltas` raises ``ValueError`` in
+    both cases; that is the reference form of this signal.
     """
 
     component_id: str

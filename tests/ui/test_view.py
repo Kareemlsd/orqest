@@ -259,3 +259,83 @@ def test_resolve_view_does_not_mutate_inputs():
 
 def test_resolve_path_dict_key_zero():
     assert resolve_path({"a": {"0": "x"}}, "a.0") == "x"
+
+
+# --- final fix wave (P2-R7) -------------------------------------------------
+
+
+def _stat(binding: str = "state.x") -> ViewNode:
+    return ViewNode(
+        id="t", component_type="stat_tile", data={"label": "L"}, bindings={"value": binding}
+    )
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_bound_value_degrades_to_placeholder(bad):
+    import json
+
+    from orqest.ui.view import diff_view
+
+    spec = _spec(_stat())
+    ctx = {"state": {"x": bad}}
+    rv = resolve_view(spec, default_registry(), ctx)
+    assert rv.blocks["t"]["component_type"] == "text"
+    assert rv.problems == ["data at node 't' is not strict JSON (NaN or infinity)"]
+    json.dumps(rv.tree, allow_nan=False)  # the tree is strict JSON
+    json.dumps(rv.blocks, allow_nan=False)
+    assert diff_view(rv, resolve_view(spec, default_registry(), ctx)) == []  # no spurious deltas
+    assert validate_view(spec, default_registry(), ctx) == []  # not a structural problem
+
+
+def test_unknown_keys_rejected():
+    from orqest.ui.view import Hints
+
+    with pytest.raises(ValidationError, match="props"):
+        ViewNode.model_validate({"id": "a", "component_type": "stat_tile", "props": {"label": "x"}})
+    with pytest.raises(ValidationError, match="colour"):
+        Hints.model_validate({"colour": "red"})
+    with pytest.raises(ValidationError, match="title"):
+        ViewSpec.model_validate(
+            {"name": "v", "title": "x", "root": {"id": "r", "component_type": "layout"}}
+        )
+
+
+def test_binding_key_must_be_a_data_field():
+    typo = ViewNode(
+        id="t", component_type="stat_tile", data={"label": "L"}, bindings={"valeu": "state.x"}
+    )
+    spec = _spec(typo)
+    expected = ["unknown binding field 'valeu' at node 't' (stat_tile data has no such field)"]
+    # Structural: reported even when the path does not resolve, and the node degrades.
+    assert validate_view(spec, default_registry(), {"state": {}}) == expected
+    rv = resolve_view(spec, default_registry(), {"state": {"x": 1}})
+    assert rv.blocks["t"]["component_type"] == "text" and rv.problems == expected
+
+
+def test_layout_may_not_bind_children():
+    with pytest.raises(ValidationError, match="must not bind 'children'"):
+        ViewNode(id="c", component_type="layout", bindings={"children": "state.when"})
+
+
+def _chain(depth: int) -> ViewNode:
+    node = ViewNode(id=f"n{depth - 1}", component_type="text", data={"content": "x"})
+    for i in range(depth - 2, -1, -1):
+        node = ViewNode(id=f"n{i}", component_type="layout", children=[node])
+    return node
+
+
+def test_view_depth_cap():
+    ViewSpec(name="v", root=_chain(16))
+    with pytest.raises(ValidationError, match="deeper than 16"):
+        ViewSpec(name="v", root=_chain(17))
+
+
+def test_view_node_count_cap():
+    def leaves(n):
+        return [
+            ViewNode(id=f"l{i}", component_type="text", data={"content": "x"}) for i in range(n)
+        ]
+
+    ViewSpec(name="v", root=ViewNode(id="root", component_type="layout", children=leaves(199)))
+    with pytest.raises(ValidationError, match="more than 200 nodes"):
+        ViewSpec(name="v", root=ViewNode(id="root", component_type="layout", children=leaves(200)))

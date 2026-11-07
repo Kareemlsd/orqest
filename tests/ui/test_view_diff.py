@@ -194,3 +194,27 @@ def test_apply_diff_reproduces_new_render(old_state, new_state):
         )
     else:
         assert apply_deltas(old.blocks, deltas) == new.blocks
+
+
+def test_block_id_set_change_requires_reinit():
+    def rv(*ids):
+        return ResolvedView(
+            name="v",
+            version=1,
+            tree={},
+            problems=[],
+            blocks={i: {"component_type": "t", "data": {"x": 1}, "metadata": {}} for i in ids},
+        )
+
+    assert diff_view(rv("a", "b"), rv("a")) is None
+    assert diff_view(rv("a"), rv("a", "b")) is None
+    assert diff_view(rv("a"), rv("b")) is None
+
+
+def test_apply_rejects_component_type_mismatch():
+    blocks = resolve_view(SPEC, REG, CTX).blocks
+    delta = UIDeltaEvent(
+        component_id="done", component_type="checklist", op="replace", path="value", value=1
+    )
+    with pytest.raises(ValueError, match="component_type"):
+        apply_deltas(blocks, [delta])

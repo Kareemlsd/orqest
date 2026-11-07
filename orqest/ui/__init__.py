@@ -112,6 +112,7 @@ from orqest.ui.view import (
     iter_nodes,
     resolve_path,
     resolve_view,
+    unresolved_bindings,
     validate_view,
 )
 
@@ -195,6 +196,7 @@ __all__ = [
     "iter_nodes",
     "resolve_path",
     "resolve_view",
+    "unresolved_bindings",
     "validate_view",
     "ui_delta_event_type",
     "ui_init_event_type",
