@@ -11,40 +11,49 @@ from orqest.assistants import AssistantRuntime, AssistantSpec, Contract, Contrac
 | Kind | Defined by | Runs |
 |------|-----------|------|
 | `code` | a handler object with `async def handle(message, ctx)`, bound with `register_code()` | one message at a time, FIFO per recipient (at most 20 per tick) |
-| `llm` | a serializable `AssistantSpec` passed to `create()` (needs an `AgentFactory`) | a batch of due messages per model run (at most 20); one message at a time while a retry is pending |
+| `llm` | a serializable `AssistantSpec` passed to `create()` (needs an `AgentFactory`) | a batch of due messages per model run (at most 20); one message at a time while a retry is *due* (an earlier failure whose backoff has elapsed) |
 
-Handlers live in memory, so re-register code assistants on every start; their state is persisted. An `AssistantSpec` carries the agent definition (`agent.output_schema` required, `agent.output_type` forbidden), a JSON-Schema `state_schema`, `initial_state`, `schedule` wakes and `allowed_contracts`. Specs are versioned: `redesign()` appends a new version, `rollback()` re-activates an earlier one, and history is append-only.
+Handlers live in memory, so re-register code assistants on every start; their state is persisted. Re-registering keeps the stored `state_schema` (a warning is logged if you pass a different one). An `AssistantSpec` carries the agent definition (`agent.output_schema` required, `agent.output_type` forbidden), a JSON-Schema `state_schema`, `initial_state`, `schedule` wakes and `allowed_contracts`. Specs are versioned: `redesign()` appends a new version, `rollback()` re-activates an earlier one, and history is append-only.
 
 ## Messages and state
 
 Handlers never write to the database directly. They use a `WakeContext`: `ctx.update_state(patch)` (RFC 7386 merge patch), `ctx.send(...)`, `ctx.reply(message, type, payload)` and `ctx.schedule_once(at, reason)`. These are *buffered* and applied by the runtime afterwards.
 
-Messages are delivered FIFO per recipient. Sending to a missing or retired address raises `UnknownRecipient`. Replies must be addressed to a registered assistant: an external sender such as `"user"` can send in via `rt.send`, but cannot receive a reply (the reply fails with `UnknownRecipient`).
+Messages are processed FIFO per recipient **among the messages that are due**. A message that failed waits out its retry backoff, and later messages to the same recipient are processed in the meantime, so a retried message can be overtaken.
+
+`rt.send()` to a missing or retired address raises `UnknownRecipient`. Inside a code handler, a `ctx.send()` or `ctx.reply()` to an address that is not a registered, non-retired assistant fails the **whole handled message** at commit time: its state change and every other buffered effect are discarded, and the message is retried and eventually dead-lettered, not just the reply. In particular, an external sender such as `"user"` can send in via `rt.send`, but a handler that replies to it fails. Register a code assistant (for example `"ui"`) as the address for user-originated messages.
 
 ## The transactional-outbox guarantee
 
-For each processed message, the new state, all outgoing messages, any scheduled wakes and the message's own completion are committed in **one SQLite transaction**. If the process crashes mid-handler, nothing is persisted; the message is returned to pending by `recover()` when the runtime next starts and is processed again. No state change is ever visible without its messages, and no message is delivered without its state change. This is pinned by the property test `tests/assistants/test_crash_safety.py`.
+For each processed message, the new state, all outgoing messages, any scheduled wakes and the message's own completion are committed in **one SQLite transaction**. If the process crashes mid-handler, nothing is persisted. When the runtime next starts, the message goes back to pending and is processed again, unless that crashed attempt was its last one (`max_attempts`), in which case it is dead-lettered (`last_error` says it crashed the runtime) so a message that always kills the process cannot loop forever. No state change is ever visible without its messages, and no message is delivered without its state change. This is pinned by the property test `tests/assistants/test_crash_safety.py`.
 
-Buffered handler data is validated before commit (JSON-serialisable, state is a dict, state matches its schema). Invalid data does not wedge the runtime: the message is retried with exponential backoff and, after `max_attempts`, dead-lettered, which emits an `assistant.message.dead` event on the `EventBus`. A `BaseException` from a handler (the crash path) propagates out of `tick()`, as do database errors from the runtime's own transactions (crash-early).
+The guarantee covers the database only. **Delivery is at-least-once**: a handler or an LLM tool may run more than once for the same message (after a crash, a timeout or a retried failure). Anything a handler does outside the `WakeContext`, such as calling an external API, can therefore happen more than once. Deduplicate such side effects by `message.id`.
+
+Buffered handler data is validated before commit (JSON-serialisable, state is a dict, state matches its schema). Invalid data does not wedge the runtime: the message is retried with exponential backoff and, after `max_attempts`, dead-lettered, which emits an `assistant.message.dead` event on the `EventBus`. Each handler call or model run is bounded by `run_timeout_s` (default 300 s; `None` disables it). A run that exceeds it fails with `TimeoutError` and goes through the same retry and dead-letter path.
+
+A `CancelledError` raised from a handler while its run is not actually being cancelled (for example a library awaiting a future that was cancelled) is treated as an ordinary failure. A real cancellation of `tick()` propagates. Any other `BaseException` from a handler (the crash path) propagates out of `tick()`, as do database errors from the runtime's own transactions (crash-early).
+
+A row the runtime cannot decode (a corrupt assistant record or wake) does not stop every tick. A corrupt assistant record is skipped and its messages wait. A corrupt wake is deactivated. Each is logged once.
 
 ## Scheduler
 
 Wakes (`Wake(kind="daily" | "weekly" | "once", ...)`) turn into ordinary `wake` messages in the inbox.
 
 - A wake that was **missed** while the runtime was down fires **once** on the next tick, not once per missed occurrence.
-- A **paused** assistant's wakes are skipped and advanced to their next occurrence.
+- A **paused** assistant's recurring wakes are skipped and advanced to their next occurrence. Its `once` wakes are still enqueued when due: the `wake` message waits in the inbox and is processed after `resume()`.
 - A **retired** assistant's wakes are deactivated.
+- A `once` wake in an `AssistantSpec.schedule` whose time is already past is stored inactive and **never fires**. By contrast, `rt.schedule_once()` (or `ctx.schedule_once()`) with a past time fires on the next tick.
 
 ## Contracts are the capability channel
 
-A `Contract` declares one message type an address accepts, with a JSON-Schema payload and a description. Registered contracts are validated on `send()`; violations raise `ContractViolation`.
+A `Contract` declares one message type an address accepts, with a JSON-Schema payload and a description. Contracts are checked on `rt.send()` and on a handler's `ctx.send()` / `ctx.reply()`; violations raise `ContractViolation`. An address with **no** registered contracts accepts any message type and payload.
 
 LLM assistants are structurally limited to:
 
 - the runtime tools `update_state`, `reply_to_message` and `schedule_wake`, and
 - one generated tool per contract in the spec's `allowed_contracts`, named `<address>__<message_type>`.
 
-`AssistantSpec` rejects any `agent.tools`, so an LLM assistant cannot gain other capabilities. If a tool targets an address that is missing or retired (or a reply target that is not a registered assistant), the tool returns an `ERROR: ...` string the model can correct; the commit-time check stays authoritative.
+`AssistantSpec` rejects any `agent.tools`, so an LLM assistant cannot gain other capabilities. `reply_to_message` is not a way around `allowed_contracts`: a reply to a sender that has registered contracts is allowed only if `(sender, message_type)` is in the spec's `allowed_contracts`. A sender with no registered contracts accepts anything, so any reply to it is allowed. If a tool targets an address that is missing or retired (or a reply target that is not a registered assistant), or breaks one of these rules, the tool returns an `ERROR: ...` string the model can correct; the commit-time check stays authoritative. `schedule_wake` accepts at most 10 calls per run; later calls return an error string.
 
 Each run recalls episodic memory (when a `MemoryStore` is configured): stored entries are prefixed with the batch's message types and recalled per message type. This is coarse by design.
 
@@ -52,9 +61,31 @@ Each run recalls episodic memory (when a `MemoryStore` is configured): stored en
 
 `pause()`, `resume()`, `retire()`, `redesign()` and `rollback()` take the same per-address lock as message runs, so they serialise with an in-flight run: a retire waits for the current run's commit or failure. Retiring fails the assistant's pending messages.
 
+Called from inside a handler, a lifecycle call on **another** address waits for that address's current run to finish. Two runs that target each other this way wait on each other until `run_timeout_s` fails one of them, so avoid that pattern. A lifecycle call on the handler's **own** address raises `RuntimeError` immediately, because it would wait for itself.
+
+`redesign(address, spec, migrate=...)` accepts a sync or async `migrate(old_state) -> new_state`. The current state is read and migrated while the address lock is held, so no run of that assistant can commit in between. The new spec, state, version snapshot and wakes are then written in one transaction. If anything fails, nothing changes.
+
 ## Running it
 
-Call `tick()` yourself (tests, scripted loops), or let `run_forever(poll_interval_s=0.5)` do it. `run_forever` sleeps only after a tick that completed nothing, ends cleanly when its task is cancelled, and lets any other exception propagate as fatal.
+Call `tick()` yourself (tests, scripted loops), or let `run_forever(poll_interval_s=0.5)` do it. `run_forever` sleeps only after a tick that completed nothing. Cancelling its task stops the loop, and awaiting the task then raises `CancelledError` (standard asyncio). Any other exception propagates as fatal.
+
+Recipients run concurrently within a tick, but `tick()` returns only when its slowest recipient has finished, so one slow handler delays the next tick for every other recipient, by up to `run_timeout_s`. Per-address workers that remove this coupling are not implemented yet.
+
+Shut down in this order: cancel the `run_forever` task and await it, *then* leave the runtime's `async with` block. Leaving the block first closes the database under the running loop, which then fails with `RuntimeError`.
+
+```python
+async with AssistantRuntime("assistants.db") as rt:
+    ...  # register handlers
+    runner = asyncio.create_task(rt.run_forever())
+    try:
+        ...  # serve until shutdown
+    finally:
+        runner.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await runner
+```
+
+The database records its schema version in `PRAGMA user_version` (currently `1`). There is no migration code yet.
 
 ## Example: two code assistants exchanging a message
 
