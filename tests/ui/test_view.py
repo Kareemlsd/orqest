@@ -173,3 +173,89 @@ def test_validate_view_reports_unknown_type_and_bad_literal_data():
     assert len(problems) == 2
     assert any("unknown component_type 'nope' at node 'x'" in p for p in problems)
     assert any("'t'" in p for p in problems)
+
+
+def _one(node, ctx=CTX):
+    rv = resolve_view(_spec(node), default_registry(), ctx)
+    return rv
+
+
+def test_non_serialisable_bound_object_degrades():
+    node = ViewNode(id="j", component_type="json_viewer", bindings={"data": "state.obj"})
+    rv = _one(node, {"state": {"obj": object()}})
+    assert rv.blocks["j"]["component_type"] == "text" and len(rv.problems) == 1
+
+
+def test_huge_index_and_unicode_digit_are_misses():
+    huge = ViewNode(id="h", component_type="text", bindings={"content": "state.l." + "9" * 5000})
+    rv = _one(huge, {"state": {"l": [1]}})
+    assert rv.blocks["h"]["component_type"] == "text" and rv.problems
+    with pytest.raises(BindingError):
+        resolve_path({"l": ["a", "b", "c"]}, "l.²")
+    with pytest.raises(BindingError):
+        resolve_path({"l": [1]}, "l." + "9" * 5000)
+
+
+def test_deep_nesting_degrades():
+    deep: list = []
+    cur = deep
+    for _ in range(3000):
+        nxt: list = []
+        cur.append(nxt)
+        cur = nxt
+    node = ViewNode(id="d", component_type="json_viewer", bindings={"data": "state.deep"})
+    rv = _one(node, {"state": {"deep": deep}})
+    assert rv.blocks["d"]["component_type"] == "text" and rv.problems
+
+
+def test_degraded_root_stays_layout():
+    spec = ViewSpec(
+        name="main",
+        root=ViewNode(id="root", component_type="layout", bindings={"gap": "state.plan"}),
+    )
+    rv = resolve_view(spec, default_registry(), CTX)
+    layout = LayoutComponent.model_validate(rv.tree)
+    assert layout.component_id == "root"
+    assert [c["component_id"] for c in layout.data.children] == ["root_unavailable"]
+    assert rv.problems and "root_unavailable" in rv.blocks
+
+
+def test_validate_view_sees_through_unresolved_bindings():
+    bad_literal = ViewNode(
+        id="t",
+        component_type="text",
+        data={"variant": "zz"},
+        bindings={"content": "state.missing"},
+    )
+    nested = ViewNode(
+        id="lay",
+        component_type="layout",
+        bindings={"gap": "state.missing"},
+        children=[ViewNode(id="u", component_type="nope")],
+    )
+    problems = validate_view(_spec(bad_literal, nested), default_registry(), CTX)
+    assert any("'t'" in p for p in problems)
+    assert any("unknown component_type 'nope' at node 'u'" in p for p in problems)
+    # a bound-field-only gap is not reported
+    ok = ViewNode(id="ok", component_type="text", bindings={"content": "state.missing"})
+    assert validate_view(_spec(ok), default_registry(), CTX) == []
+
+
+def test_binding_trailing_newline_rejected():
+    with pytest.raises(ValidationError):
+        ViewNode(id="n", component_type="text", bindings={"content": "state.x\n"})
+
+
+def test_resolve_view_does_not_mutate_inputs():
+    import copy
+
+    spec = _spec(_drills(), ViewNode(id="t", component_type="text", data={"content": "hi"}))
+    ctx = copy.deepcopy(CTX)
+    before = spec.model_dump()
+    rv = resolve_view(spec, default_registry(), ctx)
+    rv.blocks["drills"]["data"]["items"][0]["label"] = "changed"
+    assert ctx == CTX and spec.model_dump() == before
+
+
+def test_resolve_path_dict_key_zero():
+    assert resolve_path({"a": {"0": "x"}}, "a.0") == "x"

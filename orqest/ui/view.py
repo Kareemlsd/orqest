@@ -17,11 +17,13 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
 from orqest.sandbox._identifiers import check_identifier
+from orqest.ui.components.layout import LayoutComponentData
 from orqest.ui.registry import ComponentRegistry
 
 _BINDING_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.([A-Za-z_][A-Za-z0-9_]*|[0-9]+))*$")
 
 _PLACEHOLDER_TEXT = "Unavailable"
+_MAX_INDEX_DIGITS = 9
 
 
 class Hints(BaseModel):
@@ -53,7 +55,7 @@ class ViewNode(BaseModel):
     @classmethod
     def _check_bindings(cls, v: dict[str, str]) -> dict[str, str]:
         for field, path in v.items():
-            if not _BINDING_RE.match(path):
+            if not _BINDING_RE.fullmatch(path):
                 raise ValueError(f"invalid binding path {path!r} for field {field!r}")
         return v
 
@@ -112,7 +114,12 @@ def resolve_path(context: dict[str, Any], path: str) -> Any:
             if segment not in current:
                 raise BindingError(path)
             current = current[segment]
-        elif isinstance(current, list) and segment.isdigit():
+        elif (
+            isinstance(current, list)
+            and segment.isascii()
+            and segment.isdigit()
+            and len(segment) <= _MAX_INDEX_DIGITS
+        ):
             idx = int(segment)
             if idx >= len(current):
                 raise BindingError(path)
@@ -136,78 +143,21 @@ def _metadata(node: ViewNode, spec: ViewSpec) -> dict[str, Any]:
     return {"hints": node.hints.model_dump(), "view": spec.name}
 
 
-def _placeholder(node: ViewNode, spec: ViewSpec) -> dict[str, Any]:
+def _placeholder(
+    node: ViewNode, spec: ViewSpec, *, component_id: str | None = None
+) -> dict[str, Any]:
     return {
         "component_type": "text",
-        "component_id": node.id,
+        "component_id": component_id or node.id,
         "data": {"content": _PLACEHOLDER_TEXT, "variant": "caption", "tone": "muted"},
         "metadata": _metadata(node, spec),
     }
 
 
-def _resolve_node(
-    node: ViewNode,
-    spec: ViewSpec,
-    registry: ComponentRegistry,
-    context: dict[str, Any],
-    problems: list[tuple[str, str]],
-    blocks: dict[str, dict[str, Any]],
-) -> dict[str, Any]:
-    """Resolve one node; append ``(cause, message)`` to *problems* on degrade."""
-    cls = registry.get(node.component_type)
-    if cls is None:
-        problems.append(
-            ("structure", f"unknown component_type '{node.component_type}' at node '{node.id}'")
-        )
-        comp = _placeholder(node, spec)
-        blocks[node.id] = _block(comp)
-        return comp
-
-    data = copy.deepcopy(node.data)
-    try:
-        for field, path in node.bindings.items():
-            data[field] = copy.deepcopy(resolve_path(context, path))
-    except BindingError as exc:
-        problems.append(("binding", f"binding '{exc.args[0]}' did not resolve at node '{node.id}'"))
-        comp = _placeholder(node, spec)
-        blocks[node.id] = _block(comp)
-        return comp
-
-    meta = _metadata(node, spec)
-    try:
-        validated = cls.model_validate(
-            {
-                "component_type": node.component_type,
-                "component_id": node.id,
-                "data": data,
-                "metadata": meta,
-            }
-        )
-    except ValidationError as exc:
-        problems.append(("structure", f"invalid data at node '{node.id}': {_first_error(exc)}"))
-        comp = _placeholder(node, spec)
-        blocks[node.id] = _block(comp)
-        return comp
-
-    comp = {
-        "component_type": node.component_type,
-        "component_id": node.id,
-        "data": validated.data.model_dump(mode="json"),
-        "metadata": meta,
-    }
-    blocks[node.id] = _block(comp)
-    if node.component_type == "layout":
-        comp = {
-            **comp,
-            "data": {
-                **comp["data"],
-                "children": [
-                    _resolve_node(c, spec, registry, context, problems, blocks)
-                    for c in node.children
-                ],
-            },
-        }
-    return comp
+# (cause, message, rendered). cause: "structure" | "binding" | "runtime".
+# rendered=False marks problems found only by validation-only recursion into
+# subtrees that are not rendered (children of a degraded layout).
+type _Problems = list[tuple[str, str, bool]]
 
 
 def _block(comp: dict[str, Any]) -> dict[str, Any]:
@@ -218,6 +168,125 @@ def _block(comp: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _degrade(
+    node: ViewNode,
+    spec: ViewSpec,
+    registry: ComponentRegistry,
+    context: dict[str, Any],
+    problems: _Problems,
+    blocks: dict[str, dict[str, Any]],
+    rendered: bool,
+) -> dict[str, Any]:
+    comp = _placeholder(node, spec)
+    if rendered:
+        blocks[node.id] = _block(comp)
+    # Validation-only pass over children so structural problems stay visible.
+    for child in node.children:
+        _resolve_node(child, spec, registry, context, problems, {}, False)
+    return comp
+
+
+def _literal_problems(cls: Any, node: ViewNode, meta: dict[str, Any]) -> list[str]:
+    """Validate literal data, ignoring errors on fields supplied by bindings."""
+    try:
+        cls.model_validate(
+            {
+                "component_type": node.component_type,
+                "component_id": node.id,
+                "data": copy.deepcopy(node.data),
+                "metadata": meta,
+            }
+        )
+    except ValidationError as exc:
+        return [
+            f"invalid data at node '{node.id}': {_fmt(err)}"
+            for err in exc.errors()
+            if not (
+                len(err["loc"]) > 1 and err["loc"][0] == "data" and err["loc"][1] in node.bindings
+            )
+        ]
+    except Exception:
+        return []
+    return []
+
+
+def _fmt(err: Any) -> str:
+    return f"{'.'.join(str(p) for p in err['loc'])}: {err['msg']}"
+
+
+def _resolve_node(
+    node: ViewNode,
+    spec: ViewSpec,
+    registry: ComponentRegistry,
+    context: dict[str, Any],
+    problems: _Problems,
+    blocks: dict[str, dict[str, Any]],
+    rendered: bool = True,
+) -> dict[str, Any]:
+    """Resolve one node; append problems on degrade. Never raises."""
+
+    def degrade() -> dict[str, Any]:
+        return _degrade(node, spec, registry, context, problems, blocks, rendered)
+
+    cls = registry.get(node.component_type)
+    if cls is None:
+        problems.append(
+            (
+                "structure",
+                f"unknown component_type '{node.component_type}' at node '{node.id}'",
+                rendered,
+            )
+        )
+        return degrade()
+
+    meta = _metadata(node, spec)
+    try:
+        data = copy.deepcopy(node.data)
+        for field, path in node.bindings.items():
+            data[field] = copy.deepcopy(resolve_path(context, path))
+        validated = cls.model_validate(
+            {
+                "component_type": node.component_type,
+                "component_id": node.id,
+                "data": data,
+                "metadata": meta,
+            }
+        )
+        out_data = validated.data.model_dump(mode="json")
+    except BindingError as exc:
+        problems.append(
+            ("binding", f"binding '{exc.args[0]}' did not resolve at node '{node.id}'", rendered)
+        )
+        for msg in _literal_problems(cls, node, meta):
+            problems.append(("structure", msg, rendered))
+        return degrade()
+    except ValidationError as exc:
+        problems.append(
+            ("structure", f"invalid data at node '{node.id}': {_first_error(exc)}", rendered)
+        )
+        return degrade()
+    except Exception as exc:
+        problems.append(
+            ("runtime", f"cannot render node '{node.id}': {type(exc).__name__}", rendered)
+        )
+        return degrade()
+
+    comp = {
+        "component_type": node.component_type,
+        "component_id": node.id,
+        "data": out_data,
+        "metadata": meta,
+    }
+    if rendered:
+        blocks[node.id] = _block(comp)
+    if node.component_type == "layout":
+        comp["data"]["children"] = [
+            _resolve_node(c, spec, registry, context, problems, blocks, rendered)
+            for c in node.children
+        ]
+    return comp
+
+
 def _first_error(exc: ValidationError) -> str:
     err = exc.errors()[0]
     loc = ".".join(str(p) for p in err["loc"])
@@ -226,16 +295,27 @@ def _first_error(exc: ValidationError) -> str:
 
 def _resolve(
     spec: ViewSpec, registry: ComponentRegistry, context: dict[str, Any]
-) -> tuple[ResolvedView, list[tuple[str, str]]]:
-    problems: list[tuple[str, str]] = []
+) -> tuple[ResolvedView, _Problems]:
+    problems: _Problems = []
     blocks: dict[str, dict[str, Any]] = {}
     tree = _resolve_node(spec.root, spec, registry, context, problems, blocks)
+    if tree["component_type"] != "layout":
+        # Root must stay a layout: empty layout holding one placeholder.
+        child = _placeholder(spec.root, spec, component_id="root_unavailable")
+        tree = {
+            "component_type": "layout",
+            "component_id": spec.root.id,
+            "data": {**LayoutComponentData().model_dump(), "children": [child]},
+            "metadata": _metadata(spec.root, spec),
+        }
+        blocks[spec.root.id] = _block(tree)
+        blocks["root_unavailable"] = _block(child)
     view = ResolvedView(
         name=spec.name,
         version=spec.version,
         tree=tree,
         blocks=blocks,
-        problems=[msg for _, msg in problems],
+        problems=[msg for _, msg, rendered in problems if rendered],
     )
     return view, problems
 
@@ -253,10 +333,12 @@ def validate_view(
     """Return structural problems only (unknown types, invalid data).
 
     Bindings that do not resolve in *context* are not reported: they degrade
-    to placeholders at render time and may resolve later.
+    to placeholders at render time and may resolve later. For such nodes the
+    literal data is still checked (errors on bound fields are ignored), the
+    type is still checked, and children are still visited.
     """
     _, problems = _resolve(spec, registry, context)
-    return [msg for cause, msg in problems if cause == "structure"]
+    return [msg for cause, msg, _ in problems if cause == "structure"]
 
 
 def fallback_view(name: str) -> ViewSpec:
