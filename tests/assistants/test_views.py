@@ -175,17 +175,20 @@ async def test_view_context_builder_feeds_publish(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_view_context_builder_failure_retries(tmp_path):
+async def test_view_context_builder_failure_falls_back(tmp_path):
+    # Ruling P2-R5: a failing builder never fails the run; views are validated
+    # against the default context {"state": ...} instead.
     async def builder(record):
         raise RuntimeError("query failed")
 
+    view = _tile_view(bind="state.count")
     async with AssistantRuntime(tmp_path / "r.db", clock=lambda: T0, view_context=builder) as rt:
-        await rt.register_code("a", Publisher(lambda m: _tile_view()), initial_state={"count": 0})
+        await rt.register_code("a", Publisher(lambda m: view), initial_state={"count": 0})
         mid = await rt.send("t", "a", "ping", {})
-        assert await rt.tick() == 0
-        m = await rt.inbox.get(mid)
-        assert m.status == "pending" and m.attempts == 1 and "query failed" in m.last_error
-        assert (await rt.get("a")).state == {"count": 0}
+        assert await rt.tick() == 1
+        assert (await rt.inbox.get(mid)).status == "done"
+        assert (await rt.get("a")).state == {"count": 1}
+        assert await _stored(rt, "a", "today") == view
 
 
 @pytest.mark.asyncio

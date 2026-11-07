@@ -26,6 +26,7 @@ from orqest.assistants.context import (
 )
 from orqest.assistants.contracts import ContractRegistry
 from orqest.assistants.inbox import Inbox
+from orqest.assistants.live_views import LiveViews, SafeViewContext
 from orqest.assistants.llm import (
     build_runtime_tools,
     check_contract_tools,
@@ -43,6 +44,7 @@ from orqest.memory.store import MemoryEntry, MemoryFilter, MemoryStore
 from orqest.observability.events import AgentEvent
 from orqest.sandbox._identifiers import check_identifier
 from orqest.ui.registry import ComponentRegistry, default_registry
+from orqest.ui.view import ResolvedView, ViewSpec, fallback_view, resolve_view
 
 if TYPE_CHECKING:
     import aiosqlite
@@ -69,10 +71,6 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
-async def _state_view_context(record: AssistantRecord) -> dict[str, Any]:
-    return {"state": record.state}
-
-
 class AssistantRuntime:
     """Runs durable assistants over one SQLite database.
 
@@ -87,7 +85,11 @@ class AssistantRuntime:
             :meth:`create` and for llm assistants to run.
         contracts: Message contracts; defaults to an empty registry (accept all).
         memory: Optional episodic memory for llm assistants (best-effort).
-        bus: Event bus for runtime events such as dead-lettered messages.
+        bus: Event bus for runtime events such as dead-lettered messages and
+            live views: after each successful commit the committing
+            assistant's stored views are resolved against the committed state
+            and their changes emitted as ``ui.view.init`` / ``ui.view.delta``
+            (best-effort; see :class:`orqest.assistants.live_views.LiveViews`).
         clock: Source of tz-aware "now".
         model: Model for llm assistants; ``None`` resolves ``spec.agent.model``.
         max_attempts: Processing attempts before a message is marked failed.
@@ -105,8 +107,12 @@ class AssistantRuntime:
             validated against, awaited once per run (outside any transaction,
             within ``run_timeout_s``) with a copy of the assistant's record.
             Its ``"state"`` key is replaced by the run's working state when a
-            view is published. Defaults to ``{"state": record.state}``. A
-            builder exception fails the run (normal retry path).
+            view is published, and by the committed state when views are
+            emitted or rendered (it is then awaited again, with the committed
+            record). Defaults to ``{"state": record.state}``. A builder that
+            raises or returns a non-dict never fails the run: a warning is
+            logged (once per failure streak per address) and the default
+            context is used instead.
 
     Raises:
         ValueError: If ``run_timeout_s`` is not positive.
@@ -141,7 +147,7 @@ class AssistantRuntime:
         self._backoff_base_s = backoff_base_s
         self._run_timeout_s = run_timeout_s
         self._ui_registry = ui_registry if ui_registry is not None else default_registry()
-        self._view_context = view_context if view_context is not None else _state_view_context
+        self._view_context = SafeViewContext(view_context)
         self._db: aiosqlite.Connection | None = None
         self._inbox: Inbox | None = None
         self._store: AssistantStore | None = None
@@ -150,6 +156,7 @@ class AssistantRuntime:
         self._handlers: dict[str, CodeHandler] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._warned_blockers: set[tuple[str, str]] = set()
+        self._live = None if bus is None else LiveViews(bus, self._ui_registry)
 
     async def __aenter__(self) -> Self:
         """Open the database and recover messages interrupted by a crash.
@@ -185,6 +192,8 @@ class AssistantRuntime:
         self._scheduler, self._views = None, None
         self._handlers.clear()
         self._locks.clear()
+        if self._live is not None:
+            self._live.clear()  # renderers re-initialise from the next emission
         if db is not None:
             await db.close()
 
@@ -350,6 +359,8 @@ class AssistantRuntime:
             if status == "retired":
                 await inbox.fail_pending(address, "recipient retired")
                 await self._sched().deactivate(address)
+        if status == "retired" and self._live is not None:
+            self._live.forget(address)
         await self._emit_lifecycle(address, action, record.version)
 
     async def pause(self, address: str) -> None:
@@ -814,7 +825,7 @@ class AssistantRuntime:
         except Exception as exc:
             await self._fail(address, batch, exc)
             return 0
-        outbox = ctx.outbox
+        outbox, published = ctx.outbox, ctx.views
         try:
             async with transaction(db):
                 for recipient in sorted({m.recipient for m in outbox}):
@@ -826,24 +837,19 @@ class AssistantRuntime:
                     await inbox.enqueue(out)
                 for wake in ctx.scheduled:
                     await self._sched().add_once(address, wake, ctx.now)
-                for view in ctx.views:
+                for view in published:
                     await self._view_store().put(address, view)
                 for msg in batch:
                     await inbox.complete(msg.id)
         except UnknownRecipient as exc:
             await self._fail(address, batch, exc)
             return 0
+        await self._emit_views(address, published)
         return len(batch)
 
     async def _new_context(self, record: AssistantRecord) -> WakeContext:
-        """Build a run's context, awaiting the view-context builder first.
-
-        The builder gets a deep copy of ``record`` so it cannot alter the
-        run's inputs. It must return a dict.
-        """
-        base_context = await self._view_context(record.model_copy(deep=True))
-        if not isinstance(base_context, dict):
-            raise TypeError(f"view_context must return a dict, got {type(base_context).__name__}")
+        """Build a run's context, awaiting the view-context builder first."""
+        base_context = await self._view_context(record)
         return WakeContext(
             address=record.address,
             now=self._clock(),
@@ -854,6 +860,65 @@ class AssistantRuntime:
             ui_registry=self._ui_registry,
             base_context=base_context,
         )
+
+    async def _resolution_context(self, record: AssistantRecord) -> dict[str, Any]:
+        """Binding context for emitting or rendering ``record``'s committed views."""
+        return {**await self._view_context(record), "state": record.state}
+
+    async def _emit_views(self, address: str, published: list[ViewSpec]) -> None:
+        """Best-effort live emission after ``address``'s commit; never raises.
+
+        Re-reads the committed record and views in a short transaction (so
+        emission reflects exactly what was committed), then builds the context
+        and emits outside any transaction, bounded by ``run_timeout_s``. Called
+        with the address lock held, so one address's emissions never overlap.
+        """
+        if self._live is None:
+            return
+        try:
+            async with asyncio.timeout(self._run_timeout_s):
+                db, _, store = self._conn()
+                async with transaction(db):
+                    record = await store.get_decodable(address)
+                    views = await self._view_store().list(address)
+                if record is None or not views:
+                    return
+                context = await self._resolution_context(record)
+                await self._live.emit(address, views, context, published)
+        except asyncio.CancelledError as exc:
+            task = asyncio.current_task()
+            if task is None or task.cancelling():
+                raise  # a real cancellation; the commit already happened
+            logger.warning("live view emission for {a} failed: {e!r}", a=address, e=exc)
+        except Exception as exc:  # emission never fails a commit
+            logger.warning(
+                "live view emission for {a} failed: {e}",
+                a=address,
+                e=f"{type(exc).__name__}: {exc}",
+            )
+
+    async def render_view(self, address: str, name: str) -> ResolvedView:
+        """Render one view for a cold-loading renderer (a snapshot).
+
+        Resolves ``address``'s stored view ``name`` (or
+        :func:`orqest.ui.view.fallback_view` when it has none) against the
+        committed state and the view-context builder. Does not touch the
+        live-emission cache.
+
+        Returns:
+            The resolved view.
+
+        Raises:
+            UnknownRecipient: If the assistant is missing or retired.
+            ValueError: If no view is stored and ``name`` is not a valid view name.
+        """
+        db, _, store = self._conn()
+        async with transaction(db):
+            record = await self._active_record(store, address)
+            spec = await self._view_store().get(address, name)
+        if spec is None:
+            spec = fallback_view(name)
+        return resolve_view(spec, self._ui_registry, await self._resolution_context(record))
 
     async def _fail(self, address: str, batch: list[Message], exc: BaseException) -> None:
         """Record ``exc`` against every message of the batch (retry or dead-letter)."""
