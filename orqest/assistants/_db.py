@@ -41,10 +41,12 @@ CREATE TABLE IF NOT EXISTS messages (
     attempts INTEGER,
     available_at TEXT,
     created_at TEXT,
-    last_error TEXT
+    last_error TEXT,
+    seq INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_messages_status_available
     ON messages(status, available_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_seq ON messages(seq);
 CREATE TABLE IF NOT EXISTS wakes (
     id TEXT PRIMARY KEY,
     address TEXT NOT NULL,
@@ -110,8 +112,11 @@ async def transaction(db: aiosqlite.Connection) -> AsyncIterator[aiosqlite.Conne
     concurrent tasks sharing a connection never nest ``BEGIN``.
     """
     async with _lock_for(db):
-        await db.execute("BEGIN IMMEDIATE")
         try:
+            # BEGIN sits inside the guard: aiosqlite still runs a queued call
+            # whose awaiting task was cancelled, so a cancel landing here must
+            # roll back too (the ROLLBACK is queued after the BEGIN).
+            await db.execute("BEGIN IMMEDIATE")
             yield db
             await db.execute("COMMIT")
         except BaseException:

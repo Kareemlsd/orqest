@@ -39,11 +39,17 @@ class Inbox:
         self._db = db
 
     async def enqueue(self, msg: Message) -> str:
-        """Insert a message and return its id."""
+        """Insert a message and return its id.
+
+        Assigns the next ``seq`` (``MAX(seq)+1``), which breaks ``created_at``
+        ties in enqueue order. Safe because callers enqueue inside a
+        ``BEGIN IMMEDIATE`` transaction (single writer).
+        """
         await self._db.execute(
             "INSERT INTO messages (id, sender, recipient, type, payload_json, reply_to,"
-            " status, attempts, available_at, created_at, last_error)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            " status, attempts, available_at, created_at, last_error, seq)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,"
+            " (SELECT COALESCE(MAX(seq), 0) + 1 FROM messages))",
             (
                 msg.id,
                 msg.sender,
@@ -63,11 +69,11 @@ class Inbox:
     async def claim(self, recipient: str, now: datetime, limit: int = 20) -> list[Message]:
         """Claim due pending messages for ``recipient``, marking them processing.
 
-        Increments ``attempts``. Ordered by ``created_at, id``.
+        Increments ``attempts``. Ordered by ``created_at, seq`` (FIFO).
         """
         cur = await self._db.execute(
             "SELECT * FROM messages WHERE recipient=? AND status='pending'"
-            " AND available_at<=? ORDER BY created_at, id LIMIT ?",
+            " AND available_at<=? ORDER BY created_at, seq LIMIT ?",
             (recipient, to_iso(now), limit),
         )
         rows = await cur.fetchall()
@@ -139,7 +145,7 @@ class Inbox:
     async def list(
         self, *, status: MessageStatus | None = None, recipient: str | None = None
     ) -> list[Message]:
-        """List messages, optionally filtered, ordered by ``created_at, id``."""
+        """List messages, optionally filtered, ordered by ``created_at, seq``."""
         clauses, args = [], []
         if status is not None:
             clauses.append("status=?")
@@ -148,5 +154,7 @@ class Inbox:
             clauses.append("recipient=?")
             args.append(recipient)
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
-        cur = await self._db.execute(f"SELECT * FROM messages{where} ORDER BY created_at, id", args)
+        cur = await self._db.execute(
+            f"SELECT * FROM messages{where} ORDER BY created_at, seq", args
+        )
         return [_row_to_message(r) for r in await cur.fetchall()]

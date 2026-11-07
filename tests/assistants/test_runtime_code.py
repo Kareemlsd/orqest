@@ -220,7 +220,8 @@ async def test_unregistered_code_handler_messages_wait(tmp_path):
     now, clock = _clock()
     async with AssistantRuntime(tmp_path / "r.db", clock=clock) as rt:
         await rt.register_code("echo", Echo(), state_schema=COUNT, initial_state={"count": 0})
-        mid = await rt.send("tester", "echo", "ping", {})
+        await rt.register_code("sink", Sink(), state_schema=LIST, initial_state={"got": []})
+        mid = await rt.send("sink", "echo", "ping", {})
     async with AssistantRuntime(tmp_path / "r.db", clock=clock) as rt:
         assert await rt.tick() == 0
         assert (await rt.inbox.get(mid)).status == "pending"
@@ -268,11 +269,16 @@ async def test_paused_recipient_is_skipped(tmp_path):
     now, clock = _clock()
     async with AssistantRuntime(tmp_path / "r.db", clock=clock) as rt:
         await rt.register_code("echo", Echo(), state_schema=COUNT, initial_state={"count": 0})
-        mid = await rt.send("tester", "echo", "ping", {})
+        await rt.register_code("sink", Sink(), state_schema=LIST, initial_state={"got": []})
+        mid = await rt.send("sink", "echo", "ping", {})
         async with transaction(await _db_of(rt)) as db:
             await AssistantStore(db).set_status("echo", "paused")
         assert await rt.tick() == 0
         assert (await rt.inbox.get(mid)).status == "pending"
+        async with transaction(await _db_of(rt)) as db:
+            await AssistantStore(db).set_status("echo", "active")
+        assert await rt.tick() == 1
+        assert (await rt.inbox.get(mid)).status == "done"
 
 
 @pytest.mark.asyncio
@@ -295,7 +301,7 @@ async def test_base_exception_propagates_and_leaves_message_processing(tmp_path)
         assert (await rt.get("c")).state == {"count": 0}
         assert await rt.inbox.list(recipient="echo") == []
         # no transaction or lock left open: further work on the connection proceeds
-        await asyncio.wait_for(rt.send("tester", "echo", "ping", {}), timeout=2)
+        await asyncio.wait_for(rt.send("c", "echo", "ping", {}), timeout=2)
         assert await asyncio.wait_for(rt.tick(), timeout=2) == 1
     async with AssistantRuntime(tmp_path / "r.db", clock=clock) as rt:  # restart recovers
         assert (await rt.inbox.get(mid)).status == "pending"
@@ -322,7 +328,6 @@ async def test_recipients_run_concurrently_and_sequentially_per_recipient(tmp_pa
         for name in ("a", "b"):
             await rt.register_code(name, Waiter(name), initial_state={"seen": []})
         for i in range(3):
-            now[0] += timedelta(seconds=1)  # distinct created_at: FIFO is by (created_at, id)
             await rt.send("tester", "a", "ping", {"i": i})
         await rt.send("tester", "b", "ping", {"i": 0})
         assert await rt.tick() == 4
@@ -374,3 +379,167 @@ def test_wake_context_buffers_and_validates():
     assert ctx.scheduled[0].kind == "once" and ctx.scheduled[0].reason == "follow up"
     free = WakeContext(address="z", now=T0, state={}, state_schema=None, contracts=contracts)
     assert free.update_state({"anything": [1]}) == {"anything": [1]}
+
+
+class Slow:
+    def __init__(self):
+        self.done = 0
+
+    async def handle(self, m, ctx):
+        await asyncio.sleep(0.02)
+        self.done += 1
+
+
+@pytest.mark.asyncio
+async def test_non_json_payload_retries_then_dead_and_sibling_completes(tmp_path):
+    seen = []
+
+    class Bad:
+        async def handle(self, m, ctx):
+            ctx.update_state({"n": 1})
+            try:
+                ctx.send("sink", "note", {"when": datetime.now(UTC)})
+            except TypeError as exc:  # the handler hears about it immediately
+                seen.append(exc)
+                raise
+
+    now, clock = _clock()
+    bus = EventBus()
+    dead = []
+    bus.subscribe("assistant.message.dead", dead.append)
+    async with AssistantRuntime(tmp_path / "r.db", clock=clock, bus=bus, max_attempts=2) as rt:
+        await rt.register_code("bad", Bad(), initial_state={"n": 0})
+        slow = Slow()
+        await rt.register_code("slow", slow)
+        await rt.register_code("sink", Sink(), state_schema=LIST, initial_state={"got": []})
+        mid = await rt.send("t", "bad", "ping", {})
+        await rt.send("t", "slow", "ping", {})
+        assert await rt.tick() == 1  # sibling completes; tick does not raise
+        assert slow.done == 1 and len(seen) == 1
+        m = await rt.inbox.get(mid)
+        assert m.status == "pending" and "TypeError" in m.last_error
+        assert (await rt.get("bad")).state == {"n": 0}
+        assert await rt.inbox.list(recipient="sink") == []
+        now[0] = T0 + timedelta(seconds=2)
+        assert await rt.tick() == 0
+        assert (await rt.inbox.get(mid)).status == "failed"
+    assert [e.data["message_id"] for e in dead] == [mid]
+
+
+@pytest.mark.parametrize(
+    "corrupt",
+    [
+        lambda ctx: setattr(ctx, "state", [1]),
+        lambda ctx: ctx.state.__setitem__("when", datetime.now(UTC)),
+    ],
+    ids=["non-dict", "non-json-value"],
+)
+@pytest.mark.asyncio
+async def test_unpersistable_state_without_schema_retries_then_dead(tmp_path, corrupt):
+    class Corrupt:
+        async def handle(self, m, ctx):
+            corrupt(ctx)
+
+    now, clock = _clock()
+    async with AssistantRuntime(tmp_path / "r.db", clock=clock, max_attempts=2) as rt:
+        await rt.register_code("c", Corrupt(), initial_state={"n": 0})  # no schema
+        slow = Slow()
+        await rt.register_code("slow", slow)
+        mid = await rt.send("t", "c", "ping", {})
+        await rt.send("t", "slow", "ping", {})
+        assert await rt.tick() == 1 and slow.done == 1
+        m = await rt.inbox.get(mid)
+        assert m.status == "pending" and "StateValidationError" in m.last_error
+        now[0] = T0 + timedelta(seconds=2)
+        assert await rt.tick() == 0
+        assert (await rt.inbox.get(mid)).status == "failed"
+        assert (await rt.get("c")).state == {"n": 0}  # still loadable
+        assert await rt.tick() == 0
+
+
+@pytest.mark.parametrize("target", ["missing", "retired"])
+@pytest.mark.asyncio
+async def test_handler_send_to_unknown_address_fails_message(tmp_path, target):
+    class Sender:
+        async def handle(self, m, ctx):
+            ctx.update_state({"count": 1})
+            ctx.send("sink", "note", {})
+            ctx.send(target, "note", {})
+
+    now, clock = _clock()
+    bus = EventBus()
+    dead = []
+    bus.subscribe("assistant.message.dead", dead.append)
+    async with AssistantRuntime(tmp_path / "r.db", clock=clock, bus=bus, max_attempts=2) as rt:
+        await rt.register_code("s", Sender(), state_schema=COUNT, initial_state={"count": 0})
+        await rt.register_code("sink", Sink(), state_schema=LIST, initial_state={"got": []})
+        await rt.register_code("retired", Sink(), state_schema=LIST, initial_state={"got": []})
+        async with transaction(await _db_of(rt)) as db:
+            await AssistantStore(db).set_status("retired", "retired")
+        mid = await rt.send("t", "s", "ping", {})
+        assert await rt.tick() == 0
+        m = await rt.inbox.get(mid)
+        assert m.status == "pending" and "UnknownRecipient" in m.last_error
+        assert target in m.last_error
+        assert (await rt.get("s")).state == {"count": 0}
+        assert await rt.inbox.list(recipient="sink") == []  # whole commit rolled back
+        assert await rt.inbox.list(recipient=target) == []
+        now[0] = T0 + timedelta(seconds=2)
+        assert await rt.tick() == 0
+        assert (await rt.inbox.get(mid)).status == "failed"
+    assert [e.data["message_id"] for e in dead] == [mid]
+
+
+@pytest.mark.asyncio
+async def test_external_cancel_of_tick_leaves_runtime_usable(tmp_path):
+    now, clock = _clock()
+    for k in range(30):
+        async with AssistantRuntime(tmp_path / f"w{k}.db", clock=clock) as rt:
+            await rt.register_code("sink", Sink(), state_schema=LIST, initial_state={"got": []})
+            await rt.register_code("slow", Slow())
+            for _ in range(3):
+                await rt.send("t", "sink", "ping", {})
+                await rt.send("t", "slow", "ping", {})
+            task = asyncio.create_task(rt.tick())
+            for _ in range(k):
+                await asyncio.sleep(0)
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            assert not rt._db.in_transaction
+            await asyncio.wait_for(rt.send("t", "sink", "ping", {}), timeout=2)
+            await asyncio.wait_for(rt.tick(), timeout=2)
+
+
+@pytest.mark.asyncio
+async def test_crash_does_not_burn_attempts_of_unrun_messages(tmp_path):
+    class CrashFirst:
+        async def handle(self, m, ctx):
+            if m.payload["i"] == 0:
+                raise Crash()
+
+    now, clock = _clock()
+    async with AssistantRuntime(tmp_path / "r.db", clock=clock) as rt:
+        await rt.register_code("c", CrashFirst())
+        first = await rt.send("t", "c", "ping", {"i": 0})
+        second = await rt.send("t", "c", "ping", {"i": 1})
+        with pytest.raises(Crash):
+            await rt.tick()
+        assert (await rt.inbox.get(first)).status == "processing"
+        m2 = await rt.inbox.get(second)
+        assert m2.status == "pending" and m2.attempts == 0
+
+
+@pytest.mark.asyncio
+async def test_tick_caps_messages_per_recipient(tmp_path):
+    now, clock = _clock()
+    async with AssistantRuntime(tmp_path / "r.db", clock=clock) as rt:
+        await rt.register_code("sink", Sink(), state_schema=LIST, initial_state={"got": []})
+        for i in range(25):
+            await rt.send("t", "sink", "ping", {"i": i})
+        assert await rt.tick() == 20
+        assert await rt.tick() == 5
+        got = (await rt.get("sink")).state["got"]
+        assert [g["i"] for g in got] == list(range(25))  # FIFO with equal timestamps

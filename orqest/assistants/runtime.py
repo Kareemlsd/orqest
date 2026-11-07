@@ -32,6 +32,10 @@ class UnknownRecipient(LookupError):
     """The addressed assistant does not exist or is retired."""
 
 
+_MAX_MESSAGES_PER_TICK = 20
+"""Messages one recipient may process per :meth:`AssistantRuntime.tick`."""
+
+
 def _utc_now() -> datetime:
     return datetime.now(UTC)
 
@@ -114,7 +118,11 @@ class AssistantRuntime:
 
     @property
     def inbox(self) -> Inbox:
-        """The message inbox (read-only views for tests and admin tooling)."""
+        """The message inbox, for read-only inspection by tests and admin views.
+
+        Calls on it bypass the runtime's transaction lock, so they may observe a
+        concurrently running tick's uncommitted writes. Do not write through it.
+        """
         return self._conn()[1]
 
     async def get(self, address: str) -> AssistantRecord:
@@ -209,12 +217,23 @@ class AssistantRuntime:
     async def tick(self) -> int:
         """Process due messages for every runnable recipient once.
 
-        Recipients are chosen at the start of the tick; messages they send are
-        handled on a later tick. Different recipients run concurrently, one
-        recipient's messages run in order.
+        Recipients are chosen at the start of the tick, so a recipient first
+        messaged during this tick runs on a later one. Different recipients run
+        concurrently; one recipient's messages run in FIFO order, claimed one at
+        a time, at most 20 per tick. Handler exceptions are retried or
+        dead-lettered and never escape.
 
         Returns:
             The number of messages completed.
+
+        Raises:
+            BaseException: A ``BaseException`` from a handler propagates
+                unchanged (the crash path; the in-flight message stays
+                ``processing`` until :meth:`Inbox.recover` on the next start).
+            Exception: Errors from the runtime's own commit or fail
+                transactions (database errors) propagate too. This is
+                crash-early: the run loop treats them as fatal. Everything is
+                rolled back and the in-flight message is recovered on restart.
         """
         db, inbox, store = self._conn()
         now = self._clock()
@@ -251,23 +270,24 @@ class AssistantRuntime:
     async def _run_recipient(self, address: str, now: datetime) -> int:
         db, inbox, store = self._conn()
         async with self._lock_for(address):
-            handler = self._handlers.get(address)
-            async with transaction(db):
-                record = await store.get(address)
-                if handler is None or record is None or record.status != "active":
-                    return 0
-                batch = await inbox.claim(address, now)
             completed = 0
-            for msg in batch:
-                completed += await self._process(address, handler, msg)
+            for _ in range(_MAX_MESSAGES_PER_TICK):
+                handler = self._handlers.get(address)
+                # Claim one message at a time, so a crash never burns retry
+                # budget on messages that have not run.
+                async with transaction(db):
+                    record = await store.get(address)
+                    if handler is None or record is None or record.status != "active":
+                        break
+                    claimed = await inbox.claim(address, now, limit=1)
+                if not claimed:
+                    break
+                completed += await self._process(record, handler, claimed[0])
             return completed
 
-    async def _process(self, address: str, handler: CodeHandler, msg: Message) -> int:
+    async def _process(self, record: AssistantRecord, handler: CodeHandler, msg: Message) -> int:
+        address = record.address
         db, inbox, store = self._conn()
-        async with transaction(db):
-            record = await store.get(address)
-        if record is None:
-            raise UnknownRecipient(address)
         ctx = WakeContext(
             address=address,
             now=self._clock(),
@@ -278,17 +298,26 @@ class AssistantRuntime:
         )
         try:
             await handler.handle(msg, ctx)  # outside any transaction: may be slow
-            ctx.validate()
+            ctx.validate()  # everything buffered must be persistable
         except Exception as exc:
             await self._fail(address, msg, exc)
             return 0
-        async with transaction(db):
-            await store.set_state(address, ctx.state)
-            for out in ctx.outbox:
-                await inbox.enqueue(out)
-            # ctx.scheduled is buffered only; persisting one-shot wakes in this
-            # transaction arrives with the scheduler.
-            await inbox.complete(msg.id)
+        outbox = ctx.outbox
+        try:
+            async with transaction(db):
+                for recipient in sorted({m.recipient for m in outbox}):
+                    target = await store.get(recipient)
+                    if target is None or target.status == "retired":
+                        raise UnknownRecipient(recipient)  # rolls the commit back
+                await store.set_state(address, ctx.state)
+                for out in outbox:
+                    await inbox.enqueue(out)
+                # ctx.scheduled is buffered only; persisting one-shot wakes in this
+                # transaction arrives with the scheduler.
+                await inbox.complete(msg.id)
+        except UnknownRecipient as exc:
+            await self._fail(address, msg, exc)
+            return 0
         return 1
 
     async def _fail(self, address: str, msg: Message, exc: Exception) -> None:

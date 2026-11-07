@@ -177,3 +177,43 @@ def test_to_iso_normalises_and_rejects_naive():
     assert to_iso(d) == "2026-11-09T12:00:00.000000Z"
     with pytest.raises(ValueError):
         to_iso(datetime(2026, 11, 9, 12, 0))
+
+
+@pytest.mark.asyncio
+async def test_claim_is_fifo_on_equal_created_at(tmp_path):
+    db = await open_db(tmp_path / "a.db")
+    inbox = Inbox(db)
+    ids = ["zz", "aa", "mm", "bb"]  # id order deliberately differs from enqueue order
+    async with transaction(db):
+        for mid in ids:
+            await inbox.enqueue(_msg("p").model_copy(update={"id": mid}))
+    async with transaction(db):
+        first = await inbox.claim("p", NOW, limit=1)
+        rest = await inbox.claim("p", NOW)
+    assert [m.id for m in first + rest] == ids
+    assert [m.id for m in await inbox.list(recipient="p")] == ids
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_cancel_at_begin_leaves_no_dangling_transaction(tmp_path):
+    db = await open_db(tmp_path / "a.db")
+
+    async def txn():
+        async with transaction(db):
+            await db.execute("SELECT 1")
+
+    try:
+        for spins in range(4):  # cancel at BEGIN and at a few later await points
+            task = asyncio.create_task(txn())
+            for _ in range(spins + 1):
+                await asyncio.sleep(0)
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            await asyncio.wait_for(txn(), timeout=2)  # a dangling BEGIN would fail here
+            assert not db.in_transaction
+    finally:
+        await db.close()
