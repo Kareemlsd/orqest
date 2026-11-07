@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -55,6 +57,11 @@ class UnknownRecipient(LookupError):
 _MAX_MESSAGES_PER_TICK = 20
 """Messages one recipient may process per :meth:`AssistantRuntime.tick`."""
 
+_CURRENT_RUN: ContextVar[tuple[AssistantRuntime, str] | None] = ContextVar(
+    "orqest_assistant_run", default=None
+)
+"""``(runtime, address)`` of the run executing in the current task, if any."""
+
 
 def _utc_now() -> datetime:
     return datetime.now(UTC)
@@ -77,7 +84,17 @@ class AssistantRuntime:
         clock: Source of tz-aware "now".
         model: Model for llm assistants; ``None`` resolves ``spec.agent.model``.
         max_attempts: Processing attempts before a message is marked failed.
+            A message whose attempt crashes the process counts that attempt
+            too: at startup, an interrupted message that has used all its
+            attempts is dead-lettered instead of being retried.
         backoff_base_s: Base of the exponential retry backoff, in seconds.
+        run_timeout_s: Time limit for one handler call or model run; on
+            expiry the run fails with ``TimeoutError`` and goes through the
+            normal retry / dead-letter path. ``None`` disables the limit.
+            :meth:`tick` waits for its slowest recipient, up to this limit.
+
+    Raises:
+        ValueError: If ``run_timeout_s`` is not positive.
     """
 
     def __init__(
@@ -92,7 +109,10 @@ class AssistantRuntime:
         model: Model | None = None,
         max_attempts: int = 5,
         backoff_base_s: float = 2.0,
+        run_timeout_s: float | None = 300.0,
     ) -> None:
+        if run_timeout_s is not None and run_timeout_s <= 0:
+            raise ValueError("run_timeout_s must be positive or None")
         self._db_path = db_path
         self._factory = factory
         self._contracts = contracts if contracts is not None else ContractRegistry()
@@ -102,27 +122,37 @@ class AssistantRuntime:
         self._model = model
         self._max_attempts = max_attempts
         self._backoff_base_s = backoff_base_s
+        self._run_timeout_s = run_timeout_s
         self._db: aiosqlite.Connection | None = None
         self._inbox: Inbox | None = None
         self._store: AssistantStore | None = None
         self._scheduler: Scheduler | None = None
         self._handlers: dict[str, CodeHandler] = {}
         self._locks: dict[str, asyncio.Lock] = {}
+        self._warned_blockers: set[tuple[str, str]] = set()
 
     async def __aenter__(self) -> Self:
-        """Open the database and return interrupted (``processing``) messages to pending."""
+        """Open the database and recover messages interrupted by a crash.
+
+        An interrupted (``processing``) message that has used all
+        ``max_attempts`` crashed the runtime on its last attempt: it is
+        dead-lettered (``assistant.message.dead``). Others return to pending.
+        """
         self._db = await open_db(self._db_path)
         self._inbox = Inbox(self._db)
         self._store = AssistantStore(self._db)
         self._scheduler = Scheduler(self._db, self._inbox, self._store)
         try:
             async with transaction(self._db):
+                dead = await self._inbox.fail_exhausted(self._max_attempts)
                 await self._inbox.recover()
                 for retired in await self._store.list(status="retired"):
                     await self._inbox.fail_pending(retired.address, "recipient retired")
         except BaseException:
             await self._close()
             raise
+        for msg in dead:
+            await self._emit_dead(msg.recipient, msg.id, msg.type, msg.last_error or "")
         return self
 
     async def __aexit__(self, *exc_info: object) -> None:
@@ -175,7 +205,8 @@ class AssistantRuntime:
         """Bind an in-process handler, creating the ``code`` record if missing.
 
         An existing record keeps its persisted state and schema; only the
-        handler is bound. Handlers live in memory, so register on every start.
+        handler is bound (a warning is logged if a different ``state_schema``
+        is passed). Handlers live in memory, so register on every start.
 
         Raises:
             ValueError: If the address is invalid or belongs to an llm assistant.
@@ -202,6 +233,12 @@ class AssistantRuntime:
                 )
             elif existing.kind != "code":
                 raise ValueError(f"assistant {address!r} is a {existing.kind!r} assistant")
+            elif state_schema is not None and state_schema != existing.state_schema:
+                logger.warning(
+                    "code assistant {a!r} keeps its stored state_schema; the different"
+                    " state_schema passed to register_code is ignored",
+                    a=address,
+                )
         self._handlers[address] = handler
 
     def _check_spec_contracts(self, spec: AssistantSpec) -> None:
@@ -268,7 +305,20 @@ class AssistantRuntime:
                 )
             )
 
+    def _check_not_own_run(self, address: str, action: str) -> None:
+        """Refuse a lifecycle call on the address whose run is calling it.
+
+        It would wait on the per-address lock its own run holds (deadlock).
+        """
+        current = _CURRENT_RUN.get()
+        if current is not None and current[0] is self and current[1] == address:
+            raise RuntimeError(
+                f"cannot {action} {address!r} from inside its own run (it would wait for"
+                " itself); call it from outside the handler, e.g. after tick() returns"
+            )
+
     async def _set_status(self, address: str, status: AssistantStatus, action: str) -> None:
+        self._check_not_own_run(address, action)
         db, inbox, store = self._conn()
         # The per-address lock makes the change wait for any in-flight run's commit.
         async with self._lock_for(address), transaction(db):
@@ -282,10 +332,15 @@ class AssistantRuntime:
         await self._emit_lifecycle(address, action, record.version)
 
     async def pause(self, address: str) -> None:
-        """Stop processing an assistant; its pending messages wait and its wakes are skipped.
+        """Stop processing an assistant until :meth:`resume`.
+
+        Its pending messages wait; recurring wakes are skipped, ``once`` wakes
+        are enqueued and wait in the inbox. Waits for an in-flight run of the
+        assistant to finish.
 
         Raises:
             UnknownRecipient: If the assistant is missing or retired.
+            RuntimeError: If called from inside this assistant's own run.
         """
         await self._set_status(address, "paused", "pause")
 
@@ -294,6 +349,7 @@ class AssistantRuntime:
 
         Raises:
             UnknownRecipient: If the assistant is missing or retired.
+            RuntimeError: If called from inside this assistant's own run.
         """
         await self._set_status(address, "active", "resume")
 
@@ -305,6 +361,7 @@ class AssistantRuntime:
 
         Raises:
             UnknownRecipient: If the assistant is missing or already retired.
+            RuntimeError: If called from inside this assistant's own run.
         """
         await self._set_status(address, "retired", "retire")
 
@@ -313,13 +370,17 @@ class AssistantRuntime:
         address: str,
         spec: AssistantSpec,
         *,
-        migrate: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        migrate: Callable[[dict[str, Any]], dict[str, Any] | Awaitable[dict[str, Any]]]
+        | None = None,
     ) -> AssistantRecord:
         """Replace an llm assistant's spec with the next version, migrating its state.
 
-        The new state is ``migrate(old_state)`` (default: unchanged) and must
-        satisfy ``spec.state_schema``. The whole change is one transaction, so
-        a failure leaves everything as it was.
+        The new state is ``migrate(old_state)`` (default: unchanged; ``migrate``
+        may be sync or async) and must satisfy ``spec.state_schema``. The
+        current state is read and migrated while the address lock is held, so
+        no run of this assistant can commit in between; the new spec, state,
+        version snapshot and wakes are then written in one transaction. A
+        failure anywhere leaves everything as it was.
 
         Returns:
             The updated record.
@@ -330,22 +391,29 @@ class AssistantRuntime:
             ValueError: If ``spec.version`` is not ``current + 1`` or an
                 allowed contract is not registered.
             StateValidationError: If the migrated state is invalid.
+            RuntimeError: If called from inside this assistant's own run.
         """
+        self._check_not_own_run(address, "redesign")
         db, _, store = self._conn()
-        async with self._lock_for(address), transaction(db):
-            record = await self._active_record(store, address)
+        async with self._lock_for(address):
+            async with transaction(db):
+                record = await self._active_record(store, address)
             if record.kind != "llm":
                 raise TypeError(f"{address!r} is a code assistant; it has no spec to redesign")
             if spec.version != record.version + 1:
                 raise ValueError(f"spec.version must be {record.version + 1}, got {spec.version}")
             self._check_spec_contracts(spec)
+            # Migrate outside any transaction (it may be slow or async); the
+            # address lock keeps runs and other lifecycle calls out meanwhile.
             old = json_roundtrip(record.state, "state")
-            new_state = check_persistable_state(
-                migrate(old) if migrate is not None else old, spec.state_schema
-            )
-            await store.replace_spec(address, spec, new_state)
-            await store.save_version(address, spec.version, spec, new_state)
-            await self._sched().sync_spec_wakes(address, spec.schedule, self._clock())
+            migrated = old if migrate is None else migrate(old)
+            if inspect.isawaitable(migrated):
+                migrated = await migrated
+            new_state = check_persistable_state(migrated, spec.state_schema)
+            async with transaction(db):
+                await store.replace_spec(address, spec, new_state)
+                await store.save_version(address, spec.version, spec, new_state)
+                await self._sched().sync_spec_wakes(address, spec.schedule, self._clock())
         await self._emit_lifecycle(address, "redesign", spec.version)
         return record.model_copy(
             update={
@@ -369,7 +437,9 @@ class AssistantRuntime:
             UnknownRecipient: If the assistant is missing or retired.
             TypeError: If the assistant is a code assistant.
             ValueError: If ``version`` was never saved.
+            RuntimeError: If called from inside this assistant's own run.
         """
+        self._check_not_own_run(address, "rollback")
         db, _, store = self._conn()
         async with self._lock_for(address), transaction(db):
             record = await self._active_record(store, address)
@@ -425,8 +495,8 @@ class AssistantRuntime:
             created_at=now,
         )
         async with transaction(db):
-            record = await store.get(recipient)
-            if record is None or record.status == "retired":
+            status = await store.get_status(recipient)
+            if status is None or status == "retired":
                 raise UnknownRecipient(recipient)
             self._contracts.validate(recipient, message_type, payload)
             return await inbox.enqueue(msg)
@@ -451,8 +521,8 @@ class AssistantRuntime:
         db, _, store = self._conn()
         now = self._clock()
         async with transaction(db):
-            record = await store.get(address)
-            if record is None or record.status == "retired":
+            status = await store.get_status(address)
+            if status is None or status == "retired":
                 raise UnknownRecipient(address)
             return await self._sched().add_once(
                 address, Wake(kind="once", at=at, reason=reason), now
@@ -463,11 +533,15 @@ class AssistantRuntime:
 
         Recipients are chosen at the start of the tick, so a recipient first
         messaged during this tick runs on a later one. Different recipients run
-        concurrently. A code assistant's messages run in FIFO order, claimed one
-        at a time, at most 20 per tick. An llm assistant claims its due batch
-        (at most 20) and handles it in one model run committed as one unit.
-        Handler and model exceptions are retried or dead-lettered (for every
-        message of the batch) and never escape.
+        concurrently, and the tick returns when the slowest has finished (each
+        run is bounded by ``run_timeout_s``). A code assistant's due messages
+        run in FIFO order, claimed one at a time, at most 20 per tick. An llm
+        assistant claims its due batch (at most 20) and handles it in one model
+        run committed as one unit. Handler and model exceptions (including a
+        timeout, or a ``CancelledError`` that is not a cancellation of the
+        tick) are retried or dead-lettered (for every message of the batch)
+        and never escape. A recipient whose record cannot be decoded is skipped
+        (logged once); its messages wait.
 
         Returns:
             The number of messages completed.
@@ -487,11 +561,13 @@ class AssistantRuntime:
             await self._sched().fire_due(now)  # wakes fired now are processed now
         async with transaction(db):
             recipients = await inbox.pending_recipients(now)
-            records = [await store.get(a) for a in recipients]
+            records = [await store.get_decodable(a) for a in recipients]
         for r in records:
             if r is not None and r.kind == "llm" and r.status == "active" and self._factory:
                 reason = self._llm_blocker(r)
-                if reason is not None:  # its messages wait until it can run
+                # Its messages wait until it can run; say so once, not every tick.
+                if reason is not None and (r.address, reason) not in self._warned_blockers:
+                    self._warned_blockers.add((r.address, reason))
                     logger.warning("assistant {a} not run: {r}", a=r.address, r=reason)
         runnable = [r.address for r in records if r is not None and self._runnable(r)]
         tasks = [asyncio.create_task(self._run_recipient(a, now)) for a in runnable]
@@ -511,17 +587,16 @@ class AssistantRuntime:
         """Call :meth:`tick` in a loop until cancelled.
 
         Sleeps ``poll_interval_s`` only after a tick that completed nothing, so
-        a backlog drains without delay. Cancellation ends the loop cleanly (the
-        method returns). Any other exception, including database errors from
-        the runtime's own transactions, is fatal and propagates (crash-early);
-        in-flight messages are recovered on the next start.
+        a backlog drains without delay. Cancelling the task stops the loop and
+        the ``CancelledError`` propagates (standard asyncio: awaiting the
+        cancelled task raises it). Cancel it before leaving the runtime's
+        ``async with`` block. Any other exception, including database errors
+        from the runtime's own transactions, is fatal and propagates
+        (crash-early); in-flight messages are recovered on the next start.
         """
-        try:
-            while True:
-                if await self.tick() == 0:
-                    await asyncio.sleep(poll_interval_s)
-        except asyncio.CancelledError:
-            return
+        while True:
+            if await self.tick() == 0:
+                await asyncio.sleep(poll_interval_s)
 
     def _lock_for(self, address: str) -> asyncio.Lock:
         lock = self._locks.get(address)
@@ -556,18 +631,22 @@ class AssistantRuntime:
         """Re-check the recipient and claim up to ``limit`` due messages, or ``None``."""
         db, inbox, store = self._conn()
         async with transaction(db):
-            record = await store.get(address)
+            record = await store.get_decodable(address)
             if not self._runnable(record):
                 return None
             claimed = await inbox.claim(address, now, limit=limit)
         return (record, claimed) if claimed else None
 
     async def _run_recipient(self, address: str, now: datetime) -> int:
-        async with self._lock_for(address):
-            if address in self._handlers:
-                return await self._run_code(address, now)
-            claim = await self._claim_llm(address, now)
-            return 0 if claim is None else await self._process_llm(*claim)
+        token = _CURRENT_RUN.set((self, address))  # guards self-targeted lifecycle calls
+        try:
+            async with self._lock_for(address):
+                if address in self._handlers:
+                    return await self._run_code(address, now)
+                claim = await self._claim_llm(address, now)
+                return 0 if claim is None else await self._process_llm(*claim)
+        finally:
+            _CURRENT_RUN.reset(token)
 
     async def _claim_llm(
         self, address: str, now: datetime
@@ -580,7 +659,7 @@ class AssistantRuntime:
         """
         db, inbox, store = self._conn()
         async with transaction(db):
-            record = await store.get(address)
+            record = await store.get_decodable(address)
             if record is None or record.kind != "llm" or not self._runnable(record):
                 return None
             retrying = await inbox.has_due_retry(address, now)
@@ -678,7 +757,10 @@ class AssistantRuntime:
         """Run ``run`` on a fresh context, then commit or fail the whole batch.
 
         The single validate → commit → fail path shared by code and llm
-        assistants. ``run`` executes outside any transaction (it may be slow).
+        assistants. ``run`` executes outside any transaction (it may be slow),
+        bounded by ``run_timeout_s``. A ``CancelledError`` from ``run`` while
+        this task is not being cancelled (e.g. a library's cancelled future)
+        is an ordinary failure; a real cancellation propagates.
 
         Returns:
             ``len(batch)`` if committed, else ``0`` (every message failed).
@@ -693,9 +775,22 @@ class AssistantRuntime:
             contracts=self._contracts,
             clock=self._clock,
         )
+        timeout = asyncio.timeout(self._run_timeout_s)
         try:
-            await run(ctx)
+            try:
+                async with timeout:
+                    await run(ctx)
+            except TimeoutError as exc:
+                if timeout.expired():
+                    raise TimeoutError(f"run exceeded run_timeout_s={self._run_timeout_s}") from exc
+                raise  # the handler's own TimeoutError
             ctx.validate()  # everything buffered must be persistable
+        except asyncio.CancelledError as exc:
+            task = asyncio.current_task()
+            if task is None or task.cancelling():
+                raise  # this run is being cancelled (tick cancelled or a sibling crashed)
+            await self._fail(address, batch, exc)
+            return 0
         except Exception as exc:
             await self._fail(address, batch, exc)
             return 0
@@ -703,8 +798,8 @@ class AssistantRuntime:
         try:
             async with transaction(db):
                 for recipient in sorted({m.recipient for m in outbox}):
-                    target = await store.get(recipient)
-                    if target is None or target.status == "retired":
+                    status = await store.get_status(recipient)
+                    if status is None or status == "retired":
                         raise UnknownRecipient(recipient)  # rolls the commit back
                 await store.set_state(address, ctx.state)
                 for out in outbox:
@@ -718,7 +813,7 @@ class AssistantRuntime:
             return 0
         return len(batch)
 
-    async def _fail(self, address: str, batch: list[Message], exc: Exception) -> None:
+    async def _fail(self, address: str, batch: list[Message], exc: BaseException) -> None:
         """Record ``exc`` against every message of the batch (retry or dead-letter)."""
         db, inbox, _ = self._conn()
         error = f"{type(exc).__name__}: {exc}"
@@ -734,14 +829,18 @@ class AssistantRuntime:
                 )
                 for msg in batch
             ]
-        if self._bus is None:
-            return
         for msg, outcome in zip(batch, outcomes, strict=True):
             if outcome == "dead":
-                await self._bus.emit(
-                    AgentEvent(
-                        event_type="assistant.message.dead",
-                        agent_name=address,
-                        data={"message_id": msg.id, "type": msg.type, "error": error},
-                    )
+                await self._emit_dead(address, msg.id, msg.type, error)
+
+    async def _emit_dead(
+        self, address: str, message_id: str, message_type: str, error: str
+    ) -> None:
+        if self._bus is not None:
+            await self._bus.emit(
+                AgentEvent(
+                    event_type="assistant.message.dead",
+                    agent_name=address,
+                    data={"message_id": message_id, "type": message_type, "error": error},
                 )
+            )

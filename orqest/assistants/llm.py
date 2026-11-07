@@ -31,6 +31,9 @@ HOW_TO_ACT = (
 MAX_TOOL_NAME_CHARS = 64
 """Longest tool name model providers accept."""
 
+MAX_WAKES_PER_RUN = 10
+"""``schedule_wake`` calls allowed per run; later calls return an error string."""
+
 
 def render_wake_prompt(
     record: AssistantRecord,
@@ -152,8 +155,17 @@ def build_runtime_tools(
 
     Raises:
         LookupError: If an allowed contract is not in ``contracts``.
+
+    ``reply_to_message`` is not a side channel around ``allowed_contracts``:
+    a reply to a sender that has registered contracts must use a
+    ``(sender, message_type)`` pair the assistant is allowed. A sender with no
+    registered contracts accepts any message type, so any reply is allowed.
+    ``schedule_wake`` accepts at most :data:`MAX_WAKES_PER_RUN` calls per run.
     """
     by_id = {m.id: m for m in messages}
+    spec = record.spec
+    allowed = {(r.address, r.message_type) for r in spec.allowed_contracts} if spec else set()
+    wake_calls = 0
 
     def update_state(patch: dict[str, Any]) -> str:
         """Merge-patch your state (RFC 7386: null deletes a key); returns the new state."""
@@ -169,13 +181,24 @@ def build_runtime_tools(
             return "ERROR: unknown message id"
         if msg.sender not in known_addresses:
             return _unreachable(msg.sender)
+        if contracts.for_address(msg.sender) and (msg.sender, message_type) not in allowed:
+            return (
+                f"ERROR: replying {message_type!r} to {msg.sender!r} is not in your"
+                " allowed_contracts"
+            )
         try:
             return f"queued: {ctx.reply(msg, message_type, payload)}"
         except (ValueError, TypeError) as exc:  # ContractViolation, bad address/payload
             return _error(exc)
 
-    def schedule_wake(at_iso: str, reason: str) -> str:
+    async def schedule_wake(at_iso: str, reason: str) -> str:
         """Schedule a one-off wake at a future ISO-8601 time with a UTC offset."""
+        # async: runs on the event loop (sync tools run in worker threads), so
+        # the call counter cannot race between parallel tool calls.
+        nonlocal wake_calls
+        wake_calls += 1
+        if wake_calls > MAX_WAKES_PER_RUN:
+            return f"ERROR: at most {MAX_WAKES_PER_RUN} schedule_wake calls per run"
         try:
             at = datetime.fromisoformat(at_iso)
         except ValueError as exc:
@@ -188,7 +211,6 @@ def build_runtime_tools(
         return f"scheduled: {at.isoformat()}"
 
     tools = [Tool(update_state), Tool(reply_to_message), Tool(schedule_wake)]
-    spec = record.spec
     for ref in spec.allowed_contracts if spec is not None else []:
         contract = contracts.get(ref.address, ref.message_type)
         if contract is None:

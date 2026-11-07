@@ -55,7 +55,8 @@ async def _seed(db: Path, n: int) -> list[str]:
 
 async def _scenario(db: Path, n: int, crash_on: set[int]) -> None:
     ids = await _seed(db, n)
-    while True:  # each iteration is one process lifetime
+    restarts = 0
+    for _ in range(len(crash_on) + 2):  # each iteration is one process lifetime
         try:
             async with AssistantRuntime(db, clock=clock) as rt:
                 await _register(rt, crash_on)
@@ -63,7 +64,10 @@ async def _scenario(db: Path, n: int, crash_on: set[int]) -> None:
                     pass
                 break
         except Crash:
-            continue  # simulated kill -> restart on the same DB
+            restarts += 1  # simulated kill -> restart on the same DB
+    else:
+        raise AssertionError(f"no convergence after {len(crash_on) + 2} process lifetimes")
+    assert restarts == len(crash_on)  # each crash-marked message kills exactly one lifetime
     async with AssistantRuntime(db, clock=clock) as rt:
         await _register(rt, crash_on)
         counter, sink = await rt.get("counter"), await rt.get("sink")

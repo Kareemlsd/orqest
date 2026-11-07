@@ -2,6 +2,7 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from loguru import logger
 
 from orqest.assistants import (
     AssistantRuntime,
@@ -543,3 +544,147 @@ async def test_tick_caps_messages_per_recipient(tmp_path):
         assert await rt.tick() == 5
         got = (await rt.get("sink")).state["got"]
         assert [g["i"] for g in got] == list(range(25))  # FIFO with equal timestamps
+
+
+class Sleeper:
+    async def handle(self, m, ctx):
+        await asyncio.sleep(30)
+
+
+@pytest.mark.asyncio
+async def test_run_timeout_fails_the_message_through_the_retry_path(tmp_path):
+    bus = EventBus()
+    dead = []
+    bus.subscribe("assistant.message.dead", dead.append)
+    now, clock = _clock()
+    db = tmp_path / "r.db"
+    async with AssistantRuntime(db, clock=clock, run_timeout_s=0.05, bus=bus) as rt:
+        await rt.register_code("slow", Sleeper())
+        await rt.register_code("sink", Sink(), state_schema=LIST, initial_state={"got": []})
+        mid = await rt.send("t", "slow", "ping", {})
+        await rt.send("t", "sink", "ping", {})
+        assert await asyncio.wait_for(rt.tick(), timeout=2) == 1  # sink completes
+        m = await rt.inbox.get(mid)
+        assert (m.status, m.attempts) == ("pending", 1)
+        assert m.last_error.startswith("TimeoutError") and "run_timeout_s" in m.last_error
+    async with AssistantRuntime(db, clock=clock, run_timeout_s=0.05, bus=bus, max_attempts=2) as rt:
+        await rt.register_code("slow", Sleeper())
+        now[0] += timedelta(minutes=1)
+        assert await asyncio.wait_for(rt.tick(), timeout=2) == 0
+        assert (await rt.inbox.get(mid)).status == "failed"
+    assert [e.data["message_id"] for e in dead] == [mid]
+
+
+@pytest.mark.asyncio
+async def test_handler_raising_its_own_timeout_error_keeps_its_message(tmp_path):
+    class OwnTimeout:
+        async def handle(self, m, ctx):
+            raise TimeoutError("upstream api timed out")
+
+    now, clock = _clock()
+    async with AssistantRuntime(tmp_path / "r.db", clock=clock, run_timeout_s=5) as rt:
+        await rt.register_code("c", OwnTimeout())
+        mid = await rt.send("t", "c", "ping", {})
+        assert await rt.tick() == 0
+        assert (await rt.inbox.get(mid)).last_error == "TimeoutError: upstream api timed out"
+
+
+class StrayCancel:
+    """Awaits an already-cancelled future: a CancelledError nobody asked for."""
+
+    async def handle(self, m, ctx):
+        f = asyncio.get_running_loop().create_future()
+        f.cancel()
+        await f
+
+
+@pytest.mark.asyncio
+async def test_stray_cancelled_error_from_handler_is_an_ordinary_failure(tmp_path):
+    now, clock = _clock()
+    async with AssistantRuntime(tmp_path / "r.db", clock=clock, max_attempts=1) as rt:
+        await rt.register_code("c", StrayCancel())
+        await rt.register_code("sink", Sink(), state_schema=LIST, initial_state={"got": []})
+        mid = await rt.send("t", "c", "ping", {})
+        await rt.send("t", "sink", "ping", {})
+        assert await rt.tick() == 1
+        m = await rt.inbox.get(mid)
+        assert m.status == "failed" and m.last_error.startswith("CancelledError")
+
+
+@pytest.mark.asyncio
+async def test_message_that_keeps_crashing_the_runtime_is_dead_lettered(tmp_path):
+    class Poison:
+        async def handle(self, m, ctx):
+            if m.payload.get("poison"):
+                raise Crash()
+            ctx.update_state({"got": ctx.state["got"] + [m.payload]})
+
+    bus = EventBus()
+    dead = []
+    bus.subscribe("assistant.message.dead", dead.append)
+    now, clock = _clock()
+    db = tmp_path / "r.db"
+
+    def runtime():
+        return AssistantRuntime(db, clock=clock, max_attempts=3, bus=bus)
+
+    async with runtime() as rt:
+        await rt.register_code("c", Poison(), state_schema=LIST, initial_state={"got": []})
+        poison = await rt.send("t", "c", "ping", {"poison": True})
+        ok = await rt.send("t", "c", "ping", {"i": 1})
+    crashes = 0
+    for _ in range(5):  # bounded: must converge well before this
+        try:
+            async with runtime() as rt:
+                await rt.register_code("c", Poison(), state_schema=LIST, initial_state={"got": []})
+                await asyncio.wait_for(rt.tick(), timeout=2)
+                break
+        except Crash:
+            crashes += 1
+    else:
+        pytest.fail("runtime never got past the poison message")
+    assert crashes == 3
+    async with runtime() as rt:
+        m = await rt.inbox.get(poison)
+        assert m.status == "failed" and m.attempts == 3
+        assert "crashed the runtime" in m.last_error
+        assert (await rt.inbox.get(ok)).status == "done"
+        assert (await rt.get("c")).state == {"got": [{"i": 1}]}
+    assert [(e.event_type, e.data["message_id"]) for e in dead] == [
+        ("assistant.message.dead", poison)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_register_code_warns_when_schema_differs(tmp_path):
+    logs: list[str] = []
+    sink = logger.add(lambda m: logs.append(str(m)), level="WARNING")
+    try:
+        async with AssistantRuntime(tmp_path / "r.db") as rt:
+            await rt.register_code("c", Sink(), state_schema=LIST, initial_state={"got": []})
+            await rt.register_code("c", Sink(), state_schema=LIST)  # same schema: silent
+            assert logs == []
+            await rt.register_code("c", Sink(), state_schema=COUNT)
+            assert (await rt.get("c")).state_schema == LIST  # stored schema kept
+    finally:
+        logger.remove(sink)
+    assert len(logs) == 1 and "'c'" in logs[0] and "state_schema" in logs[0]
+
+
+@pytest.mark.asyncio
+async def test_corrupt_record_waits_and_is_logged_once(tmp_path):
+    now, clock = _clock()
+    async with AssistantRuntime(tmp_path / "r.db", clock=clock) as rt:
+        await rt.register_code("a", Sink(), state_schema=LIST, initial_state={"got": []})
+        await rt.register_code("b", Sink(), state_schema=LIST, initial_state={"got": []})
+        await rt.register_code("c", Echo(), state_schema=COUNT, initial_state={"count": 0})
+        bad = await rt.send("t", "a", "ping", {})
+        await rt.send("t", "b", "ping", {})
+        async with transaction(rt._db) as db:
+            await db.execute("UPDATE assistants SET spec_json='nope' WHERE address='a'")
+        assert await rt.tick() == 1
+        assert (await rt.inbox.get(bad)).status == "pending"
+        # a send to b still commits even though an unrelated record is corrupt
+        await rt.send("b", "c", "ping", {})
+        assert await rt.tick() == 1
+        assert (await rt.get("b")).state["got"] == [{"type": "ping"}]

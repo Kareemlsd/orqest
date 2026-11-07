@@ -362,6 +362,7 @@ async def test_llm_record_with_unregistered_contract_is_not_claimed(tmp_path):
         async with _runtime(tmp_path, script, contracts=ContractRegistry()) as rt:
             mid = await rt.send("tester", "swimming", "nudge", {})
             assert await rt.tick() == 0
+            assert await rt.tick() == 0  # warned once per (address, reason), not per tick
             msg = await rt.inbox.get(mid)
             assert (msg.status, msg.attempts) == ("pending", 0)
             assert script.invocations == 0
@@ -502,3 +503,83 @@ async def test_render_wake_prompt_sections_in_order():
     assert '"can_reply": true' in render_wake_prompt(
         record, [msg], [], T0, known_addresses=known | {"planner"}
     )
+
+
+CANCEL_ALL = Contract(
+    address="planner",
+    message_type="cancel_all_events",
+    payload_schema={"type": "object"},
+    description="Cancel every event.",
+)
+
+
+@pytest.mark.asyncio
+async def test_reply_cannot_bypass_allowed_contracts(tmp_path):
+    """Replies to a contracted sender are limited to the assistant's allowed_contracts."""
+    contracts = _contracts()
+    contracts.register(CANCEL_ALL)
+    script = Script()
+    async with _runtime(tmp_path, script, contracts=contracts) as rt:
+        await _with_planner(rt)
+        await rt.create("swimming", _spec())
+        mid = await rt.send("planner", "swimming", "time_booked", {})
+        script.calls = [
+            (
+                "reply_to_message",
+                {"message_id": mid, "message_type": "cancel_all_events", "payload": {}},
+            ),
+            (
+                "reply_to_message",
+                {"message_id": mid, "message_type": "time_request", "payload": {"count": 1}},
+            ),
+        ]
+        assert await rt.tick() == 1
+        blocked, allowed = (r.content for r in script.returns)
+        assert blocked.startswith("ERROR:") and "allowed_contracts" in blocked
+        [reply] = await rt.inbox.list(recipient="planner")
+        assert allowed == f"queued: {reply.id}"
+        assert (reply.type, reply.payload, reply.reply_to) == ("time_request", {"count": 1}, mid)
+
+
+@pytest.mark.asyncio
+async def test_schedule_wake_is_capped_per_run(tmp_path):
+    at = (T0 + timedelta(hours=1)).isoformat()
+    script = Script([("schedule_wake", {"at_iso": at, "reason": f"r{i}"}) for i in range(12)])
+    async with _runtime(tmp_path, script) as rt:
+        await rt.create("swimming", _spec(allowed_contracts=[]))
+        await rt.send("tester", "swimming", "nudge", {})
+        assert await rt.tick() == 1
+        contents = [r.content for r in script.returns]
+        assert all(c.startswith("scheduled:") for c in contents[:10])
+        assert all(c.startswith("ERROR:") and "10" in c for c in contents[10:])
+        async with transaction(rt._db) as db:
+            cur = await db.execute("SELECT COUNT(*) FROM wakes WHERE source='once'")
+            assert (await cur.fetchone())[0] == 10
+
+
+@pytest.mark.asyncio
+async def test_corrupt_record_does_not_stop_the_tick(tmp_path):
+    logs: list[str] = []
+    sink = logger.add(lambda m: logs.append(str(m)), level="WARNING")
+    script = Script()
+    try:
+        async with _runtime(tmp_path, script) as rt:
+            await _with_planner(rt)
+            await rt.register_code("broken", Sink(), initial_state={"got": []})
+            await rt.register_code("other", Sink(), initial_state={"got": []})
+            await rt.create("swimming", _spec())
+            broken_id = await rt.send("tester", "broken", "nudge", {})
+            ids = [
+                await rt.send("tester", "swimming", "nudge", {}),
+                await rt.send("tester", "other", "nudge", {}),
+            ]
+            async with transaction(rt._db) as db:
+                await db.execute("UPDATE assistants SET state_json='{oops' WHERE address='broken'")
+            assert await rt.tick() == 2
+            assert await rt.tick() == 0
+            for i in ids:
+                assert (await rt.inbox.get(i)).status == "done"
+            assert (await rt.inbox.get(broken_id)).status == "pending"
+    finally:
+        logger.remove(sink)
+    assert sum("'broken'" in line and "decode" in line for line in logs) == 1

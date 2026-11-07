@@ -47,8 +47,39 @@ async def test_run_forever_processes_then_cancels(tmp_path):
             await asyncio.sleep(0.01)
         assert (await rt.get("c")).state["count"] == 1
         runner.cancel()
-        await runner  # exits cleanly: no CancelledError, no other error
-        assert runner.done() and not runner.cancelled()
+        with pytest.raises(asyncio.CancelledError):  # cancellation propagates
+            await runner
+        assert runner.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_run_forever_survives_a_stray_cancelled_error_from_a_handler(tmp_path):
+    class StrayCancel:
+        async def handle(self, message, ctx):
+            f = asyncio.get_running_loop().create_future()
+            f.cancel()
+            await f  # a library-internal cancelled future, not a cancel of the loop
+
+    async with AssistantRuntime(tmp_path / "r.db", max_attempts=1) as rt:
+        await rt.register_code("bad", StrayCancel())
+        await rt.register_code("c", Counter(), initial_state={"count": 0})
+        runner = asyncio.create_task(rt.run_forever(poll_interval_s=0.01))
+        mid = await rt.send("tester", "bad", "ping", {})
+        for _ in range(200):
+            if (await rt.inbox.get(mid)).status == "failed":
+                break
+            await asyncio.sleep(0.01)
+        await rt.send("tester", "c", "ping", {})
+        for _ in range(200):
+            if (await rt.get("c")).state["count"] == 1:
+                break
+            await asyncio.sleep(0.01)
+        assert not runner.done()  # the loop is still running
+        assert (await rt.inbox.get(mid)).status == "failed"
+        assert (await rt.get("c")).state["count"] == 1
+        runner.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await runner
 
 
 @pytest.mark.asyncio

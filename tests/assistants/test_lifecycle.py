@@ -365,3 +365,94 @@ async def test_noop_status_changes_emit_nothing(tmp_path):
         await rt.pause("echo")
         await rt.pause("echo")
         assert [e.data["action"] for e in seen] == ["pause"]
+
+
+SELF_OPS = {
+    "pause": lambda rt, a: rt.pause(a),
+    "resume": lambda rt, a: rt.resume(a),
+    "retire": lambda rt, a: rt.retire(a),
+    "redesign": lambda rt, a: rt.redesign(a, _spec(2)),
+    "rollback": lambda rt, a: rt.rollback(a, 1),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("op", sorted(SELF_OPS))
+async def test_lifecycle_call_on_own_address_from_its_run_raises(tmp_path, op):
+    errors: list[str] = []
+
+    class SelfTarget:
+        def __init__(self, rt):
+            self.rt = rt
+
+        async def handle(self, m, ctx):
+            try:
+                await SELF_OPS[op](self.rt, "me")
+            except RuntimeError as exc:
+                errors.append(str(exc))
+            ctx.update_state({"count": ctx.state["count"] + 1})
+
+    async with _rt(tmp_path) as rt:
+        await rt.register_code("me", SelfTarget(rt), state_schema=COUNT, initial_state={"count": 0})
+        mid = await rt.send("t", "me", "ping", {})
+        assert await asyncio.wait_for(rt.tick(), timeout=2) == 1  # no deadlock
+        assert (await rt.inbox.get(mid)).status == "done"
+        assert (await rt.get("me")).status == "active"
+    assert len(errors) == 1 and "'me'" in errors[0] and "own run" in errors[0]
+
+
+@pytest.mark.asyncio
+async def test_cross_address_lifecycle_call_from_a_handler_waits_for_the_target(tmp_path):
+    gate = Gate()
+
+    class Pauser:
+        def __init__(self, rt):
+            self.rt = rt
+
+        async def handle(self, m, ctx):
+            await gate.started.wait()  # the target's run is in flight
+            pause = asyncio.create_task(self.rt.pause("target"))
+            await asyncio.sleep(0.05)
+            assert not pause.done()  # waits for the target's run to commit
+            gate.release.set()
+            await pause
+
+    async with _rt(tmp_path) as rt:
+        await rt.register_code("pauser", Pauser(rt))
+        await rt.register_code("target", gate, state_schema=COUNT, initial_state={"count": 0})
+        await rt.send("t", "pauser", "go", {})
+        await rt.send("t", "target", "ping", {})
+        assert await asyncio.wait_for(rt.tick(), timeout=2) == 2
+        target = await rt.get("target")
+        assert (target.status, target.state) == ("paused", {"count": 1})
+
+
+@pytest.mark.asyncio
+async def test_redesign_accepts_an_async_migration(tmp_path):
+    async def migrate(state):
+        await asyncio.sleep(0)
+        return {**state, "level": "advanced"}
+
+    async with _rt(tmp_path) as rt:
+        await rt.create("coach", _spec())
+        rec = await rt.redesign(
+            "coach", _spec(2, V2_SCHEMA, {"sessions_done": 0, "level": "x"}), migrate=migrate
+        )
+        assert rec.state == {"sessions_done": 2, "level": "advanced"}
+        stored = await rt.get("coach")
+        assert (stored.version, stored.state) == (2, {"sessions_done": 2, "level": "advanced"})
+
+
+@pytest.mark.asyncio
+async def test_failing_async_migration_changes_nothing(tmp_path):
+    async def migrate(state):
+        raise RuntimeError("migration broke")
+
+    async with _rt(tmp_path) as rt:
+        await rt.create("coach", _spec())
+        with pytest.raises(RuntimeError, match="migration broke"):
+            await rt.redesign("coach", _spec(2), migrate=migrate)
+        stored = await rt.get("coach")
+        assert (stored.version, stored.state) == (1, {"sessions_done": 2})
+        async with rt._lock_for("coach"):
+            pass  # the address lock was released
