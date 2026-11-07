@@ -18,7 +18,13 @@ from orqest.assistants._db import open_db, transaction
 from orqest.assistants.context import CodeHandler, WakeContext, validate_state
 from orqest.assistants.contracts import ContractRegistry
 from orqest.assistants.inbox import Inbox
-from orqest.assistants.llm import build_runtime_tools, memory_query, render_wake_prompt
+from orqest.assistants.llm import (
+    build_runtime_tools,
+    check_contract_tools,
+    memory_content,
+    message_types,
+    render_wake_prompt,
+)
 from orqest.assistants.messages import Message
 from orqest.assistants.schedule import Wake
 from orqest.assistants.scheduler import Scheduler
@@ -201,17 +207,23 @@ class AssistantRuntime:
 
         Raises:
             RuntimeError: If the runtime has no agent factory.
-            ValueError: If the address is invalid or taken, or an
-                ``allowed_contracts`` ref is not registered.
+            ValueError: If the address is invalid or taken, an
+                ``allowed_contracts`` ref is not registered, or the allowed
+                contracts cannot become distinct tools (name collision, name
+                over 64 characters, non-object payload schema).
         """
         if self._factory is None:
             raise RuntimeError("create() needs an AgentFactory; pass factory= to AssistantRuntime")
         check_identifier(address, kind="address")
+        allowed = []
         for ref in spec.allowed_contracts:
-            if self._contracts.get(ref.address, ref.message_type) is None:
+            contract = self._contracts.get(ref.address, ref.message_type)
+            if contract is None:
                 raise ValueError(
                     f"allowed contract {ref.address}/{ref.message_type} is not registered"
                 )
+            allowed.append(contract)
+        check_contract_tools(allowed)
         db, _, store = self._conn()
         state = dict(spec.initial_state)
         record = AssistantRecord(
@@ -322,6 +334,11 @@ class AssistantRuntime:
         async with transaction(db):
             recipients = await inbox.pending_recipients(now)
             records = [await store.get(a) for a in recipients]
+        for r in records:
+            if r is not None and r.kind == "llm" and r.status == "active" and self._factory:
+                reason = self._llm_blocker(r)
+                if reason is not None:  # its messages wait until it can run
+                    logger.warning("assistant {a} not run: {r}", a=r.address, r=reason)
         runnable = [r.address for r in records if r is not None and self._runnable(r)]
         tasks = [asyncio.create_task(self._run_recipient(a, now)) for a in runnable]
         try:
@@ -348,7 +365,20 @@ class AssistantRuntime:
             return False
         if record.kind == "code":
             return record.address in self._handlers
-        return self._factory is not None
+        return self._factory is not None and self._llm_blocker(record) is None
+
+    def _llm_blocker(self, record: AssistantRecord) -> str | None:
+        """Why an llm record cannot run against this runtime's config, or ``None``."""
+        if record.spec is None:
+            return "llm record has no spec"
+        missing = [
+            f"{ref.address}/{ref.message_type}"
+            for ref in record.spec.allowed_contracts
+            if self._contracts.get(ref.address, ref.message_type) is None
+        ]
+        if missing:
+            return f"allowed contracts not registered: {', '.join(missing)}"
+        return None
 
     async def _claim(
         self, address: str, now: datetime, limit: int
@@ -366,9 +396,30 @@ class AssistantRuntime:
         async with self._lock_for(address):
             if address in self._handlers:
                 return await self._run_code(address, now)
-            # No handler: only an llm record passes ``_runnable`` in ``_claim``.
-            claim = await self._claim(address, now, _MAX_MESSAGES_PER_TICK)
+            claim = await self._claim_llm(address, now)
             return 0 if claim is None else await self._process_llm(*claim)
+
+    async def _claim_llm(
+        self, address: str, now: datetime
+    ) -> tuple[AssistantRecord, list[Message], frozenset[str]] | None:
+        """Claim an llm recipient's batch plus a snapshot of reachable addresses.
+
+        Poison isolation: while any due message has failed before, claim only
+        the oldest one, so a message that always fails the run dies alone
+        instead of burning its siblings' retries.
+        """
+        db, inbox, store = self._conn()
+        async with transaction(db):
+            record = await store.get(address)
+            if record is None or record.kind != "llm" or not self._runnable(record):
+                return None
+            retrying = await inbox.has_due_retry(address, now)
+            limit = 1 if retrying else _MAX_MESSAGES_PER_TICK
+            batch = await inbox.claim(address, now, limit=limit)
+            if not batch:
+                return None
+            known = frozenset(r.address for r in await store.list() if r.status != "retired")
+        return record, batch, known
 
     async def _run_code(self, address: str, now: datetime) -> int:
         """Run a code assistant's due messages one at a time, FIFO."""
@@ -384,49 +435,63 @@ class AssistantRuntime:
             completed += await self._execute(record, [msg], partial(handler.handle, msg))
         return completed
 
-    async def _process_llm(self, record: AssistantRecord, batch: list[Message]) -> int:
-        """Run one model call over the whole batch and commit it as one unit."""
-        assert self._factory is not None and record.spec is not None
-        factory, spec = self._factory, record.spec
-        address = record.address
+    async def _process_llm(
+        self, record: AssistantRecord, batch: list[Message], known: frozenset[str]
+    ) -> int:
+        """Run one model call over the whole batch and commit it as one unit.
+
+        ``known`` is the claim-time snapshot of addresses that can receive
+        messages; tools reject other targets, and the commit re-checks.
+        """
+        factory, spec, address = self._factory, record.spec, record.address
         outputs: list[BaseModel] = []
 
         async def run(ctx: WakeContext) -> None:
+            if factory is None or spec is None:  # excluded by _runnable; fail, never wedge
+                raise RuntimeError(f"llm assistant {address!r} needs a factory and a spec")
             memories = await self._recall(address, batch)
             agent = factory.spawn(spec.agent, model=self._model)
             if agent.tools or agent.toolsets:  # spec §8: no capability beyond contracts
                 raise RuntimeError(f"factory gave {address!r} tools outside allowed_contracts")
-            for tool in build_runtime_tools(ctx, record, self._contracts, batch):
+            tools = build_runtime_tools(ctx, record, self._contracts, batch, known_addresses=known)
+            for tool in tools:
                 agent.add_tool(tool)
+            prompt = render_wake_prompt(record, batch, memories, ctx.now, known_addresses=known)
             state = GlobalState()
-            state.add_message("user", render_wake_prompt(record, batch, memories, ctx.now))
+            state.add_message("user", prompt)
             outputs.append(await agent.run(state))
 
         completed = await self._execute(record, batch, run)
         if completed:
-            await self._remember(address, outputs[0])
+            await self._remember(address, batch, outputs[0])
         return completed
 
     async def _recall(self, address: str, batch: list[Message]) -> list[MemoryEntry]:
-        """Best-effort recall of this assistant's episodic memories for the batch."""
+        """Best-effort recall: up to 5 of this assistant's memories, by message type.
+
+        One query per distinct type in the batch (stored memories are prefixed
+        with their batch's types), merged and deduplicated by entry id.
+        """
         if self._memory is None:
             return []
+        found: dict[str, MemoryEntry] = {}
+        filters = MemoryFilter(source_agent=address)
         try:
-            return await self._memory.recall(
-                memory_query(batch), k=5, filters=MemoryFilter(source_agent=address)
-            )
+            for message_type in message_types(batch):
+                for entry in await self._memory.recall(message_type, k=5, filters=filters):
+                    found.setdefault(entry.id, entry)
         except Exception as exc:  # memory never blocks an assistant
             logger.warning("memory recall failed for {a}: {e}", a=address, e=exc)
-            return []
+        return list(found.values())[:5]
 
-    async def _remember(self, address: str, output: BaseModel) -> None:
+    async def _remember(self, address: str, batch: list[Message], output: BaseModel) -> None:
         """Best-effort store of a committed run's output as an episodic memory."""
         if self._memory is None:
             return
         try:
             await self._memory.store(
                 MemoryEntry(
-                    content=output.model_dump_json(),
+                    content=memory_content(batch, output.model_dump_json()),
                     memory_type="episodic",
                     source_agent=address,
                 )

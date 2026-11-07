@@ -1,7 +1,8 @@
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
+from loguru import logger
 from pydantic_ai.messages import ModelRequest, ModelResponse, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
@@ -12,11 +13,12 @@ from orqest.assistants import (
     ContractRef,
     ContractRegistry,
     Message,
+    UnknownRecipient,
     Wake,
 )
 from orqest.assistants._db import transaction
 from orqest.assistants.llm import render_wake_prompt
-from orqest.assistants.store import AssistantRecord
+from orqest.assistants.store import AssistantRecord, AssistantStore
 from orqest.autonomy.factory import AgentFactory
 from orqest.autonomy.spec import AgentSpec
 from orqest.memory.local import LocalMemoryStore
@@ -109,13 +111,13 @@ def _contracts() -> ContractRegistry:
     return reg
 
 
-def _runtime(tmp_path, script: Script, **kw) -> AssistantRuntime:
+def _runtime(tmp_path, script: Script, *, clock=lambda: T0, contracts=None, **kw):
     return AssistantRuntime(
         tmp_path / "r.db",
         factory=AgentFactory(),
-        contracts=_contracts(),
+        contracts=_contracts() if contracts is None else contracts,
         model=FunctionModel(script.respond),
-        clock=lambda: T0,
+        clock=clock,
         **kw,
     )
 
@@ -144,8 +146,8 @@ async def test_llm_assistant_updates_state_and_sends_contract_message(tmp_path):
         )
     entries = await memory.list_recent(memory_type="episodic")
     await memory.close()
-    assert [(e.source_agent, json.loads(e.content)) for e in entries] == [
-        ("swimming", {"summary": "ok"})
+    assert [(e.source_agent, e.content) for e in entries] == [
+        ("swimming", '[nudge] {"summary":"ok"}')
     ]
 
 
@@ -210,6 +212,7 @@ async def test_reply_and_schedule_wake_tools(tmp_path):
             ("schedule_wake", {"at_iso": "2026-11-10T08:00:00+00:00", "reason": "check in"}),
             ("schedule_wake", {"at_iso": "tomorrow", "reason": "x"}),
             ("schedule_wake", {"at_iso": "2026-11-10T08:00:00", "reason": "naive"}),
+            ("schedule_wake", {"at_iso": T0.isoformat(), "reason": "now is not the future"}),
         ]
         assert await rt.tick() == 1
         contents = [r.content for r in script.returns]
@@ -223,7 +226,7 @@ async def test_reply_and_schedule_wake_tools(tmp_path):
         assert contents[0] == f"queued: {reply.id}"
         assert contents[1] == "ERROR: unknown message id"
         assert not contents[2].startswith("ERROR")
-        assert contents[3].startswith("ERROR:") and contents[4].startswith("ERROR:")
+        assert all(c.startswith("ERROR:") for c in contents[3:6])
         async with transaction(rt._db) as db:
             cur = await db.execute("SELECT wake_json, source FROM wakes")
             rows = await cur.fetchall()
@@ -276,7 +279,7 @@ async def test_model_exception_retries_batch(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_reply_to_unknown_recipient_fails_batch_at_commit(tmp_path):
+async def test_reply_to_non_assistant_sender_is_a_tool_error(tmp_path):
     script = Script()
     async with _runtime(tmp_path, script, max_attempts=1) as rt:
         await rt.create("swimming", _spec(allowed_contracts=[]))
@@ -285,10 +288,141 @@ async def test_reply_to_unknown_recipient_fails_batch_at_commit(tmp_path):
             ("update_state", {"patch": {"sessions_done": 5}}),
             ("reply_to_message", {"message_id": mid, "message_type": "answer", "payload": {}}),
         ]
+        assert await rt.tick() == 1
+        assert script.returns[1].content == "ERROR: 'ghost' cannot receive messages"
+        assert '"can_reply": false' in script.prompts[0]
+        assert (await rt.inbox.get(mid)).status == "done"
+        assert (await rt.get("swimming")).state == {"sessions_done": 5}
+        assert await rt.inbox.list(recipient="ghost") == []
+
+
+@pytest.mark.asyncio
+async def test_contract_to_retired_target_is_a_tool_error(tmp_path):
+    script = Script([("planner__time_request", {"count": 3})])
+    async with _runtime(tmp_path, script) as rt:
+        await _with_planner(rt)
+        await rt.create("swimming", _spec())
+        async with transaction(rt._db) as db:
+            await AssistantStore(db).set_status("planner", "retired")
+        mid = await rt.send("tester", "swimming", "nudge", {})
+        assert await rt.tick() == 1
+        assert script.returns[0].content == "ERROR: 'planner' cannot receive messages"
+        assert (await rt.inbox.get(mid)).status == "done"
+        assert await rt.inbox.list(recipient="planner") == []
+
+
+@pytest.mark.asyncio
+async def test_poison_message_is_isolated_from_batch_siblings(tmp_path):
+    now = [T0]
+
+    class PoisonScript(Script):
+        def respond(self, messages, info):
+            if any("poison" in p for p in self._user_prompts(messages)):
+                self.invocations += 1
+                raise RuntimeError("poisoned")
+            return super().respond(messages, info)
+
+        @staticmethod
+        def _user_prompts(messages):
+            return [
+                p.content
+                for m in messages
+                if isinstance(m, ModelRequest)
+                for p in m.parts
+                if p.part_kind == "user-prompt"
+            ]
+
+    bus = EventBus()
+    dead = []
+    bus.subscribe("assistant.message.dead", dead.append)
+    script = PoisonScript()
+    async with _runtime(tmp_path, script, clock=lambda: now[0], max_attempts=2, bus=bus) as rt:
+        await rt.create("swimming", _spec(allowed_contracts=[]))
+        ids = [
+            await rt.send("tester", "swimming", "nudge", {"kind": k})
+            for k in ("fine", "poison", "fine")
+        ]
+        for _ in range(6):
+            await rt.tick()
+            now[0] += timedelta(hours=1)
+        statuses = [(await rt.inbox.get(i)).status for i in ids]
+    assert statuses == ["done", "failed", "done"]
+    assert [e.data["message_id"] for e in dead] == [ids[1]]
+
+
+@pytest.mark.asyncio
+async def test_llm_record_with_unregistered_contract_is_not_claimed(tmp_path):
+    logs: list[str] = []
+    sink = logger.add(lambda m: logs.append(str(m)), level="WARNING")
+    try:
+        async with _runtime(tmp_path, Script()) as rt:
+            await _with_planner(rt)
+            await rt.create("swimming", _spec())
+        script = Script()
+        async with _runtime(tmp_path, script, contracts=ContractRegistry()) as rt:
+            mid = await rt.send("tester", "swimming", "nudge", {})
+            assert await rt.tick() == 0
+            msg = await rt.inbox.get(mid)
+            assert (msg.status, msg.attempts) == ("pending", 0)
+            assert script.invocations == 0
+    finally:
+        logger.remove(sink)
+    assert sum("planner/time_request" in line for line in logs) == 1
+
+
+@pytest.mark.asyncio
+async def test_llm_record_without_spec_is_not_claimed(tmp_path):
+    async with _runtime(tmp_path, Script()) as rt:
+        async with transaction(rt._db) as db:
+            await AssistantStore(db).insert(
+                AssistantRecord(address="broken", kind="llm", status="active", version=1, state={})
+            )
+        mid = await rt.send("tester", "broken", "nudge", {})
         assert await rt.tick() == 0
         msg = await rt.inbox.get(mid)
-        assert msg.status == "failed" and "UnknownRecipient" in msg.last_error
-        assert (await rt.get("swimming")).state == {"sessions_done": 0}
+        assert (msg.status, msg.attempts) == ("pending", 0)
+
+
+@pytest.mark.asyncio
+async def test_memory_from_one_wake_is_recalled_on_the_next(tmp_path):
+    memory = LocalMemoryStore(tmp_path / "mem.db")
+    script = Script()
+    try:
+        async with _runtime(tmp_path, script, memory=memory) as rt:
+            await rt.create("swimming", _spec(allowed_contracts=[]))
+            await rt.send("tester", "swimming", "nudge", {"note": "first"})
+            assert await rt.tick() == 1
+            assert "## Relevant memories" not in script.prompts[0]
+            await rt.send("tester", "swimming", "nudge", {"note": "second"})
+            assert await rt.tick() == 1
+        memories = script.prompts[0].split("## Relevant memories")[1].split("## How to act")[0]
+        assert '- [nudge] {"summary":"ok"}' in memories
+    finally:
+        await memory.close()
+
+
+@pytest.mark.asyncio
+async def test_create_rejects_bad_contract_tools(tmp_path):
+    long_type = "t" * 63
+    bad = {
+        "collision": [("b", "c.d", {"type": "object"}), ("b", "c_d", {"type": "object"})],
+        "too long": [("b", long_type, {"type": "object"})],
+        "not object": [("b", "s", {"type": "string"})],
+    }
+    for case, contracts in bad.items():
+        reg = ContractRegistry()
+        for address, mtype, schema in contracts:
+            reg.register(
+                Contract(address=address, message_type=mtype, payload_schema=schema, description="")
+            )
+        refs = [ContractRef(address=a, message_type=t) for a, t, _ in contracts]
+        case_dir = tmp_path / case.replace(" ", "_")
+        case_dir.mkdir()
+        async with _runtime(case_dir, Script(), contracts=reg) as rt:
+            with pytest.raises(ValueError):
+                await rt.create("swimming", _spec(allowed_contracts=refs))
+            with pytest.raises(UnknownRecipient):
+                await rt.get("swimming")
 
 
 @pytest.mark.asyncio
@@ -339,7 +473,8 @@ async def test_render_wake_prompt_sections_in_order():
         created_at=T0,
     )
     memories = [MemoryEntry(content="swam 2km last week", memory_type="episodic")]
-    prompt = render_wake_prompt(record, [msg], memories, T0)
+    known = frozenset({"swimming"})
+    prompt = render_wake_prompt(record, [msg], memories, T0, known_addresses=known)
     heads = ["## Now", "## Your state", "## New messages", "## Relevant memories", "## How to act"]
     positions = [prompt.index(h) for h in heads]
     assert positions == sorted(positions)
@@ -353,6 +488,7 @@ async def test_render_wake_prompt_sections_in_order():
             "type": "time_reply",
             "payload": {"slots": ["mon"]},
             "reply_to": "r0",
+            "can_reply": False,
         }
     ]
     assert prompt.rstrip().endswith(
@@ -360,4 +496,9 @@ async def test_render_wake_prompt_sections_in_order():
         "reply_to_message to answer a message, schedule_wake for reminders. "
         "Then return your output."
     )
-    assert "## Relevant memories" not in render_wake_prompt(record, [msg], [], T0)
+    assert "## Relevant memories" not in render_wake_prompt(
+        record, [msg], [], T0, known_addresses=known
+    )
+    assert '"can_reply": true' in render_wake_prompt(
+        record, [msg], [], T0, known_addresses=known | {"planner"}
+    )

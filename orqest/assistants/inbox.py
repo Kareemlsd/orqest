@@ -88,6 +88,15 @@ class Inbox:
             out.append(m.model_copy(update={"status": "processing", "attempts": m.attempts + 1}))
         return out
 
+    async def has_due_retry(self, recipient: str, now: datetime) -> bool:
+        """Whether any due pending message for ``recipient`` has been attempted before."""
+        cur = await self._db.execute(
+            "SELECT 1 FROM messages WHERE recipient=? AND status='pending'"
+            " AND available_at<=? AND attempts>0 LIMIT 1",
+            (recipient, to_iso(now)),
+        )
+        return await cur.fetchone() is not None
+
     async def complete(self, message_id: str) -> None:
         """Mark a message done."""
         await self._db.execute("UPDATE messages SET status='done' WHERE id=?", (message_id,))

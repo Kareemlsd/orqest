@@ -28,7 +28,8 @@ HOW_TO_ACT = (
     "Then return your output."
 )
 
-_MEMORY_QUERY_CHARS = 500
+MAX_TOOL_NAME_CHARS = 64
+"""Longest tool name model providers accept."""
 
 
 def render_wake_prompt(
@@ -36,6 +37,8 @@ def render_wake_prompt(
     messages: list[Message],
     memories: list[MemoryEntry],
     now: datetime,
+    *,
+    known_addresses: frozenset[str],
 ) -> str:
     """Render the user prompt for one wake of an LLM assistant.
 
@@ -44,6 +47,8 @@ def render_wake_prompt(
         messages: The batch of messages being processed.
         memories: Recalled memories; the section is omitted when empty.
         now: Current time (tz-aware).
+        known_addresses: Addresses that can receive messages; each message's
+            ``can_reply`` says whether its sender is one of them.
 
     Returns:
         Markdown with ``## Now``, ``## Your state``, ``## New messages``,
@@ -56,6 +61,7 @@ def render_wake_prompt(
             "type": m.type,
             "payload": m.payload,
             "reply_to": m.reply_to,
+            "can_reply": m.sender in known_addresses,
         }
         for m in messages
     ]
@@ -70,10 +76,17 @@ def render_wake_prompt(
     return "\n\n".join(sections)
 
 
-def memory_query(messages: list[Message]) -> str:
-    """Build the recall query for a batch: types and payload JSON, max 500 chars."""
-    text = " ".join(f"{m.type} {json.dumps(m.payload)}" for m in messages)
-    return text[:_MEMORY_QUERY_CHARS]
+def message_types(messages: list[Message]) -> list[str]:
+    """The batch's distinct message types, in first-seen order (the recall keys)."""
+    return list(dict.fromkeys(m.type for m in messages))
+
+
+def memory_content(messages: list[Message], output_json: str) -> str:
+    """Episodic memory text for a run: ``"[type, ...] <output json>"``.
+
+    The type prefix is what a later wake's per-type recall matches on.
+    """
+    return f"[{', '.join(message_types(messages))}] {output_json}"
 
 
 def contract_tool_name(contract: Contract) -> str:
@@ -81,8 +94,36 @@ def contract_tool_name(contract: Contract) -> str:
     return f"{contract.address}__{contract.message_type}".replace(".", "_")
 
 
+def check_contract_tools(contracts: list[Contract]) -> None:
+    """Check that ``contracts`` can become distinct, provider-safe tools.
+
+    Raises:
+        ValueError: If two contracts map to the same tool name, a name exceeds
+            64 characters, or a payload schema is not an object schema.
+    """
+    seen: dict[str, Contract] = {}
+    for contract in contracts:
+        name = contract_tool_name(contract)
+        ref = f"{contract.address}/{contract.message_type}"
+        if len(name) > MAX_TOOL_NAME_CHARS:
+            raise ValueError(f"contract tool name {name!r} for {ref} exceeds 64 characters")
+        if name in seen:
+            other = seen[name]
+            raise ValueError(
+                f"contracts {ref} and {other.address}/{other.message_type}"
+                f" both map to tool name {name!r}"
+            )
+        if contract.payload_schema.get("type") != "object":
+            raise ValueError(f"contract {ref} payload_schema must have type 'object'")
+        seen[name] = contract
+
+
 def _error(exc: Exception) -> str:
     return f"ERROR: {exc}"
+
+
+def _unreachable(address: str) -> str:
+    return f"ERROR: {address!r} cannot receive messages"
 
 
 def build_runtime_tools(
@@ -90,6 +131,8 @@ def build_runtime_tools(
     record: AssistantRecord,
     contracts: ContractRegistry,
     messages: list[Message],
+    *,
+    known_addresses: frozenset[str],
 ) -> list[Tool]:
     """Build every tool an LLM assistant may use during one wake.
 
@@ -99,6 +142,9 @@ def build_runtime_tools(
             contract tools.
         contracts: Registry holding the allowed contracts.
         messages: The batch being processed; replies may target only these.
+        known_addresses: Snapshot of addresses that can receive messages.
+            Sends to any other address return an error at tool time; the
+            commit still re-checks recipients authoritatively.
 
     Returns:
         ``update_state``, ``reply_to_message``, ``schedule_wake`` and one tool
@@ -121,19 +167,23 @@ def build_runtime_tools(
         msg = by_id.get(message_id)
         if msg is None:
             return "ERROR: unknown message id"
+        if msg.sender not in known_addresses:
+            return _unreachable(msg.sender)
         try:
             return f"queued: {ctx.reply(msg, message_type, payload)}"
         except (ValueError, TypeError) as exc:  # ContractViolation, bad address/payload
             return _error(exc)
 
     def schedule_wake(at_iso: str, reason: str) -> str:
-        """Schedule a one-off wake at an ISO-8601 time with a UTC offset."""
+        """Schedule a one-off wake at a future ISO-8601 time with a UTC offset."""
         try:
             at = datetime.fromisoformat(at_iso)
         except ValueError as exc:
             return _error(exc)
         if at.tzinfo is None or at.utcoffset() is None:
             return "ERROR: at_iso must include a timezone offset"
+        if at <= ctx.now:
+            return f"ERROR: at_iso must be after now ({ctx.now.isoformat()})"
         ctx.schedule_once(at, reason)
         return f"scheduled: {at.isoformat()}"
 
@@ -145,12 +195,14 @@ def build_runtime_tools(
             raise LookupError(
                 f"allowed contract {ref.address}/{ref.message_type} is not registered"
             )
-        tools.append(_contract_tool(ctx, contract))
+        tools.append(_contract_tool(ctx, contract, known_addresses))
     return tools
 
 
-def _contract_tool(ctx: WakeContext, contract: Contract) -> Tool:
+def _contract_tool(ctx: WakeContext, contract: Contract, known: frozenset[str]) -> Tool:
     def send(**payload: Any) -> str:
+        if contract.address not in known:
+            return _unreachable(contract.address)
         try:
             return f"queued: {ctx.send(contract.address, contract.message_type, payload)}"
         except (ValueError, TypeError) as exc:  # ContractViolation, bad address/payload

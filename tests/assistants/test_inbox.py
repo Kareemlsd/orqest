@@ -217,3 +217,20 @@ async def test_cancel_at_begin_leaves_no_dangling_transaction(tmp_path):
             assert not db.in_transaction
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_has_due_retry_only_for_due_attempted_pending(tmp_path):
+    db = await open_db(tmp_path / "a.db")
+    inbox = Inbox(db)
+    async with transaction(db):
+        mid = await inbox.enqueue(_msg("p"))
+        await inbox.enqueue(_msg("q"))
+        assert not await inbox.has_due_retry("p", NOW)  # never attempted
+        await inbox.claim("p", NOW, limit=1)
+        assert not await inbox.has_due_retry("p", NOW)  # processing, not pending
+        await inbox.fail(mid, "boom", NOW, backoff_base_s=60, max_attempts=5)
+        assert not await inbox.has_due_retry("p", NOW)  # backing off, not yet due
+        assert await inbox.has_due_retry("p", NOW + timedelta(minutes=2))
+        assert not await inbox.has_due_retry("q", NOW + timedelta(minutes=2))
+    await db.close()
