@@ -9,11 +9,15 @@ from datetime import datetime
 from typing import Any, Protocol
 
 from jsonschema import Draft202012Validator
+from pydantic_core import PydanticSerializationError
 
 from orqest.assistants.contracts import ContractRegistry
 from orqest.assistants.messages import Message
 from orqest.assistants.schedule import Wake
+from orqest.assistants.views import ViewValidationError
 from orqest.sandbox._identifiers import check_identifier
+from orqest.ui.registry import ComponentRegistry, default_registry
+from orqest.ui.view import ViewSpec, validate_view
 
 
 class StateValidationError(ValueError):
@@ -90,9 +94,9 @@ def check_persistable_state(state: Any, schema: dict[str, Any] | None) -> dict[s
 class WakeContext:
     """What a handler sees while processing one message.
 
-    Sends, state changes and scheduled wakes are buffered here; the runtime
-    commits them together with the message completion in one transaction, or
-    discards them all if the handler raises.
+    Sends, state changes, scheduled wakes and published views are buffered
+    here; the runtime commits them together with the message completion in one
+    transaction, or discards them all if the handler raises.
 
     Attributes:
         address: The assistant being run.
@@ -106,6 +110,10 @@ class WakeContext:
         state_schema: JSON Schema for the state, or ``None`` to accept any dict.
         contracts: Registry used to validate outgoing messages.
         clock: Timestamp source for outgoing messages; defaults to ``now``.
+        ui_registry: Components views may use; defaults to
+            :func:`orqest.ui.registry.default_registry`.
+        base_context: Binding context views are validated against (with
+            ``"state"`` replaced by the working state); defaults to empty.
     """
 
     def __init__(
@@ -117,6 +125,8 @@ class WakeContext:
         state_schema: dict[str, Any] | None,
         contracts: ContractRegistry,
         clock: Callable[[], datetime] | None = None,
+        ui_registry: ComponentRegistry | None = None,
+        base_context: dict[str, Any] | None = None,
     ) -> None:
         self.address = address
         self.now = now
@@ -126,6 +136,9 @@ class WakeContext:
         self._clock = clock or (lambda: now)
         self._outbox: list[Message] = []
         self._scheduled: list[Wake] = []
+        self._ui_registry = ui_registry
+        self._base_context = base_context if base_context is not None else {}
+        self._views: dict[str, ViewSpec] = {}
 
     @property
     def outbox(self) -> list[Message]:
@@ -136,6 +149,11 @@ class WakeContext:
     def scheduled(self) -> list[Wake]:
         """Buffered one-shot wakes (a copy)."""
         return list(self._scheduled)
+
+    @property
+    def views(self) -> list[ViewSpec]:
+        """Buffered views, one per name, in first-publish order (deep copies)."""
+        return [v.model_copy(deep=True) for v in self._views.values()]
 
     def send(
         self,
@@ -197,10 +215,39 @@ class WakeContext:
         """Buffer a one-shot wake at ``at`` (tz-aware)."""
         self._scheduled.append(Wake(kind="once", at=at, reason=reason))
 
+    def publish_view(self, spec: ViewSpec) -> None:
+        """Validate ``spec`` and buffer it, replacing any view of the same name.
+
+        The view is JSON round-tripped first, so the buffered copy is exactly
+        what will be persisted and later handler mutations cannot change it.
+        It is validated against the base context with ``"state"`` set to the
+        working state. Bindings that do not resolve are not problems (they
+        render as placeholders).
+
+        Raises:
+            TypeError: If ``spec`` is not a ``ViewSpec`` or is not
+                JSON-serialisable.
+            ViewValidationError: If the view has structural problems.
+        """
+        if not isinstance(spec, ViewSpec):
+            raise TypeError(f"spec must be a ViewSpec, got {type(spec).__name__}")
+        try:
+            spec = ViewSpec.model_validate_json(spec.model_dump_json())
+        except PydanticSerializationError as exc:
+            raise TypeError(f"view {spec.name!r} is not JSON-serialisable: {exc}") from exc
+        if self._ui_registry is None:
+            self._ui_registry = default_registry()
+        context = {**self._base_context, "state": self.state}
+        problems = validate_view(spec, self._ui_registry, context)
+        if problems:
+            raise ViewValidationError(spec.name, problems)
+        self._views[spec.name] = spec
+
     def validate(self) -> None:
         """Check everything buffered can be persisted (handlers may mutate directly).
 
-        Normalises ``state`` to its JSON form.
+        Normalises ``state`` to its JSON form. Views need no check here: they
+        are validated and JSON round-tripped when published.
 
         Raises:
             StateValidationError: If the working state is not a JSON-serialisable

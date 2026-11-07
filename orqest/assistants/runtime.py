@@ -38,9 +38,11 @@ from orqest.assistants.schedule import Wake
 from orqest.assistants.scheduler import Scheduler
 from orqest.assistants.spec import AssistantSpec
 from orqest.assistants.store import AssistantRecord, AssistantStatus, AssistantStore
+from orqest.assistants.views import ViewStore
 from orqest.memory.store import MemoryEntry, MemoryFilter, MemoryStore
 from orqest.observability.events import AgentEvent
 from orqest.sandbox._identifiers import check_identifier
+from orqest.ui.registry import ComponentRegistry, default_registry
 
 if TYPE_CHECKING:
     import aiosqlite
@@ -67,12 +69,17 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+async def _state_view_context(record: AssistantRecord) -> dict[str, Any]:
+    return {"state": record.state}
+
+
 class AssistantRuntime:
     """Runs durable assistants over one SQLite database.
 
     Every processed message is either fully committed (state change, outgoing
-    messages and the message's completion in one transaction) or leaves no
-    trace beyond a retry/failure record. Use as an async context manager.
+    messages, scheduled wakes, published views and the message's completion in
+    one transaction) or leaves no trace beyond a retry/failure record. Use as
+    an async context manager.
 
     Args:
         db_path: SQLite database file (created if missing).
@@ -92,6 +99,14 @@ class AssistantRuntime:
             expiry the run fails with ``TimeoutError`` and goes through the
             normal retry / dead-letter path. ``None`` disables the limit.
             :meth:`tick` waits for its slowest recipient, up to this limit.
+        ui_registry: Components assistants' views may use; defaults to
+            :func:`orqest.ui.registry.default_registry`.
+        view_context: Async builder of the binding context views are
+            validated against, awaited once per run (outside any transaction,
+            within ``run_timeout_s``) with a copy of the assistant's record.
+            Its ``"state"`` key is replaced by the run's working state when a
+            view is published. Defaults to ``{"state": record.state}``. A
+            builder exception fails the run (normal retry path).
 
     Raises:
         ValueError: If ``run_timeout_s`` is not positive.
@@ -110,6 +125,8 @@ class AssistantRuntime:
         max_attempts: int = 5,
         backoff_base_s: float = 2.0,
         run_timeout_s: float | None = 300.0,
+        ui_registry: ComponentRegistry | None = None,
+        view_context: Callable[[AssistantRecord], Awaitable[dict[str, Any]]] | None = None,
     ) -> None:
         if run_timeout_s is not None and run_timeout_s <= 0:
             raise ValueError("run_timeout_s must be positive or None")
@@ -123,10 +140,13 @@ class AssistantRuntime:
         self._max_attempts = max_attempts
         self._backoff_base_s = backoff_base_s
         self._run_timeout_s = run_timeout_s
+        self._ui_registry = ui_registry if ui_registry is not None else default_registry()
+        self._view_context = view_context if view_context is not None else _state_view_context
         self._db: aiosqlite.Connection | None = None
         self._inbox: Inbox | None = None
         self._store: AssistantStore | None = None
         self._scheduler: Scheduler | None = None
+        self._views: ViewStore | None = None
         self._handlers: dict[str, CodeHandler] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._warned_blockers: set[tuple[str, str]] = set()
@@ -142,6 +162,7 @@ class AssistantRuntime:
         self._inbox = Inbox(self._db)
         self._store = AssistantStore(self._db)
         self._scheduler = Scheduler(self._db, self._inbox, self._store)
+        self._views = ViewStore(self._db)
         try:
             async with transaction(self._db):
                 dead = await self._inbox.fail_exhausted(self._max_attempts)
@@ -161,7 +182,7 @@ class AssistantRuntime:
 
     async def _close(self) -> None:
         db, self._db, self._inbox, self._store = self._db, None, None, None
-        self._scheduler = None
+        self._scheduler, self._views = None, None
         self._handlers.clear()
         self._locks.clear()
         if db is not None:
@@ -506,6 +527,11 @@ class AssistantRuntime:
         assert self._scheduler is not None
         return self._scheduler
 
+    def _view_store(self) -> ViewStore:
+        self._conn()
+        assert self._views is not None
+        return self._views
+
     async def schedule_once(self, address: str, at: datetime, reason: str) -> str:
         """Persist a one-shot wake for an assistant.
 
@@ -757,28 +783,22 @@ class AssistantRuntime:
         """Run ``run`` on a fresh context, then commit or fail the whole batch.
 
         The single validate → commit → fail path shared by code and llm
-        assistants. ``run`` executes outside any transaction (it may be slow),
-        bounded by ``run_timeout_s``. A ``CancelledError`` from ``run`` while
-        this task is not being cancelled (e.g. a library's cancelled future)
-        is an ordinary failure; a real cancellation propagates.
+        assistants. The view-context builder and ``run`` execute outside any
+        transaction (they may be slow), together bounded by ``run_timeout_s``.
+        A ``CancelledError`` from ``run`` while this task is not being
+        cancelled (e.g. a library's cancelled future) is an ordinary failure;
+        a real cancellation propagates.
 
         Returns:
             ``len(batch)`` if committed, else ``0`` (every message failed).
         """
         address = record.address
         db, inbox, store = self._conn()
-        ctx = WakeContext(
-            address=address,
-            now=self._clock(),
-            state=record.state,
-            state_schema=record.state_schema,
-            contracts=self._contracts,
-            clock=self._clock,
-        )
         timeout = asyncio.timeout(self._run_timeout_s)
         try:
             try:
                 async with timeout:
+                    ctx = await self._new_context(record)
                     await run(ctx)
             except TimeoutError as exc:
                 if timeout.expired():
@@ -806,12 +826,34 @@ class AssistantRuntime:
                     await inbox.enqueue(out)
                 for wake in ctx.scheduled:
                     await self._sched().add_once(address, wake, ctx.now)
+                for view in ctx.views:
+                    await self._view_store().put(address, view)
                 for msg in batch:
                     await inbox.complete(msg.id)
         except UnknownRecipient as exc:
             await self._fail(address, batch, exc)
             return 0
         return len(batch)
+
+    async def _new_context(self, record: AssistantRecord) -> WakeContext:
+        """Build a run's context, awaiting the view-context builder first.
+
+        The builder gets a deep copy of ``record`` so it cannot alter the
+        run's inputs. It must return a dict.
+        """
+        base_context = await self._view_context(record.model_copy(deep=True))
+        if not isinstance(base_context, dict):
+            raise TypeError(f"view_context must return a dict, got {type(base_context).__name__}")
+        return WakeContext(
+            address=record.address,
+            now=self._clock(),
+            state=record.state,
+            state_schema=record.state_schema,
+            contracts=self._contracts,
+            clock=self._clock,
+            ui_registry=self._ui_registry,
+            base_context=base_context,
+        )
 
     async def _fail(self, address: str, batch: list[Message], exc: BaseException) -> None:
         """Record ``exc`` against every message of the batch (retry or dead-letter)."""

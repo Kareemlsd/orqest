@@ -55,6 +55,13 @@ CREATE TABLE IF NOT EXISTS wakes (
     next_run TEXT,
     active INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS views (
+    address TEXT NOT NULL,
+    name TEXT NOT NULL,
+    spec_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(address, name)
+);
 """
 
 
@@ -75,7 +82,9 @@ def from_iso(s: str) -> datetime:
 
 SCHEMA_VERSION = 1
 """Stamped into ``PRAGMA user_version``. There is no migration code yet: a
-future schema change bumps this and adds the upgrade path."""
+future schema change bumps this and adds the upgrade path. Purely additive
+``CREATE ... IF NOT EXISTS`` tables (such as ``views``) need no bump: every
+open creates them on existing files."""
 
 
 async def open_db(path: str | Path) -> aiosqlite.Connection:
