@@ -1,0 +1,175 @@
+import pytest
+from pydantic import ValidationError
+
+from orqest.ui import default_registry
+from orqest.ui.components.layout import LayoutComponent
+from orqest.ui.view import (
+    BindingError,
+    ViewNode,
+    ViewSpec,
+    fallback_view,
+    resolve_path,
+    resolve_view,
+    validate_view,
+)
+
+CTX = {
+    "state": {
+        "plan": {"today": {"drills": [{"id": "d1", "label": "4×50m", "checked": False}]}},
+        "done": 3,
+    }
+}
+
+
+def _spec(*children, name="main"):
+    return ViewSpec(
+        name=name, root=ViewNode(id="root", component_type="layout", children=list(children))
+    )
+
+
+def _drills(path="state.plan.today.drills"):
+    return ViewNode(id="drills", component_type="checklist", bindings={"items": path})
+
+
+def test_binding_resolves_into_data():
+    rv = resolve_view(_spec(_drills()), default_registry(), CTX)
+    assert rv.blocks["drills"]["data"]["items"][0]["label"] == "4×50m"
+    assert rv.problems == []
+
+
+def test_missing_binding_becomes_placeholder():
+    rv = resolve_view(_spec(_drills("state.plan.tomorrow.drills")), default_registry(), CTX)
+    assert rv.blocks["drills"]["component_type"] == "text"
+    assert "state.plan.tomorrow.drills" in rv.problems[0]
+
+
+def test_invalid_data_becomes_placeholder():
+    node = ViewNode(id="tile", component_type="stat_tile", bindings={"value": "state.plan"})
+    rv = resolve_view(_spec(node), default_registry(), CTX)
+    assert rv.blocks["tile"]["component_type"] == "text"
+    assert len(rv.problems) == 1 and "tile" in rv.problems[0]
+
+
+def test_unknown_component_type_becomes_placeholder():
+    rv = resolve_view(_spec(ViewNode(id="x", component_type="nope")), default_registry(), CTX)
+    assert rv.blocks["x"]["component_type"] == "text"
+    assert rv.problems == ["unknown component_type 'nope' at node 'x'"]
+
+
+def test_hints_and_view_name_in_metadata():
+    node = ViewNode(
+        id="drills",
+        component_type="checklist",
+        bindings={"items": "state.plan.today.drills"},
+        hints={"importance": "primary", "size": "wide", "group": "g"},
+    )
+    rv = resolve_view(_spec(node, name="home"), default_registry(), CTX)
+    meta = rv.blocks["drills"]["metadata"]
+    assert meta == {
+        "hints": {"importance": "primary", "size": "wide", "group": "g"},
+        "view": "home",
+    }
+    # placeholders keep id, hints and view name
+    bad = ViewNode(id="b", component_type="nope", hints={"importance": "glanceable"})
+    rv2 = resolve_view(_spec(bad, name="home"), default_registry(), CTX)
+    assert rv2.tree["data"]["children"][0]["component_id"] == "b"
+    assert rv2.blocks["b"]["metadata"]["hints"]["importance"] == "glanceable"
+    assert rv2.blocks["b"]["metadata"]["view"] == "home"
+
+
+def test_tree_nests_children_like_layout_component():
+    rv = resolve_view(_spec(_drills()), default_registry(), CTX)
+    layout = LayoutComponent.model_validate(rv.tree)
+    assert layout.data.children[0]["component_id"] == "drills"
+    assert "children" not in rv.blocks["root"]["data"]
+
+
+def test_degraded_layout_keeps_no_children():
+    inner = ViewNode(
+        id="inner",
+        component_type="layout",
+        bindings={"direction": "state.done"},
+        children=[ViewNode(id="leaf", component_type="text", data={"content": "hi"})],
+    )
+    rv = resolve_view(_spec(inner), default_registry(), CTX)
+    assert rv.blocks["inner"]["component_type"] == "text"
+    assert "leaf" not in rv.blocks
+
+
+def test_resolve_path_indexes_lists():
+    assert resolve_path(CTX, "state.plan.today.drills.0.id") == "d1"
+
+
+@pytest.mark.parametrize("path", ["state.nope", "state.plan.today.drills.5", "state.done.x"])
+def test_resolve_path_errors(path):
+    with pytest.raises(BindingError):
+        resolve_path(CTX, path)
+
+
+def test_duplicate_ids_across_nesting_rejected():
+    with pytest.raises(ValidationError):
+        _spec(
+            ViewNode(
+                id="a",
+                component_type="layout",
+                children=[ViewNode(id="root", component_type="text", data={"content": "x"})],
+            )
+        )
+
+
+def test_children_only_on_layout():
+    with pytest.raises(ValidationError):
+        ViewNode(
+            id="t",
+            component_type="text",
+            children=[ViewNode(id="c", component_type="text")],
+        )
+    with pytest.raises(ValidationError):
+        ViewNode(id="l", component_type="layout", data={"children": []})
+
+
+def test_root_must_be_layout():
+    with pytest.raises(ValidationError):
+        ViewSpec(name="main", root=ViewNode(id="root", component_type="text"))
+
+
+@pytest.mark.parametrize("path", ["state..x", "1state", "state.-1"])
+def test_bad_binding_path_rejected(path):
+    with pytest.raises(ValidationError):
+        ViewNode(id="n", component_type="text", bindings={"content": path})
+
+
+def test_bad_ids_and_names_rejected():
+    with pytest.raises(ValidationError):
+        ViewNode(id="../x", component_type="text")
+    with pytest.raises(ValidationError):
+        _spec(name="bad name")
+
+
+def test_fallback_view_renders_state():
+    rv = resolve_view(fallback_view("main"), default_registry(), CTX)
+    assert rv.problems == []
+    assert rv.blocks["state"]["component_type"] == "json_viewer"
+    assert rv.blocks["state"]["data"]["data"] == CTX["state"]
+
+
+def test_spec_roundtrips_json():
+    spec = _spec(_drills())
+    assert ViewSpec.model_validate_json(spec.model_dump_json()) == spec
+
+
+def test_validate_view_ignores_unresolved_bindings():
+    spec = _spec(_drills("state.plan.tomorrow.drills"))
+    assert validate_view(spec, default_registry(), CTX) == []
+    assert resolve_view(spec, default_registry(), CTX).problems
+
+
+def test_validate_view_reports_unknown_type_and_bad_literal_data():
+    spec = _spec(
+        ViewNode(id="x", component_type="nope"),
+        ViewNode(id="t", component_type="text", data={"content": 5, "variant": "zzz"}),
+    )
+    problems = validate_view(spec, default_registry(), CTX)
+    assert len(problems) == 2
+    assert any("unknown component_type 'nope' at node 'x'" in p for p in problems)
+    assert any("'t'" in p for p in problems)
