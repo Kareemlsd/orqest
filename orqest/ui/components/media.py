@@ -12,8 +12,8 @@ MediaKind = Literal["image", "video", "audio"]
 
 
 def _check_url(value: str, field: str) -> None:
-    if not value.startswith(("https://", "http://")):
-        raise ValueError(f"{field} must start with https:// or http://")
+    if not value.startswith("https://"):
+        raise ValueError(f"{field} must start with https://")
 
 
 class MediaComponentData(BaseModel):

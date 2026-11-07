@@ -124,6 +124,10 @@ class AssistantRuntime:
         view_context_timeout_s: Budget for one ``view_context`` call, capped
             by ``run_timeout_s``; ``None`` leaves only that cap. On expiry the
             default context is used, as for a builder exception.
+        default_views: View names every assistant shows: each one it has not
+            published is a :func:`~orqest.ui.view.fallback_view` of its state
+            (emitted, rendered and listed like a stored view; a stored view
+            of the same name wins).
 
     Raises:
         ValueError: If ``run_timeout_s`` or ``view_context_timeout_s`` is
@@ -146,6 +150,7 @@ class AssistantRuntime:
         ui_registry: ComponentRegistry | None = None,
         view_context: Callable[[AssistantRecord], Awaitable[dict[str, Any]]] | None = None,
         view_context_timeout_s: float | None = 5.0,
+        default_views: tuple[str, ...] = (),
     ) -> None:
         if run_timeout_s is not None and run_timeout_s <= 0:
             raise ValueError("run_timeout_s must be positive or None")
@@ -164,7 +169,9 @@ class AssistantRuntime:
         self._ui_registry = ui_registry if ui_registry is not None else default_registry()
         budgets = [t for t in (view_context_timeout_s, run_timeout_s) if t is not None]
         self._view_context = SafeViewContext(view_context, min(budgets) if budgets else None)
-        self._view_svc = ViewService(self._ui_registry, self._view_context, bus, run_timeout_s)
+        self._view_svc = ViewService(
+            self._ui_registry, self._view_context, bus, run_timeout_s, default_views
+        )
         self._live = self._view_svc.live  # the last-emitted cache (inspected by tests)
         self._db: aiosqlite.Connection | None = None
         self._inbox: Inbox | None = None
@@ -827,10 +834,14 @@ class AssistantRuntime:
         run, so a view-context builder that calls a lifecycle method on it
         gets ``RuntimeError`` instead of waiting on that lock.
         """
-        db, _, store = self._conn()
+        if self._view_svc.live is None:
+            return
         token = _CURRENT_RUN.set((self, address))
         try:
+            db, _, store = self._conn()
             await self._view_svc.emit(db, store, self._view_store(), address, published)
+        except Exception as exc:  # emission never fails a commit
+            logger.warning("live view emission for {a} failed: {e!r}", a=address, e=exc)
         finally:
             _CURRENT_RUN.reset(token)
 
@@ -853,7 +864,7 @@ class AssistantRuntime:
         return await self._view_svc.render(record, name, spec)
 
     async def list_views(self, address: str) -> list[str]:
-        """Names of ``address``'s stored views, sorted.
+        """Names of ``address``'s views (stored plus default fallbacks), sorted.
 
         Raises:
             UnknownRecipient: If the assistant is missing or retired.
@@ -861,7 +872,8 @@ class AssistantRuntime:
         db, _, store = self._conn()
         async with transaction(db):
             await self._active_record(store, address)
-            return [v.name for v in await self._view_store().list(address)]
+            stored = await self._view_store().list(address)
+        return [v.name for v in self._view_svc.effective(stored)]
 
     async def refresh_views(self, address: str) -> None:
         """Re-resolve ``address``'s views and emit what changed, as after a commit.

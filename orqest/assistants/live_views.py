@@ -260,6 +260,9 @@ class ViewService:
         bus: Where live events go; ``None`` disables emission.
         run_timeout_s: Bound on one emission (database reads, the builder and
             ``bus.emit``), or ``None`` for no limit.
+        default_views: View names every assistant shows even when it has not
+            published them; each gets :func:`orqest.ui.view.fallback_view`
+            until a stored view of that name replaces it.
     """
 
     def __init__(
@@ -268,11 +271,21 @@ class ViewService:
         view_context: SafeViewContext,
         bus: EventBus | None,
         run_timeout_s: float | None,
+        default_views: tuple[str, ...] = (),
     ) -> None:
+        self._default_views = tuple(dict.fromkeys(default_views))
         self._registry = registry
         self._view_context = view_context
         self._run_timeout_s = run_timeout_s
         self.live = None if bus is None else LiveViews(bus, registry)
+
+    def effective(self, stored: list[ViewSpec]) -> list[ViewSpec]:
+        """Stored views plus a fallback for each default name not stored, sorted by name."""
+        by_name = {v.name: v for v in stored}
+        for name in self._default_views:
+            if name not in by_name:
+                by_name[name] = fallback_view(name)
+        return [by_name[n] for n in sorted(by_name)]
 
     async def base_context(self, record: AssistantRecord) -> dict[str, Any]:
         """Binding context for a run of ``record`` (before its state is swapped in)."""
@@ -303,7 +316,7 @@ class ViewService:
             async with asyncio.timeout(self._run_timeout_s):
                 async with transaction(db):
                     record = await store.get_decodable(address)
-                    views = await view_store.list(address)
+                    views = self.effective(await view_store.list(address))
                 if record is None or not views:
                     return
                 context = await self.resolution_context(record)

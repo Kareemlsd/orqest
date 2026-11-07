@@ -89,7 +89,7 @@ def test_media_roundtrip():
             data=MediaComponentData(
                 kind="video",
                 url="https://x.test/a.mp4",
-                poster="http://x.test/p.png",
+                poster="https://x.test/p.png",
                 caption="c",
             ),
         )
@@ -153,3 +153,15 @@ def test_media_rejects_bad_poster_scheme():
 def test_media_rejects_poster_on_image():
     with pytest.raises(ValidationError):
         MediaComponentData(kind="image", url="https://x.test/a", poster="https://x.test/p")
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"kind": "image", "url": "http://x"},
+        {"kind": "video", "url": "https://x.test/a.mp4", "poster": "http://x"},
+    ],
+)
+def test_media_rejects_http(kwargs):
+    with pytest.raises(ValidationError, match="https://"):
+        MediaComponentData(**kwargs)

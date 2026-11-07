@@ -143,3 +143,90 @@ async def test_builder_lifecycle_call_during_rollback_or_refresh_emission_raises
         _assert_guarded(builder, logs)
         await asyncio.wait_for(rt.pause("coach"), 2)
         assert (await rt.get("coach")).status == "paused"
+
+
+# --- default_views: fallback screens -------------------------------------------------
+
+
+class _Plain:
+    async def handle(self, m, ctx):
+        if m.type == "publish":
+            ctx.publish_view(
+                ViewSpec(
+                    name="page",
+                    root=ViewNode(
+                        id="root",
+                        component_type="layout",
+                        children=[ViewNode(id="t", component_type="text", data={"content": "hi"})],
+                    ),
+                )
+            )
+        else:
+            ctx.update_state(m.payload)
+
+
+def _events(bus: EventBus) -> list:
+    seen: list = []
+    bus.subscribe_all(lambda e: seen.append(e) if e.event_type.startswith("ui.view.") else None)
+    return seen
+
+
+async def _step(rt: AssistantRuntime, kind: str, payload: dict | None = None) -> None:
+    await rt.send("t", "coach", kind, payload or {})
+    assert await rt.tick() == 1
+
+
+@pytest.mark.asyncio
+async def test_default_views_emit_fallback_for_viewless_assistant(tmp_path):
+    bus = EventBus()
+    seen = _events(bus)
+    async with AssistantRuntime(
+        tmp_path / "r.db", clock=lambda: T0, bus=bus, default_views=("card", "page")
+    ) as rt:
+        await rt.register_code("coach", _Plain(), initial_state={"n": 1})
+        await _step(rt, "set", {"n": 2})
+        inits = {e.data["view"]: e for e in seen if e.event_type == "ui.view.init"}
+        assert set(inits) == {"card", "page"} and len(seen) == 2
+        kids = inits["page"].data["tree"]["data"]["children"]
+        assert [c["component_type"] for c in kids] == ["json_viewer"]
+        seen.clear()
+        await _step(rt, "set", {"n": 3})
+        assert {e.event_type for e in seen} == {"ui.view.delta"} and len(seen) == 2
+
+
+@pytest.mark.asyncio
+async def test_published_view_replaces_fallback(tmp_path):
+    bus = EventBus()
+    seen = _events(bus)
+    async with AssistantRuntime(
+        tmp_path / "r.db", clock=lambda: T0, bus=bus, default_views=("card", "page")
+    ) as rt:
+        await rt.register_code("coach", _Plain(), initial_state={"n": 1})
+        await _step(rt, "set", {"n": 2})
+        seen.clear()
+        await _step(rt, "publish")
+        [event] = [e for e in seen if e.data["view"] == "page"]
+        assert event.event_type == "ui.view.init"
+        assert all(e.data["view"] != "card" for e in seen)  # card unchanged: no event
+        snap = await rt.render_view("coach", "page")
+        assert snap.resolved.tree["data"]["children"][0]["component_type"] == "text"
+
+
+@pytest.mark.asyncio
+async def test_list_views_includes_defaults(tmp_path):
+    async with AssistantRuntime(
+        tmp_path / "r.db", clock=lambda: T0, default_views=("card", "page")
+    ) as rt:
+        await rt.register_code("coach", _Plain(), initial_state={})
+        assert await rt.list_views("coach") == ["card", "page"]
+        await _step(rt, "publish")
+        assert await rt.list_views("coach") == ["card", "page"]
+        async with AssistantRuntime(tmp_path / "s.db", clock=lambda: T0) as bare:
+            await bare.register_code("coach", _Plain(), initial_state={})
+            assert await bare.list_views("coach") == []
+
+
+@pytest.mark.asyncio
+async def test_emit_views_without_bus_never_touches_connection(tmp_path):
+    rt = AssistantRuntime(tmp_path / "r.db", clock=lambda: T0)  # never opened
+    await rt._emit_views("coach", [])  # would raise from _conn() if reached
