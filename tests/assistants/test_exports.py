@@ -88,10 +88,10 @@ async def test_run_forever_survives_a_stray_cancelled_error_from_a_handler(tmp_p
 async def test_run_forever_propagates_fatal_errors(tmp_path):
     async with AssistantRuntime(tmp_path / "r.db") as rt:
 
-        async def boom() -> int:
+        async def boom(now) -> list[str]:
             raise RuntimeError("db gone")
 
-        rt.tick = boom  # type: ignore[method-assign]
+        rt._due_runnable = boom  # type: ignore[method-assign]
         with pytest.raises(RuntimeError, match="db gone"):
             await rt.run_forever(poll_interval_s=0.01)
 

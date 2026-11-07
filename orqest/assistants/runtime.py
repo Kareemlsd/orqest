@@ -40,6 +40,7 @@ from orqest.assistants.scheduler import Scheduler
 from orqest.assistants.spec import AssistantSpec
 from orqest.assistants.store import AssistantRecord, AssistantStatus, AssistantStore
 from orqest.assistants.views import ViewStore
+from orqest.assistants.workers import supervise
 from orqest.memory.store import MemoryStore
 from orqest.observability.events import AgentEvent
 from orqest.sandbox._identifiers import check_identifier
@@ -600,21 +601,8 @@ class AssistantRuntime:
                 crash-early: the run loop treats them as fatal. Everything is
                 rolled back and the in-flight message is recovered on restart.
         """
-        db, inbox, store = self._conn()
         now = self._clock()
-        async with transaction(db):
-            await self._sched().fire_due(now)  # wakes fired now are processed now
-        async with transaction(db):
-            recipients = await inbox.pending_recipients(now)
-            records = [await store.get_decodable(a) for a in recipients]
-        for r in records:
-            if r is not None and r.kind == "llm" and r.status == "active" and self._factory:
-                reason = llm_blocker(r, self._contracts)
-                # Its messages wait until it can run; say so once, not every tick.
-                if reason is not None and (r.address, reason) not in self._warned_blockers:
-                    self._warned_blockers.add((r.address, reason))
-                    logger.warning("assistant {a} not run: {r}", a=r.address, r=reason)
-        runnable = [r.address for r in records if r is not None and self._runnable(r)]
+        runnable = await self._due_runnable(now)
         tasks = [asyncio.create_task(self._run_recipient(a, now)) for a in runnable]
         try:
             counts = await asyncio.gather(*tasks)
@@ -629,19 +617,43 @@ class AssistantRuntime:
         return sum(counts)
 
     async def run_forever(self, poll_interval_s: float = 0.5) -> None:
-        """Call :meth:`tick` in a loop until cancelled.
+        """Process messages until cancelled, one worker task per recipient.
 
-        Sleeps ``poll_interval_s`` only after a tick that completed nothing, so
-        a backlog drains without delay. Cancelling the task stops the loop and
-        the ``CancelledError`` propagates (standard asyncio: awaiting the
-        cancelled task raises it). Cancel it before leaving the runtime's
-        ``async with`` block. Any other exception, including database errors
-        from the runtime's own transactions, is fatal and propagates
-        (crash-early); in-flight messages are recovered on the next start.
+        Unlike :meth:`tick`, a slow recipient never delays the others: each
+        runnable recipient with due messages gets its own worker (one run, as
+        in a tick), never two at once. The loop sleeps up to
+        ``poll_interval_s`` only when no worker started or finished, waking
+        early when one finishes, so a backlog drains without delay. Cancelling
+        it cancels and awaits every worker, then the ``CancelledError``
+        propagates; cancel it before leaving the runtime's ``async with``.
+
+        Raises:
+            BaseException: Fatal errors, as for :meth:`tick` (a handler's
+                ``BaseException``, the runtime's own transaction errors),
+                after every other worker is cancelled and awaited.
         """
-        while True:
-            if await self.tick() == 0:
-                await asyncio.sleep(poll_interval_s)
+        await supervise(self._due_runnable, self._run_recipient, self._clock, poll_interval_s)
+
+    async def _due_runnable(self, now: datetime) -> list[str]:
+        """Fire due wakes, then list the runnable recipients that have due messages.
+
+        A due llm recipient blocked by :func:`llm_blocker` is skipped and
+        logged once per ``(address, reason)``.
+        """
+        db, inbox, store = self._conn()
+        async with transaction(db):
+            await self._sched().fire_due(now)  # wakes fired now are processed now
+        async with transaction(db):
+            recipients = await inbox.pending_recipients(now)
+            records = [await store.get_decodable(a) for a in recipients]
+        for r in records:
+            if r is not None and r.kind == "llm" and r.status == "active" and self._factory:
+                reason = llm_blocker(r, self._contracts)
+                # Its messages wait until it can run; say so once, not every poll.
+                if reason is not None and (r.address, reason) not in self._warned_blockers:
+                    self._warned_blockers.add((r.address, reason))
+                    logger.warning("assistant {a} not run: {r}", a=r.address, r=reason)
+        return [r.address for r in records if r is not None and self._runnable(r)]
 
     def _lock_for(self, address: str) -> asyncio.Lock:
         lock = self._locks.get(address)
