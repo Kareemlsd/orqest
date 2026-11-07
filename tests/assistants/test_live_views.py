@@ -9,7 +9,7 @@ from loguru import logger
 from pydantic_ai.messages import ModelResponse, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
-from orqest.assistants import AssistantRuntime, AssistantSpec, UnknownRecipient
+from orqest.assistants import AssistantRuntime, AssistantSpec, UnknownRecipient, ViewSnapshot
 from orqest.assistants._db import transaction
 from orqest.assistants.views import ViewStore
 from orqest.autonomy.factory import AgentFactory
@@ -17,7 +17,7 @@ from orqest.autonomy.spec import AgentSpec
 from orqest.observability import EventBus
 from orqest.observability.events import AgentEvent
 from orqest.ui.registry import default_registry
-from orqest.ui.view import ViewNode, ViewSpec, fallback_view, resolve_view
+from orqest.ui.view import ViewNode, ViewSpec, apply_deltas, fallback_view, resolve_view
 
 T0 = datetime(2026, 11, 9, 12, 0, tzinfo=UTC)
 
@@ -115,6 +115,7 @@ async def test_publish_emits_init(tmp_path):
         "address": "coach",
         "view": "today",
         "version": 1,
+        "seq": 1,
         "tree": _expected_tree(_today(), _state()),
     }
 
@@ -134,6 +135,7 @@ async def test_state_change_emits_only_changed_blocks(tmp_path):
         "address": "coach",
         "view": "today",
         "version": 1,
+        "seq": 2,
         "deltas": [
             {
                 "component_id": "drills",
@@ -290,10 +292,14 @@ async def test_render_view_snapshot_and_fallback(tmp_path):
         await _commit(rt, "publish")
     async with _runtime(tmp_path, bus) as rt:
         await rt.register_code("coach", Coach())
+        # After a restart the cache is empty: a fresh resolution with seq 0.
         snap = await rt.render_view("coach", "today")
-        assert snap == resolve_view(_today(), default_registry(), {"state": _state()})
-        assert await rt.render_view("coach", "week") == resolve_view(
-            fallback_view("week"), default_registry(), {"state": _state()}
+        assert snap == ViewSnapshot(
+            resolved=resolve_view(_today(), default_registry(), {"state": _state()}), seq=0
+        )
+        assert await rt.render_view("coach", "week") == ViewSnapshot(
+            resolved=resolve_view(fallback_view("week"), default_registry(), {"state": _state()}),
+            seq=0,
         )
         with pytest.raises(UnknownRecipient):
             await rt.render_view("nobody", "today")
@@ -331,7 +337,7 @@ async def test_render_view_uses_view_context_builder(tmp_path):
         await rt.register_code("coach", Coach(view), initial_state=_state())
         await _commit(rt, "publish")
         snap = await rt.render_view("coach", "totals")
-    assert snap.blocks["total"]["data"]["value"] == 42
+    assert snap.resolved.blocks["total"]["data"]["value"] == 42 and snap.seq == 0
 
 
 @pytest.mark.asyncio
@@ -474,7 +480,7 @@ async def _republish_cycle(tmp_path, first: ViewSpec, second: ViewSpec) -> list[
         snap = await rt.render_view("coach", "today")
     [event] = rec.view_events()
     assert event.event_type == "ui.view.init"
-    assert event.data["tree"] == snap.tree
+    assert event.data["tree"] == snap.resolved.tree and event.data["seq"] == snap.seq
     return [event]
 
 
@@ -641,7 +647,7 @@ async def test_render_view_on_paused_address(tmp_path):
         await _commit(rt, "publish")
         await rt.pause("coach")
         snap = await rt.render_view("coach", "today")
-    assert snap.tree == _expected_tree(_today(), _state())
+    assert snap.resolved.tree == _expected_tree(_today(), _state())
 
 
 class MutatingSubscriber:
@@ -662,7 +668,7 @@ async def test_subscribers_cannot_corrupt_the_cache(tmp_path):
     async with _runtime(tmp_path, bus) as rt:
         await rt.register_code("coach", Coach(), initial_state=_state())
         await _commit(rt, "publish")
-        _, cached = rt._live._last[("coach", "today")]  # internal: the cached resolution
+        _, cached, _ = rt._live._last[("coach", "today")]  # internal: the cached resolution
         assert len(cached.tree["data"]["children"]) == 2
         rec.clear()
         await _commit(rt, "tick", {"id": "kick"})
@@ -693,3 +699,286 @@ async def test_base_exception_mid_send_drops_cache_entry():
     with pytest.raises(KeyboardInterrupt):
         await live.emit("coach", [_today()], {"state": _state(streak=4)}, [])
     assert live.cached("coach") == []  # no stale entry: the next emission re-inits
+
+
+# --- renderer contract, list_views / refresh_views (P2-R7) -------------------
+
+
+def _blocks_of(tree: dict) -> dict:
+    """Flatten a resolved tree into a block map (what a renderer keeps)."""
+    out = {}
+    stack = [tree]
+    while stack:
+        comp = stack.pop()
+        data = {k: v for k, v in comp["data"].items() if k != "children"}
+        out[comp["component_id"]] = {
+            "component_type": comp["component_type"],
+            "data": data,
+            "metadata": comp["metadata"],
+        }
+        stack.extend(comp["data"].get("children", []))
+    return out
+
+
+class ContractRenderer:
+    """A renderer that follows the documented contract for one view.
+
+    Subscribe first, then snapshot; drop events with ``seq <= last``; an init
+    replaces the tree; a delta applies only when ``seq == last + 1``; anything
+    else (a gap, an unknown id, a type mismatch) refetches the snapshot.
+    """
+
+    def __init__(self, rt: AssistantRuntime, bus: EventBus, address: str, view: str) -> None:
+        self.rt, self.address, self.view = rt, address, view
+        self.pending: list[AgentEvent] = []
+        self.refetches = 0
+        bus.subscribe_all(self._on)
+        self.blocks: dict = {}
+        self.last = -1
+
+    def _on(self, event: AgentEvent) -> None:
+        if event.event_type.startswith("ui.view.") and event.data.get("view") == self.view:
+            self.pending.append(event)
+
+    async def snapshot(self) -> None:
+        snap = await self.rt.render_view(self.address, self.view)
+        self.blocks, self.last = snap.resolved.blocks, snap.seq
+
+    async def drain(self) -> None:
+        from orqest.ui.spec import UIDeltaEvent
+
+        events, self.pending = self.pending, []
+        for e in events:
+            seq = e.data["seq"]
+            if seq <= self.last:
+                continue  # already in the snapshot
+            if e.event_type == "ui.view.init":
+                self.blocks, self.last = _blocks_of(e.data["tree"]), seq
+            elif e.event_type == "ui.view.delta" and seq == self.last + 1:
+                deltas = [UIDeltaEvent.model_validate(d) for d in e.data["deltas"]]
+                try:
+                    self.blocks, self.last = apply_deltas(self.blocks, deltas), seq
+                except ValueError:
+                    self.refetches += 1
+                    await self.snapshot()
+            elif e.event_type == "ui.view.delta":
+                self.refetches += 1
+                await self.snapshot()
+
+
+@pytest.mark.asyncio
+async def test_seq_is_monotonic_per_view_and_init_starts_a_new_base(tmp_path):
+    other = ViewSpec(
+        name="week",
+        root=ViewNode(
+            id="root",
+            component_type="layout",
+            children=[
+                ViewNode(
+                    id="s",
+                    component_type="stat_tile",
+                    data={"label": "S"},
+                    bindings={"value": "state.streak"},
+                )
+            ],
+        ),
+    )
+    bus = EventBus()
+    rec = Recorder(bus)
+    async with _runtime(tmp_path, bus) as rt:
+        coach = Coach()
+        await rt.register_code("coach", coach, initial_state=_state())
+        await _commit(rt, "publish")  # today: init 1
+        await _commit(rt, "tick", {"id": "kick"})  # today: delta 2
+        coach.view = _today(extra=ViewNode(id="x", component_type="text", data={"content": "x"}))
+        await _commit(rt, "publish")  # changed spec: init 3
+        await _commit(rt, "tick", {"id": "pull"})  # delta 4
+        coach.view = other
+        await _commit(rt, "publish")  # week: init 1; today unchanged: nothing
+        await _commit(rt, "set", {"streak": 4})  # today delta 5, week delta 2
+    seen = [
+        (e.data["view"], e.event_type.rsplit(".", 1)[1], e.data["seq"]) for e in rec.view_events()
+    ]
+    assert seen == [
+        ("today", "init", 1),
+        ("today", "delta", 2),
+        ("today", "init", 3),
+        ("today", "delta", 4),
+        ("week", "init", 1),
+        ("today", "delta", 5),
+        ("week", "delta", 2),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_snapshot_returns_last_emitted_resolution_and_seq(tmp_path):
+    bus = EventBus()
+    rec = Recorder(bus)
+    async with _runtime(tmp_path, bus) as rt:
+        await rt.register_code("coach", Coach(), initial_state=_state())
+        assert (await rt.render_view("coach", "today")).seq == 0  # not stored: fallback
+        await _commit(rt, "publish")
+        await _commit(rt, "tick", {"id": "kick"})
+        snap = await rt.render_view("coach", "today")
+        assert snap.seq == 2 == rec.view_events()[-1].data["seq"]
+        assert snap.resolved == resolve_view(
+            _today(), default_registry(), {"state": _state(drills=_items("kick"))}
+        )
+        snap.resolved.blocks["drills"]["data"]["items"].clear()  # a copy: cache untouched
+        assert (await rt.render_view("coach", "today")).resolved.blocks["drills"]["data"]["items"]
+
+
+@pytest.mark.asyncio
+async def test_failed_emission_snapshot_falls_back_and_next_init_has_higher_seq(tmp_path):
+    bus = EventBus()
+    rec = Recorder(bus)
+    fail = [False]
+    async with _runtime(tmp_path, bus) as rt:
+        rt._live._bus = _RaisingBus(bus, fail)  # internal: make bus.emit itself fail
+        await rt.register_code("coach", Coach(), initial_state=_state())
+        await _commit(rt, "publish")  # init 1
+        fail[0] = True
+        await _commit(rt, "tick", {"id": "kick"})  # delta 2 attempted, lost
+        snap = await rt.render_view("coach", "today")
+        assert snap.seq == 0  # no cache entry: a fresh resolution
+        assert snap.resolved.blocks["drills"]["data"]["items"] == _items("kick")
+        fail[0] = False
+        await _commit(rt, "tick", {"id": "pull"})
+    last = rec.view_events()[-1]
+    assert last.event_type == "ui.view.init" and last.data["seq"] == 3
+
+
+class _RaisingBus:
+    def __init__(self, bus: EventBus, fail: list[bool]) -> None:
+        self._bus, self._fail = bus, fail
+
+    async def emit(self, event: AgentEvent) -> None:
+        if self._fail[0]:
+            raise RuntimeError("bus down")
+        await self._bus.emit(event)
+
+
+@pytest.mark.asyncio
+async def test_contract_renderer_stays_in_sync(tmp_path):
+    bus = EventBus()
+    async with _runtime(tmp_path, bus) as rt:
+        coach = Coach()
+        await rt.register_code("coach", coach, initial_state=_state())
+        await _commit(rt, "publish")
+        renderer = ContractRenderer(rt, bus, "coach", "today")  # subscribe ...
+        await _commit(rt, "tick", {"id": "kick"})  # ... an event lands before the snapshot
+        await renderer.snapshot()
+        await renderer.drain()  # the buffered delta is stale (seq <= snapshot seq)
+        for step in [("tick", {"id": "pull"}), ("set", {"streak": 9}), ("set", {"streak": None})]:
+            await _commit(rt, *step)
+            await renderer.drain()
+        coach.view = _today(extra=ViewNode(id="x", component_type="text", data={"content": "x"}))
+        await _commit(rt, "publish")
+        await renderer.drain()
+        renderer.pending.append(  # a gap: delta seq last+2 -> refetch
+            AgentEvent(
+                event_type="ui.view.delta",
+                agent_name="coach",
+                data={
+                    "address": "coach",
+                    "view": "today",
+                    "version": 1,
+                    "seq": renderer.last + 2,
+                    "deltas": [],
+                },
+            )
+        )
+        await renderer.drain()
+        assert renderer.refetches == 1
+        snap = await rt.render_view("coach", "today")
+        assert renderer.blocks == snap.resolved.blocks and renderer.last == snap.seq
+
+
+@pytest.mark.asyncio
+async def test_list_views(tmp_path):
+    async with _runtime(tmp_path) as rt:
+        coach = Coach()
+        await rt.register_code("coach", coach, initial_state=_state())
+        assert await rt.list_views("coach") == []
+        await _commit(rt, "publish")
+        coach.view = fallback_view("archive")
+        await _commit(rt, "publish")
+        assert await rt.list_views("coach") == ["archive", "today"]
+        with pytest.raises(UnknownRecipient):
+            await rt.list_views("nobody")
+        await rt.retire("coach")
+        with pytest.raises(UnknownRecipient):
+            await rt.list_views("coach")
+
+
+@pytest.mark.asyncio
+async def test_refresh_views_emits_external_context_changes(tmp_path):
+    external = {"total": 1}
+
+    async def builder(record):
+        return {"queries": dict(external)}
+
+    view = ViewSpec(
+        name="totals",
+        root=ViewNode(
+            id="root",
+            component_type="layout",
+            children=[
+                ViewNode(
+                    id="total",
+                    component_type="stat_tile",
+                    data={"label": "Total"},
+                    bindings={"value": "queries.total"},
+                )
+            ],
+        ),
+    )
+    bus = EventBus()
+    rec = Recorder(bus)
+    async with _runtime(tmp_path, bus, view_context=builder) as rt:
+        await rt.register_code("coach", Coach(view), initial_state=_state())
+        await _commit(rt, "publish")
+        rec.clear()
+        await rt.refresh_views("coach")
+        assert rec.view_events() == []  # nothing changed
+        external["total"] = 2
+        await rt.refresh_views("coach")
+        [event] = rec.view_events()
+        assert event.event_type == "ui.view.delta" and event.data["seq"] == 2
+        assert event.data["deltas"][0]["value"] == 2
+        with pytest.raises(UnknownRecipient):
+            await rt.refresh_views("nobody")
+        await rt.retire("coach")
+        with pytest.raises(UnknownRecipient):
+            await rt.refresh_views("coach")
+
+
+@pytest.mark.asyncio
+async def test_refresh_views_without_bus_is_a_no_op(tmp_path):
+    async with _runtime(tmp_path) as rt:
+        await rt.register_code("coach", Coach(), initial_state=_state())
+        await rt.refresh_views("coach")
+        with pytest.raises(UnknownRecipient):
+            await rt.refresh_views("nobody")
+
+
+@pytest.mark.asyncio
+async def test_refresh_views_from_own_run_raises(tmp_path):
+    errors = []
+
+    class SelfRefresher:
+        def __init__(self, rt):
+            self.rt = rt
+
+        async def handle(self, m, ctx):
+            try:
+                await self.rt.refresh_views("coach")
+            except RuntimeError as exc:
+                errors.append(str(exc))
+            await self.rt.refresh_views("other")  # another address: fine
+
+    async with _runtime(tmp_path, EventBus(), run_timeout_s=5.0) as rt:
+        await rt.register_code("other", Coach(), initial_state=_state())
+        await rt.register_code("coach", SelfRefresher(rt), initial_state={})
+        await _commit(rt, "ping")
+    assert len(errors) == 1 and "own run" in errors[0]

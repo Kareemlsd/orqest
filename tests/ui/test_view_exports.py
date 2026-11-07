@@ -15,6 +15,7 @@ UI_NAMES = [
     "resolve_view",
     "resolve_path",
     "validate_view",
+    "unresolved_bindings",
     "diff_view",
     "apply_deltas",
     "fallback_view",
@@ -36,8 +37,9 @@ def test_ui_exports(name):
 
 def test_assistants_exports_view_validation_error():
     assistants = importlib.import_module("orqest.assistants")
-    assert "ViewValidationError" in assistants.__all__
-    assert assistants.ViewValidationError is not None
+    for name in ("ViewValidationError", "ViewSnapshot"):
+        assert name in assistants.__all__
+        assert getattr(assistants, name) is not None
 
 
 def test_docs_snippet():

@@ -13,6 +13,7 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
+from pydantic import BaseModel
 
 from orqest.observability.events import AgentEvent
 from orqest.ui.events import ui_delta_event_type, ui_init_event_type
@@ -25,6 +26,20 @@ if TYPE_CHECKING:
 
 ESCAPE_HATCH_EVENT = "ui.view.escape_hatch"
 _ESCAPE_HATCH_TYPE = "sandboxed_html"
+
+
+class ViewSnapshot(BaseModel):
+    """A view as a renderer should show it, with the event sequence it reflects.
+
+    Attributes:
+        resolved: The resolved view.
+        seq: The ``seq`` of the last ``ui.view.init`` / ``ui.view.delta``
+            event this resolution includes; ``0`` when it was not emitted
+            (the next event for the view is then an init).
+    """
+
+    resolved: ResolvedView
+    seq: int
 
 
 class SafeViewContext:
@@ -83,10 +98,16 @@ class LiveViews:
 
     The last-emitted cache lives in memory, keyed ``(address, view_name)``, so
     the first emission after a restart is always a full ``ui.view.init``.
-    Each entry holds the emitted spec and its resolution; a stored spec that
-    differs from the cached one (reordered children, new hints) re-inits.
-    Emission is best-effort: a failed ``bus.emit`` is logged and drops the
-    view's cache entry, so the next emission re-initialises that view.
+    Each entry holds the emitted spec, its resolution and the event's ``seq``;
+    a stored spec that differs from the cached one (reordered children, new
+    hints) re-inits. Emission is best-effort: a failed ``bus.emit`` is logged
+    and drops the view's cache entry, so the next emission re-initialises
+    that view.
+
+    Every event carries ``seq``: a counter per ``(address, view)`` that grows
+    by one per event attempted and never goes back within the process (it
+    survives :meth:`forget` and :meth:`clear`). An init starts a new base; a
+    renderer applies a delta only when its ``seq`` is the last seen plus one.
 
     Args:
         bus: Where events go.
@@ -96,12 +117,20 @@ class LiveViews:
     def __init__(self, bus: EventBus, registry: ComponentRegistry) -> None:
         self._bus = bus
         self._registry = registry
-        self._last: dict[tuple[str, str], tuple[ViewSpec, ResolvedView]] = {}
+        self._last: dict[tuple[str, str], tuple[ViewSpec, ResolvedView, int]] = {}
+        self._seq: dict[tuple[str, str], int] = {}
         self._escaped: set[tuple[str, str, str]] = set()
 
     def cached(self, address: str) -> list[str]:
         """Names of ``address``'s views in the last-emitted cache, sorted."""
         return sorted(name for a, name in self._last if a == address)
+
+    def snapshot(self, address: str, name: str) -> ViewSnapshot | None:
+        """The last-emitted resolution of a view and its ``seq`` (a copy), or ``None``."""
+        entry = self._last.get((address, name))
+        if entry is None:
+            return None
+        return ViewSnapshot(resolved=entry[1].model_copy(deep=True), seq=entry[2])
 
     def forget(self, address: str) -> None:
         """Drop ``address``'s cache entries (e.g. when it is retired)."""
@@ -122,8 +151,10 @@ class LiveViews:
         """Emit what changed in ``views``, then escape-hatch signals for ``published``.
 
         Per view: no cache entry, a spec different from the cached one, or a
-        non-diffable change emits ``ui.view.init`` with the full tree; otherwise all deltas go in one ``ui.view.delta``;
-        no change emits nothing. Never raises for a failed ``bus.emit``.
+        non-diffable change emits ``ui.view.init`` with the full tree;
+        otherwise all deltas go in one ``ui.view.delta``; no change emits
+        nothing. Each event carries the view's next ``seq``. Never raises for
+        a failed ``bus.emit``.
 
         Args:
             address: The assistant whose views these are.
@@ -148,10 +179,16 @@ class LiveViews:
             deltas = None
         else:
             deltas = diff_view(previous[1], resolved)
-        if deltas == []:
-            self._last[key] = (spec, resolved)
-            return
-        data: dict[str, Any] = {"address": address, "view": spec.name, "version": spec.version}
+            if deltas == []:
+                self._last[key] = (spec, resolved, previous[2])
+                return
+        seq = self._seq[key] = self._seq.get(key, 0) + 1
+        data: dict[str, Any] = {
+            "address": address,
+            "view": spec.name,
+            "version": spec.version,
+            "seq": seq,
+        }
         if deltas is None:
             event_type, data["tree"] = ui_init_event_type("view"), copy.deepcopy(resolved.tree)
         else:  # model_dump builds fresh structures; subscribers cannot reach the cache
@@ -163,7 +200,7 @@ class LiveViews:
             self._last.pop(key, None)  # e.g. cancelled mid-send: re-init next time
             raise
         if sent:
-            self._last[key] = (spec, resolved)
+            self._last[key] = (spec, resolved, seq)
         else:
             self._last.pop(key, None)  # the renderer may have missed it: re-init next time
 

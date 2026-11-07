@@ -22,11 +22,10 @@ from orqest.assistants.context import (
     WakeContext,
     check_persistable_state,
     json_roundtrip,
-    validate_state,
 )
 from orqest.assistants.contracts import ContractRegistry
 from orqest.assistants.inbox import Inbox
-from orqest.assistants.live_views import LiveViews, SafeViewContext
+from orqest.assistants.live_views import LiveViews, SafeViewContext, ViewSnapshot
 from orqest.assistants.llm import (
     build_runtime_tools,
     check_contract_tools,
@@ -44,7 +43,7 @@ from orqest.memory.store import MemoryEntry, MemoryFilter, MemoryStore
 from orqest.observability.events import AgentEvent
 from orqest.sandbox._identifiers import check_identifier
 from orqest.ui.registry import ComponentRegistry, default_registry
-from orqest.ui.view import ResolvedView, ViewSpec, fallback_view, resolve_view
+from orqest.ui.view import ViewSpec, fallback_view, resolve_view
 
 if TYPE_CHECKING:
     import aiosqlite
@@ -115,9 +114,12 @@ class AssistantRuntime:
             view is published, and by the committed state when views are
             emitted or rendered (it is then awaited again, with the committed
             record). Defaults to ``{"state": record.state}``. A builder that
-            raises, times out or returns a non-dict never fails the run: a
+            raises, times out or returns a non-dict does not fail the run: a
             warning is logged (once per failure streak per address) and the
-            default context is used instead.
+            default context is used instead. One exception: when
+            ``run_timeout_s`` is not larger than ``view_context_timeout_s``,
+            a hung builder is cut off by the run timeout itself and fails the
+            run.
         view_context_timeout_s: Budget for one ``view_context`` call, capped
             by ``run_timeout_s``; ``None`` leaves only that cap. On expiry the
             default context is used, as for a builder exception.
@@ -253,7 +255,8 @@ class AssistantRuntime:
 
         Raises:
             ValueError: If the address is invalid or belongs to an llm assistant.
-            StateValidationError: If a new record's initial state violates the schema.
+            StateValidationError: If a new record's initial state is not strict
+                JSON or violates the schema.
         """
         check_identifier(address, kind="address")
         db, _, store = self._conn()
@@ -263,7 +266,7 @@ class AssistantRuntime:
             if existing is None:
                 if state_schema is not None:
                     Draft202012Validator.check_schema(state_schema)
-                validate_state(state, state_schema)
+                state = check_persistable_state(state, state_schema)
                 await store.insert(
                     AssistantRecord(
                         address=address,
@@ -310,13 +313,15 @@ class AssistantRuntime:
                 ``allowed_contracts`` ref is not registered, or the allowed
                 contracts cannot become distinct tools (name collision, name
                 over 64 characters, non-object payload schema).
+            StateValidationError: If ``spec.initial_state`` is not strict JSON
+                (e.g. holds NaN).
         """
         if self._factory is None:
             raise RuntimeError("create() needs an AgentFactory; pass factory= to AssistantRuntime")
         check_identifier(address, kind="address")
         self._check_spec_contracts(spec)
         db, _, store = self._conn()
-        state = dict(spec.initial_state)
+        state = check_persistable_state(dict(spec.initial_state), spec.state_schema)
         record = AssistantRecord(
             address=address,
             kind="llm",
@@ -926,16 +931,19 @@ class AssistantRuntime:
                 e=f"{type(exc).__name__}: {exc}",
             )
 
-    async def render_view(self, address: str, name: str) -> ResolvedView:
-        """Render one view for a cold-loading renderer (a snapshot).
+    async def render_view(self, address: str, name: str) -> ViewSnapshot:
+        """Snapshot one view for a renderer that is (re)loading.
 
-        Resolves ``address``'s stored view ``name`` (or
-        :func:`orqest.ui.view.fallback_view` when it has none) against the
-        committed state and the view-context builder. Does not touch the
-        live-emission cache.
+        With a bus, when the view has been emitted, this is the last-emitted
+        resolution and its event ``seq``, so a renderer that subscribed
+        first can apply exactly the events after it. Otherwise ``address``'s
+        stored view ``name`` (or :func:`orqest.ui.view.fallback_view` when it
+        has none) is resolved fresh against the committed state and the
+        view-context builder, with ``seq`` 0; the next event for that view
+        is then an init. Does not change the live-emission cache.
 
         Returns:
-            The resolved view.
+            The snapshot.
 
         Raises:
             UnknownRecipient: If the assistant is missing or retired.
@@ -945,9 +953,43 @@ class AssistantRuntime:
         async with transaction(db):
             record = await self._active_record(store, address)
             spec = await self._view_store().get(address, name)
+        cached = None if self._live is None else self._live.snapshot(address, name)
+        if cached is not None:
+            return cached
         if spec is None:
             spec = fallback_view(name)
-        return resolve_view(spec, self._ui_registry, await self._resolution_context(record))
+        resolved = resolve_view(spec, self._ui_registry, await self._resolution_context(record))
+        return ViewSnapshot(resolved=resolved, seq=0)
+
+    async def list_views(self, address: str) -> list[str]:
+        """Names of ``address``'s stored views, sorted.
+
+        Raises:
+            UnknownRecipient: If the assistant is missing or retired.
+        """
+        db, _, store = self._conn()
+        async with transaction(db):
+            await self._active_record(store, address)
+            return [v.name for v in await self._view_store().list(address)]
+
+    async def refresh_views(self, address: str) -> None:
+        """Re-resolve ``address``'s views and emit what changed, as after a commit.
+
+        For bindings fed by ``view_context`` data that changed outside any
+        run. Takes the address lock (so it waits for an in-flight run) and
+        emits best-effort like a commit does; without a bus it only checks
+        the address.
+
+        Raises:
+            UnknownRecipient: If the assistant is missing or retired.
+            RuntimeError: If called from inside this assistant's own run.
+        """
+        self._check_not_own_run(address, "refresh the views of")
+        db, _, store = self._conn()
+        async with self._lock_for(address):
+            async with transaction(db):
+                await self._active_record(store, address)
+            await self._emit_views(address, [])
 
     async def _fail(self, address: str, batch: list[Message], exc: BaseException) -> None:
         """Record ``exc`` against every message of the batch (retry or dead-letter)."""

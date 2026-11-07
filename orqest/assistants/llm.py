@@ -14,7 +14,7 @@ import json
 from datetime import datetime
 from typing import Any
 
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 from pydantic_ai import Tool
 
 from orqest.assistants.context import WakeContext
@@ -24,7 +24,7 @@ from orqest.assistants.store import AssistantRecord
 from orqest.assistants.views import ViewValidationError
 from orqest.memory.store import MemoryEntry
 from orqest.ui.registry import ComponentRegistry
-from orqest.ui.view import Hints, ViewNode, ViewSpec
+from orqest.ui.view import MAX_VIEW_DEPTH, MAX_VIEW_NODES, Hints, ViewNode, ViewSpec
 
 HOW_TO_ACT = (
     "Use update_state to change your state, the contract tools to send requests, "
@@ -38,6 +38,20 @@ MAX_TOOL_NAME_CHARS = 64
 
 MAX_WAKES_PER_RUN = 10
 """``schedule_wake`` calls allowed per run; later calls return an error string."""
+
+VIEW_NODE_NOTE = (
+    "publish_view's root is a ViewNode tree. The root must be a layout; only layout "
+    "nodes have children; node ids are unique within the view (letters, digits, '_' "
+    "and '-', starting with a letter or digit). data holds literal fields of the "
+    "block's data (see blocks). bindings maps a top-level data field name to a "
+    'dot path into your context, e.g. {"items": "state.plan.today.drills"} or '
+    '"state.plan.today.drills.0.label" (integer segments index lists); the key must be '
+    "a field of that block's data, and a layout may not bind children. A binding that "
+    "does not resolve yet renders as a placeholder and is reported as a warning. "
+    f"At most {MAX_VIEW_NODES} nodes, nested at most {MAX_VIEW_DEPTH} deep. "
+    "Unknown keys are rejected."
+)
+"""How ``describe_blocks`` explains the view tree to the model."""
 
 
 def render_wake_prompt(
@@ -134,6 +148,14 @@ def _pydantic_problems(exc: ValidationError) -> list[str]:
     return [f"{'.'.join(str(p) for p in e['loc']) or 'view'}: {e['msg']}" for e in exc.errors()]
 
 
+def _data_schema(cls: Any) -> dict[str, Any] | None:
+    """JSON schema of a block's ``data`` annotation, or ``None`` if it has none."""
+    try:
+        return TypeAdapter(cls.model_fields["data"].annotation).json_schema()
+    except Exception:  # third-party blocks: describe what we can, never raise
+        return None
+
+
 def _unreachable(address: str) -> str:
     return f"ERROR: {address!r} cannot receive messages"
 
@@ -224,7 +246,7 @@ def build_runtime_tools(
     def publish_view(name: str, root: dict[str, Any], version: int = 1) -> str:
         """Publish (replace) your screen named ``name``; root is a view tree. See describe_blocks."""
         try:
-            ctx.publish_view(
+            warnings = ctx.publish_view(
                 ViewSpec(name=name, root=ViewNode.model_validate(root), version=version)
             )
         except ViewValidationError as exc:
@@ -233,22 +255,27 @@ def build_runtime_tools(
             return "ERROR: " + "; ".join(_pydantic_problems(exc))
         except (ValueError, TypeError) as exc:
             return _error(exc)
+        if warnings:
+            return f"published: {name} (warnings: {'; '.join(warnings)})"
         return f"published: {name}"
 
     def describe_blocks(types: list[str] | None = None) -> str:
-        """JSON schemas of the data each block type accepts (all types, or only ``types``)."""
+        """How to build a view: block data schemas (all, or only ``types``), hints, node shape."""
         wanted = ui_registry.list_types() if types is None else types
-        out: dict[str, Any] = {}
+        blocks: dict[str, Any] = {}
         unknown: list[str] = []
-        for t in wanted:
+        for t in dict.fromkeys(wanted):
             cls = ui_registry.get(t)
             if cls is None:
                 unknown.append(t)
             else:
-                out[t] = cls.model_fields["data"].annotation.model_json_schema()
-        out["hints"] = Hints.model_json_schema()
-        if unknown:
-            out["unknown"] = unknown
+                blocks[t] = _data_schema(cls)
+        out = {
+            "blocks": blocks,
+            "hints": Hints.model_json_schema(),
+            "view_node": {"schema": ViewNode.model_json_schema(), "note": VIEW_NODE_NOTE},
+            "unknown": unknown,
+        }
         return json.dumps(out, separators=(",", ":"))
 
     tools = [

@@ -20,6 +20,7 @@ EXPECTED = [
     "CodeHandler",
     "StateValidationError",
     "UnknownRecipient",
+    "ViewSnapshot",
     "ViewValidationError",
     "merge_patch",
 ]

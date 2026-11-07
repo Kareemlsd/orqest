@@ -1,11 +1,16 @@
 """LLM runtime tools ``publish_view`` and ``describe_blocks``."""
 
 import json
+from typing import Any, Literal
 
 import pytest
 
+from orqest.assistants import AssistantRecord, StateValidationError, WakeContext
+from orqest.assistants.contracts import ContractRegistry
+from orqest.assistants.llm import build_runtime_tools
 from orqest.observability import EventBus
-from tests.assistants.test_runtime_llm import Script, _runtime, _spec
+from orqest.ui import UIComponentSpec, default_registry
+from tests.assistants.test_runtime_llm import T0, Script, _runtime, _spec
 
 ROOT = {
     "id": "root",
@@ -66,20 +71,116 @@ async def test_describe_blocks_lists_new_blocks(tmp_path):
         await rt.send("tester", "swimming", "nudge", {})
         await rt.tick()
         [ret] = script.returns
-    blocks = json.loads(ret.content)
-    assert "items" in blocks["checklist"]["properties"]
-    assert "importance" in blocks["hints"]["properties"]
-    assert "unknown" not in blocks
+    out = json.loads(ret.content)
+    assert set(out) == {"blocks", "hints", "view_node", "unknown"}
+    assert "items" in out["blocks"]["checklist"]["properties"]
+    assert "importance" in out["hints"]["properties"]
+    assert out["unknown"] == []
+    node = out["view_node"]
+    node_schema = node["schema"]["$defs"]["ViewNode"]
+    assert node_schema["additionalProperties"] is False
+    assert {"id", "component_type", "data", "bindings", "hints", "children"} <= set(
+        node_schema["properties"]
+    )
+    for phrase in ("root must be a layout", "unique", "state.plan.today.drills.0"):
+        assert phrase in node["note"]
 
 
 @pytest.mark.asyncio
 async def test_describe_blocks_unknown_type(tmp_path):
-    script = Script([("describe_blocks", {"types": ["checklist", "nope"]})])
+    script = Script([("describe_blocks", {"types": ["checklist", "nope", "nope", "hints"]})])
     async with _runtime(tmp_path, script) as rt:
         await rt.create("swimming", _spec(allowed_contracts=[]))
         await rt.send("tester", "swimming", "nudge", {})
         await rt.tick()
         [ret] = script.returns
-    blocks = json.loads(ret.content)
-    assert set(blocks) == {"checklist", "hints", "unknown"}
-    assert blocks["unknown"] == ["nope"]
+    out = json.loads(ret.content)
+    assert set(out["blocks"]) == {"checklist"}
+    assert out["unknown"] == ["nope", "hints"]
+
+
+class Opaque:  # not a pydantic model and has no schema
+    pass
+
+
+class DictData(UIComponentSpec[Any]):
+    component_type: Literal["dict_block"] = "dict_block"
+    data: dict[str, int]
+
+
+class OpaqueData(UIComponentSpec[Any]):
+    component_type: Literal["opaque_block"] = "opaque_block"
+    data: Opaque
+
+
+def _tools(registry, state=None):
+    ctx = WakeContext(
+        address="a",
+        now=T0,
+        state=state or {},
+        state_schema=None,
+        contracts=ContractRegistry(),
+        ui_registry=registry,
+    )
+    record = AssistantRecord(
+        address="a", kind="llm", status="active", version=1, state={}, state_schema=None
+    )
+    tools = build_runtime_tools(
+        ctx, record, ContractRegistry(), [], known_addresses=frozenset(), ui_registry=registry
+    )
+    return ctx, {t.name: t.function for t in tools}
+
+
+def test_describe_blocks_survives_third_party_data_annotations():
+    registry = default_registry()
+    registry.register(DictData)
+    registry.register(OpaqueData)
+    _, tools = _tools(registry)
+    out = json.loads(tools["describe_blocks"](["dict_block", "opaque_block", "checklist"]))
+    assert out["blocks"]["dict_block"] == {
+        "additionalProperties": {"type": "integer"},
+        "type": "object",
+    }
+    assert out["blocks"]["opaque_block"] is None
+    assert "items" in out["blocks"]["checklist"]["properties"]
+    assert out["unknown"] == []
+    json.loads(tools["describe_blocks"]())  # all types, no raise
+
+
+def _root(*children):
+    return {"id": "root", "component_type": "layout", "children": list(children)}
+
+
+def test_publish_view_reports_typo_keys_and_unresolved_bindings():
+    ctx, tools = _tools(default_registry(), state={"done": 2})
+    tile = {"id": "n", "component_type": "stat_tile", "data": {"label": "L"}}
+    # The reviewer's probe: ``props`` instead of ``data`` is rejected, not dropped.
+    out = tools["publish_view"]("v", _root({**tile, "props": {"label": "x"}}))
+    assert out.startswith("ERROR:") and "props" in out
+    # A binding key that is not a field of the block's data is structural.
+    out = tools["publish_view"]("v", _root({**tile, "bindings": {"valeu": "state.done"}}))
+    assert out == (
+        "ERROR: unknown binding field 'valeu' at node 'n' (stat_tile data has no such field)"
+    )
+    # A layout may not bind its children.
+    out = tools["publish_view"](
+        "v", _root({"id": "c", "component_type": "layout", "bindings": {"children": "state.x"}})
+    )
+    assert out.startswith("ERROR:") and "must not bind 'children'" in out
+    assert ctx.views == []
+    # An unresolved binding publishes, with a warning.
+    out = tools["publish_view"]("v", _root({**tile, "bindings": {"value": "state.x"}}))
+    assert out == "published: v (warnings: binding 'state.x' did not resolve at node 'n')"
+    out = tools["publish_view"]("v", _root({**tile, "bindings": {"value": "state.done"}}))
+    assert out == "published: v"
+    assert [v.name for v in ctx.views] == ["v"]
+
+
+@pytest.mark.asyncio
+async def test_create_rejects_non_finite_initial_state(tmp_path):
+    async with _runtime(tmp_path, Script()) as rt:
+        with pytest.raises(StateValidationError):
+            await rt.create(
+                "swimming",
+                _spec(allowed_contracts=[], state_schema={}, initial_state={"x": float("nan")}),
+            )

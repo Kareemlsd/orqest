@@ -688,3 +688,35 @@ async def test_corrupt_record_waits_and_is_logged_once(tmp_path):
         await rt.send("b", "c", "ping", {})
         assert await rt.tick() == 1
         assert (await rt.get("b")).state["got"] == [{"type": "ping"}]
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_state_is_rejected(bad):
+    from orqest.assistants.context import check_persistable_state
+
+    with pytest.raises(StateValidationError, match="not JSON-serialisable"):
+        check_persistable_state({"a": bad}, None)
+    ctx = WakeContext(
+        address="a", now=T0, state={}, state_schema=None, contracts=ContractRegistry()
+    )
+    with pytest.raises(StateValidationError):
+        ctx.update_state({"x": {"y": bad}})
+    assert ctx.state == {}
+
+
+@pytest.mark.asyncio
+async def test_non_finite_state_mutation_goes_through_retry(tmp_path):
+    class NaNWriter:
+        async def handle(self, m, ctx):
+            ctx.state["x"] = float("nan")
+
+    now, clock = _clock()
+    async with AssistantRuntime(tmp_path / "r.db", clock=clock) as rt:
+        await rt.register_code("a", NaNWriter(), initial_state={"x": 1.0})
+        mid = await rt.send("tester", "a", "ping", {})
+        assert await rt.tick() == 0
+        m = await rt.inbox.get(mid)
+        assert m.status == "pending" and "StateValidationError" in m.last_error
+        assert (await rt.get("a")).state == {"x": 1.0}
+        with pytest.raises(StateValidationError):
+            await rt.register_code("b", NaNWriter(), initial_state={"x": float("inf")})

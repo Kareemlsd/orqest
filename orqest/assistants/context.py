@@ -17,7 +17,7 @@ from orqest.assistants.schedule import Wake
 from orqest.assistants.views import ViewValidationError
 from orqest.sandbox._identifiers import check_identifier
 from orqest.ui.registry import ComponentRegistry, default_registry
-from orqest.ui.view import ViewSpec, validate_view
+from orqest.ui.view import ViewSpec, unresolved_bindings, validate_view
 
 
 class StateValidationError(ValueError):
@@ -62,14 +62,19 @@ def validate_state(state: dict[str, Any], schema: dict[str, Any] | None) -> None
         raise StateValidationError(error.message)
 
 
-def json_roundtrip(value: Any, what: str) -> Any:
+def json_roundtrip(value: Any, what: str, *, strict: bool = False) -> Any:
     """Return ``value`` as it will read back after JSON persistence (a deep copy).
+
+    Args:
+        value: The value to round-trip.
+        what: Name used in the error message.
+        strict: Also reject NaN and infinities (not valid JSON).
 
     Raises:
         TypeError: If ``value`` is not JSON-serialisable.
     """
     try:
-        return json.loads(json.dumps(value))
+        return json.loads(json.dumps(value, allow_nan=not strict))
     except (TypeError, ValueError) as exc:
         raise TypeError(f"{what} is not JSON-serialisable: {exc}") from exc
 
@@ -77,14 +82,17 @@ def json_roundtrip(value: Any, what: str) -> Any:
 def check_persistable_state(state: Any, schema: dict[str, Any] | None) -> dict[str, Any]:
     """Check that ``state`` can be persisted and reloaded; return its JSON form.
 
+    State must be strict JSON: NaN and infinities are rejected, so views
+    bound to it (and the events they emit) stay strict JSON too.
+
     Raises:
-        StateValidationError: If ``state`` is not a dict, is not
-            JSON-serialisable, or violates ``schema``.
+        StateValidationError: If ``state`` is not a dict, is not strict
+            JSON (unserialisable values, NaN, infinities), or violates ``schema``.
     """
     if not isinstance(state, dict):
         raise StateValidationError(f"state must be a dict, got {type(state).__name__}")
     try:
-        loaded = json_roundtrip(state, "state")
+        loaded = json_roundtrip(state, "state", strict=True)
     except TypeError as exc:
         raise StateValidationError(str(exc)) from exc
     validate_state(loaded, schema)
@@ -215,14 +223,18 @@ class WakeContext:
         """Buffer a one-shot wake at ``at`` (tz-aware)."""
         self._scheduled.append(Wake(kind="once", at=at, reason=reason))
 
-    def publish_view(self, spec: ViewSpec) -> None:
+    def publish_view(self, spec: ViewSpec) -> list[str]:
         """Validate ``spec`` and buffer it, replacing any view of the same name.
 
         The view is JSON round-tripped first, so the buffered copy is exactly
         what will be persisted and later handler mutations cannot change it.
         It is validated against the base context with ``"state"`` set to the
         working state. Bindings that do not resolve are not problems (they
-        render as placeholders).
+        render as placeholders); they are returned as warnings.
+
+        Returns:
+            One warning per binding that does not resolve in that context
+            (empty when all resolve).
 
         Raises:
             TypeError: If ``spec`` is not a ``ViewSpec`` or is not
@@ -242,6 +254,7 @@ class WakeContext:
         if problems:
             raise ViewValidationError(spec.name, problems)
         self._views[spec.name] = spec
+        return unresolved_bindings(spec, self._ui_registry, context)
 
     def validate(self) -> None:
         """Check everything buffered can be persisted (handlers may mutate directly).
