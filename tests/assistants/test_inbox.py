@@ -1,0 +1,109 @@
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from orqest.assistants._db import open_db, transaction
+from orqest.assistants.inbox import Inbox
+from orqest.assistants.messages import Message
+
+NOW = datetime(2026, 11, 9, 12, 0, tzinfo=UTC)
+
+
+def _msg(recipient: str, available_at: datetime = NOW) -> Message:
+    return Message(
+        sender="tester",
+        recipient=recipient,
+        type="test.ping",
+        payload={"k": [1, 2]},
+        available_at=available_at,
+        created_at=NOW,
+    )
+
+
+@pytest.mark.asyncio
+async def test_enqueue_claim_complete(tmp_path):
+    db = await open_db(tmp_path / "a.db")
+    inbox = Inbox(db)
+    async with transaction(db):
+        mid = await inbox.enqueue(_msg("planner"))
+    async with transaction(db):
+        claimed = await inbox.claim("planner", NOW)
+    assert [m.id for m in claimed] == [mid]
+    assert claimed[0].status == "processing" and claimed[0].attempts == 1
+    assert claimed[0].payload == {"k": [1, 2]}
+    async with transaction(db):
+        await inbox.complete(mid)
+    got = await inbox.get(mid)
+    assert got is not None and got.status == "done"
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_not_yet_available_is_not_claimed(tmp_path):
+    db = await open_db(tmp_path / "a.db")
+    inbox = Inbox(db)
+    async with transaction(db):
+        await inbox.enqueue(_msg("p", NOW + timedelta(hours=1)))
+    async with transaction(db):
+        assert await inbox.claim("p", NOW) == []
+        assert await inbox.pending_recipients(NOW) == []
+    async with transaction(db):
+        assert await inbox.pending_recipients(NOW + timedelta(hours=2)) == ["p"]
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_fail_backs_off_then_dead(tmp_path):
+    db = await open_db(tmp_path / "a.db")
+    inbox = Inbox(db)
+    async with transaction(db):
+        mid = await inbox.enqueue(_msg("p"))
+    async with transaction(db):
+        await inbox.claim("p", NOW)
+    async with transaction(db):
+        r = await inbox.fail(mid, "boom", NOW, backoff_base_s=2, max_attempts=2)
+    assert r == "retry"
+    m = await inbox.get(mid)
+    assert m.status == "pending" and m.available_at == NOW + timedelta(seconds=2)
+    async with transaction(db):
+        assert await inbox.claim("p", NOW) == []
+        assert len(await inbox.claim("p", NOW + timedelta(seconds=2))) == 1
+    async with transaction(db):
+        r = await inbox.fail(mid, "bang", NOW, backoff_base_s=2, max_attempts=2)
+    assert r == "dead"
+    m = await inbox.get(mid)
+    assert m.status == "failed" and m.last_error == "bang"
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_rollback_on_base_exception(tmp_path):
+    class Boom(BaseException): ...
+
+    db = await open_db(tmp_path / "a.db")
+    inbox = Inbox(db)
+    with pytest.raises(Boom):
+        async with transaction(db):
+            await inbox.enqueue(_msg("x"))
+            raise Boom
+    assert await inbox.list() == []
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_recover_returns_processing_to_pending(tmp_path):
+    path = tmp_path / "a.db"
+    db = await open_db(path)
+    inbox = Inbox(db)
+    async with transaction(db):
+        mid = await inbox.enqueue(_msg("p"))
+    async with transaction(db):
+        await inbox.claim("p", NOW)
+    await db.close()
+    db = await open_db(path)
+    inbox = Inbox(db)
+    async with transaction(db):
+        assert await inbox.recover() == 1
+    assert (await inbox.get(mid)).status == "pending"
+    assert [m.id for m in await inbox.list(status="pending", recipient="p")] == [mid]
+    await db.close()
