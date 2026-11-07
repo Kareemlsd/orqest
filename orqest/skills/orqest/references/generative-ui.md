@@ -21,6 +21,7 @@ from orqest.ui import (
     PlanComponent, ChartComponent, TableComponent, FormComponent, TakeoverDialogComponent,
     LayoutComponent, TextComponent, MarkdownComponent, ImageComponent, BadgeComponent,
     ButtonComponent, InputComponent,
+    StatTileComponent, ChecklistComponent, TimelineComponent, MapComponent, MediaComponent,
     # Layer 2 — declarative grammars
     VegaChartComponent, MermaidComponent, LatexComponent, JsonViewerComponent,
     # Layer 3 — sandboxed escape hatch (use sparingly)
@@ -114,7 +115,7 @@ class MoleculeViewerComponent(UIComponentSpec[MoleculeViewerData]):
     component_type: Literal["molecule_viewer"] = "molecule_viewer"
     data: MoleculeViewerData
 
-registry = default_registry()                                  # 17 first-party components
+registry = default_registry()                                  # 22 first-party components
 registry.register(MoleculeViewerComponent)
 
 # Wire into Workbench
@@ -161,9 +162,13 @@ async def events(session_id: str):
 - **Don't share `ComponentRegistry` across consumers that need different schemas.** The per-Workbench design is intentional.
 - **Behavior belongs in the agent, not the renderer.** The component is a typed contract; the frontend just maps fields to DOM. If the renderer is doing logic, the contract is too thin.
 
+## Declarative screens (view specs)
+
+For a screen whose data changes over time, publish a `ViewSpec` (a tree of these blocks with fields bound to a context by dot path) instead of emitting components one by one; `resolve_view` / `diff_view` turn it into `ui.view.init` / `ui.view.delta`, and `orqest.assistants` emits them for long-lived assistants. Renderers follow the "Renderer contract" in `docs/concepts/generative_ui.md` (`seq` ordering, snapshot refetch).
+
 ## Where to read more
 
-- `docs/concepts/generative_ui.md` — full reference (incl. all 17 first-party components, payload schemas, custom-component end-to-end)
+- `docs/concepts/generative_ui.md` — full reference (incl. all 22 first-party components, payload schemas, custom-component end-to-end, view specs and the renderer contract)
 - `docs/concepts/sse-sidecar.md` — SSE flushing details
 - `docs/concepts/execution-plan.md` — `PlanComponent` integration
 - `docs/concepts/observability.md` — `EventBus` semantics

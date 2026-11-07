@@ -125,11 +125,11 @@ asyncio.run(main())
 
 A `ViewSpec` is a serializable *screen*: a named, versioned tree of `ViewNode`s whose leaves name a registered `component_type`. An assistant (or any code) publishes the spec once; the data flows in separately through bindings, so the screen updates without the spec being rewritten.
 
-- **Nodes.** `id` (unique within the view, same grammar as addresses), `component_type`, literal `data`, `bindings`, `hints` and, for `layout` nodes only, `children`. The root must be a `layout`. A layout's `data` must not contain `children`.
-- **Bindings.** `bindings={"value": "state.done"}` fills the top-level data field `value` from the context passed to `resolve_view`. A path is dot-separated: dict keys, and integers to index lists (`state.plan.today.drills.0.label`). `resolve_path` raises `BindingError` on a miss.
+- **Nodes.** `id` (unique within the view, same grammar as addresses), `component_type`, literal `data`, `bindings`, `hints` and, for `layout` nodes only, `children`. The root must be a `layout`. A layout's `data` must not contain `children`, and a layout must not bind `children`. `ViewNode`, `Hints` and `ViewSpec` reject unknown keys, so a typo such as `props` for `data` is an error rather than silently dropped. A view holds at most 200 nodes (`MAX_VIEW_NODES`) nested at most 16 deep (`MAX_VIEW_DEPTH`, root = 1).
+- **Bindings.** `bindings={"value": "state.done"}` fills the top-level data field `value` from the context passed to `resolve_view`. The key must be a field of the block's data model (a misspelt key is a structural problem). A path is dot-separated: dict keys, and integers to index lists (`state.plan.today.drills.0.label`). `resolve_path` raises `BindingError` on a miss.
 - **Hints.** `Hints(importance="primary" | "secondary" | "glanceable", size="compact" | "wide", group=None)`. They are copied to each component's `metadata["hints"]` (the owning view's name goes in `metadata["view"]`). Assistants do not set colours, fonts or spacing; the frontend decides how to present hints.
-- **Placeholders.** `resolve_view` never raises. A node whose type is unknown, whose binding does not resolve, or whose data is invalid renders as a `text` component whose `content` is `"Unavailable"`, and the reason is appended to `ResolvedView.problems`. A degraded non-root layout becomes a placeholder too (its subtree is not rendered). A degraded *root* stays a layout holding one placeholder child with the reserved id `root_unavailable`, so `ResolvedView.tree` is always a layout.
-- **Validation.** `validate_view` reports only *structural* problems (unknown `component_type`, invalid literal data, invalid data after bindings that did resolve). A binding that does not resolve is not a problem there, because it may resolve later; it still shows up in `ResolvedView.problems` and renders as a placeholder.
+- **Placeholders.** `resolve_view` never raises. A node whose type is unknown, whose binding does not resolve, or whose data is invalid or not strict JSON (a bound `NaN` or infinity) renders as a `text` component whose `content` is `"Unavailable"`, and the reason is appended to `ResolvedView.problems`. Resolved trees and blocks are therefore always strict JSON. A degraded non-root layout becomes a placeholder too (its subtree is not rendered). A degraded *root* stays a layout holding one placeholder child with the reserved id `root_unavailable`, so `ResolvedView.tree` is always a layout.
+- **Validation.** `validate_view` reports only *structural* problems (unknown `component_type`, a binding key that is not a data field, invalid literal data, invalid data after bindings that did resolve). A binding that does not resolve is not a problem there, because it may resolve later; it still shows up in `ResolvedView.problems`, renders as a placeholder, and is listed by `unresolved_bindings(spec, registry, context)` (useful as a publish-time warning). Non-strict-JSON data is not structural either: it comes from the context, not the spec.
 - **Result.** `ResolvedView` carries `tree` (nested, ready to render), `blocks` (a flat map of node id to `component_type`, `data` without `children`, and `metadata`) and `problems`. `fallback_view(name)` builds a minimal view that shows `state` in a JSON viewer.
 
 ### Diffing two states
@@ -140,7 +140,7 @@ A `ViewSpec` is a serializable *screen*: a named, versioned tree of `ViewNode`s 
 - `None` when a **full re-init** is required: the view name or version changed, the set of block ids changed, or any block changed `component_type` (for example a placeholder that became a real block). Send the whole tree again in that case.
 - `[]` when nothing changed. Metadata (hints) is not diffed.
 
-`apply_deltas(blocks, deltas)` is the reference applier for exactly these ops; it returns a new block map.
+`apply_deltas(blocks, deltas)` is the reference applier for exactly these ops; it returns a new block map. It raises `ValueError` for an unknown op, an unknown `component_id` or a `component_type` that differs from the block's. `diff_view` assumes both resolutions come from the same spec: it ignores child order and hints, so re-init whenever the spec changes.
 
 ```python
 from orqest.ui import (
@@ -190,6 +190,18 @@ assert apply_deltas(before.blocks, deltas) == after.blocks
 ```
 
 Views are events too: `ui.view.init` carries the full tree, `ui.view.delta` carries the deltas, and `ui.view.escape_hatch` flags a `sandboxed_html` node. When the views belong to a long-lived assistant, the runtime emits them for you; see [Long-Lived Assistants](assistants.md#screens).
+
+### Renderer contract
+
+What a frontend can rely on when it renders views from the event stream (as emitted by `orqest.assistants`):
+
+- **Event shapes.** `ui.view.init`: `{"address", "view", "version", "seq", "tree"}`, where `tree` is `ResolvedView.tree` (a `layout` component whose `data.children` nests the rest). `ui.view.delta`: `{"address", "view", "version", "seq", "deltas"}`, where `deltas` is a list of `UIDeltaEvent` dicts with `op` `"replace"` (`path` = a top-level data key, `value` = its new value) or `"remove"` (`path` = the key to drop). `ui.view.escape_hatch`: `{"address", "view", "node_id"}`.
+- **Ordering with `seq`.** `seq` counts events per `(address, view)`, grows by one per event and never goes back within a process. An init starts a new base. Keep the last `seq` applied per view: drop an event whose `seq` is not larger (you already have it), let an init replace the tree, and apply a delta only when its `seq` is exactly last + 1. Any other delta (a gap) means you missed something: refetch the snapshot.
+- **Subscribe, then snapshot.** Subscribe to the stream first, then fetch the snapshot (`AssistantRuntime.render_view(address, name)` returns a `ViewSnapshot` with `resolved` and `seq`), then process buffered and new events with the rule above. A snapshot with `seq` 0 was never emitted; the next event for that view is an init.
+- **Applying deltas.** A delta targets the tree node whose `component_id` matches and replaces or removes one key of its `data`. It never touches a layout's `children`: structure changes always arrive as an init. A delta whose `component_id` is unknown, or whose `component_type` differs from that node's, means you are out of sync: refetch the snapshot (`apply_deltas` raising is the reference form of this signal).
+- **Layout.** Honour a layout's `direction` and `grid_columns` as intent. Ignore `gap` and `align`: the renderer owns spacing. Hints (`metadata["hints"]`) are presentation intent too.
+- **`version`.** Informational (the spec's version); ordering comes from `seq`.
+- **JSON.** Trees and deltas are strict JSON (no `NaN` or infinity), so any standard parser reads them.
 
 ## Event-type conventions
 
