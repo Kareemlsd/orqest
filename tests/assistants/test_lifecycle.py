@@ -1,11 +1,17 @@
+import asyncio
 from datetime import UTC, datetime, time
 
 import pytest
+from pydantic_ai.messages import ModelResponse, ToolCallPart
+from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.test import TestModel
 
 from orqest.assistants import (
     AssistantRuntime,
     AssistantSpec,
+    Contract,
+    ContractRef,
+    ContractRegistry,
     UnknownRecipient,
     Wake,
 )
@@ -214,3 +220,148 @@ async def test_lifecycle_events_emitted(tmp_path):
         ("coach", "rollback", 3),
         ("coach", "retire", 3),
     ]
+
+
+class Gate:
+    """Handler/model that parks mid-run until released."""
+
+    def __init__(self, *, fail=False):
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.fail = fail
+
+    async def handle(self, m, ctx):
+        self.started.set()
+        await self.release.wait()
+        if self.fail:
+            raise RuntimeError("late failure")
+        ctx.update_state({"count": ctx.state["count"] + 1})
+
+    async def respond(self, messages, info):
+        self.started.set()
+        await self.release.wait()
+        return ModelResponse(
+            parts=[ToolCallPart(tool_name=info.output_tools[0].name, args={"summary": "ok"})]
+        )
+
+
+@pytest.mark.asyncio
+async def test_redesign_waits_for_in_flight_run(tmp_path):
+    gate = Gate()
+    async with AssistantRuntime(
+        tmp_path / "r.db",
+        factory=AgentFactory(),
+        model=FunctionModel(gate.respond),
+        clock=lambda: T0,
+    ) as rt:
+        await rt.create("coach", _spec())
+        mid = await rt.send("t", "coach", "ping", {})
+        tick = asyncio.create_task(rt.tick())
+        await gate.started.wait()
+        redesign = asyncio.create_task(
+            rt.redesign(
+                "coach",
+                _spec(2, V2_SCHEMA, {"sessions_done": 0, "level": "x"}),
+                migrate=lambda s: {**s, "level": "b"},
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert not redesign.done()
+        gate.release.set()
+        assert await tick == 1
+        await redesign
+        rec = await rt.get("coach")
+        assert (rec.version, rec.state) == (2, {"sessions_done": 2, "level": "b"})
+        assert (await rt.inbox.get(mid)).status == "done"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail", [False, True])
+async def test_retire_waits_for_in_flight_run(tmp_path, fail):
+    gate = Gate(fail=fail)
+    async with _rt(tmp_path) as rt:
+        await rt.register_code("echo", gate, state_schema=COUNT, initial_state={"count": 0})
+        mid = await rt.send("t", "echo", "ping", {})
+        tick = asyncio.create_task(rt.tick())
+        await gate.started.wait()
+        retire = asyncio.create_task(rt.retire("echo"))
+        await asyncio.sleep(0.05)
+        assert not retire.done()
+        gate.release.set()
+        await tick
+        await retire
+        assert (await rt.get("echo")).status == "retired"
+        assert await rt.inbox.list(status="pending") == []
+        assert await rt.inbox.list(status="processing") == []
+        m = await rt.inbox.get(mid)
+        assert m.status == ("failed" if fail else "done")
+        if fail:
+            assert m.last_error == "recipient retired"
+
+
+@pytest.mark.asyncio
+async def test_startup_fails_pending_of_retired(tmp_path):
+    async with _rt(tmp_path) as rt:
+        await rt.register_code("echo", Echo(), state_schema=COUNT, initial_state={"count": 0})
+        mid = await rt.send("t", "echo", "ping", {})
+        await rt._db.execute("UPDATE assistants SET status='retired' WHERE address='echo'")
+        await rt._db.commit()
+    async with _rt(tmp_path) as rt:
+        m = await rt.inbox.get(mid)
+        assert (m.status, m.last_error) == ("failed", "recipient retired")
+
+
+def _contract(message_type, schema=None, address="planner"):
+    return Contract(
+        address=address,
+        message_type=message_type,
+        payload_schema=schema or {"type": "object"},
+        description="d",
+    )
+
+
+def _with_refs(version, *refs):
+    return _spec(version).model_copy(
+        update={"allowed_contracts": [ContractRef(address="planner", message_type=r) for r in refs]}
+    )
+
+
+@pytest.mark.asyncio
+async def test_redesign_rejects_bad_contracts(tmp_path):
+    reg = ContractRegistry()
+    reg.register(_contract("a.b"))
+    reg.register(_contract("a_b"))  # collides with a.b as a tool name
+    reg.register(_contract("x" * 70))
+    async with _rt(tmp_path, contracts=reg) as rt:
+        await rt.create("coach", _spec())
+        for refs in (("missing",), ("a.b", "a_b"), ("x" * 70,)):
+            with pytest.raises(ValueError):
+                await rt.redesign("coach", _with_refs(2, *refs))
+        assert (await rt.get("coach")).version == 1
+
+
+@pytest.mark.asyncio
+async def test_rollback_rechecks_contracts(tmp_path):
+    reg = ContractRegistry()
+    reg.register(_contract("ok"))
+    async with _rt(tmp_path, contracts=reg) as rt:
+        await rt.create("coach", _with_refs(1, "ok"))
+        await rt.redesign("coach", _spec(2))
+    async with _rt(tmp_path) as rt:  # restarted without the contract
+        with pytest.raises(ValueError, match="not registered"):
+            await rt.rollback("coach", 1)
+        assert (await rt.get("coach")).version == 2
+
+
+@pytest.mark.asyncio
+async def test_noop_status_changes_emit_nothing(tmp_path):
+    bus = EventBus()
+    seen = []
+    bus.subscribe("assistant.lifecycle", seen.append)
+    async with _rt(tmp_path, bus=bus) as rt:
+        await rt.register_code("echo", Echo(), state_schema=COUNT, initial_state={"count": 0})
+        await rt.resume("echo")
+        assert seen == []
+        await rt.pause("echo")
+        await rt.pause("echo")
+        assert [e.data["action"] for e in seen] == ["pause"]

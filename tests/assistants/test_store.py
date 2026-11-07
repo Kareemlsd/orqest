@@ -146,3 +146,16 @@ async def test_list_filters_by_status(tmp_path):
     assert [r.address for r in await store.list(status="paused")] == ["b"]
     assert await store.list(status="retired") == []
     await db.close()
+
+
+@pytest.mark.asyncio
+async def test_duplicate_save_version_raises(tmp_path):
+    db = await open_db(tmp_path / "a.db")
+    store = AssistantStore(db)
+    async with transaction(db):
+        await store.save_version("coach", 1, _spec(), {"sessions_done": 0})
+    with pytest.raises(ValueError, match="already saved"):
+        async with transaction(db):
+            await store.save_version("coach", 1, _spec(), {"sessions_done": 1})
+    assert (await store.get_version("coach", 1))[1] == {"sessions_done": 0}
+    await db.close()

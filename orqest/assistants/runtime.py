@@ -118,6 +118,8 @@ class AssistantRuntime:
         try:
             async with transaction(self._db):
                 await self._inbox.recover()
+                for retired in await self._store.list(status="retired"):
+                    await self._inbox.fail_pending(retired.address, "recipient retired")
         except BaseException:
             await self._close()
             raise
@@ -268,8 +270,11 @@ class AssistantRuntime:
 
     async def _set_status(self, address: str, status: AssistantStatus, action: str) -> None:
         db, inbox, store = self._conn()
-        async with transaction(db):
+        # The per-address lock makes the change wait for any in-flight run's commit.
+        async with self._lock_for(address), transaction(db):
             record = await self._active_record(store, address)
+            if record.status == status:
+                return
             await store.set_status(address, status)
             if status == "retired":
                 await inbox.fail_pending(address, "recipient retired")
@@ -327,7 +332,7 @@ class AssistantRuntime:
             StateValidationError: If the migrated state is invalid.
         """
         db, _, store = self._conn()
-        async with transaction(db):
+        async with self._lock_for(address), transaction(db):
             record = await self._active_record(store, address)
             if record.kind != "llm":
                 raise TypeError(f"{address!r} is a code assistant; it has no spec to redesign")
@@ -366,7 +371,7 @@ class AssistantRuntime:
             ValueError: If ``version`` was never saved.
         """
         db, _, store = self._conn()
-        async with transaction(db):
+        async with self._lock_for(address), transaction(db):
             record = await self._active_record(store, address)
             if record.kind != "llm":
                 raise TypeError(f"{address!r} is a code assistant; it has no versions to roll back")
@@ -376,6 +381,7 @@ class AssistantRuntime:
             old_spec, old_state = saved
             new_version = record.version + 1
             spec = old_spec.model_copy(update={"version": new_version})
+            self._check_spec_contracts(spec)
             await store.replace_spec(address, spec, old_state)
             await store.save_version(address, new_version, spec, old_state)
             await self._sched().sync_spec_wakes(address, spec.schedule, self._clock())
