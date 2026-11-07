@@ -455,6 +455,7 @@ class AssistantRuntime:
                 migrated = await migrated
             new_state = check_persistable_state(migrated, spec.state_schema)
             async with transaction(db):
+                await self._view_store().snapshot(address, record.version)
                 await store.replace_spec(address, spec, new_state)
                 await store.save_version(address, spec.version, spec, new_state)
                 await self._sched().sync_spec_wakes(address, spec.schedule, self._clock())
@@ -493,6 +494,8 @@ class AssistantRuntime:
                 new_version = record.version + 1
                 spec = old_spec.model_copy(update={"version": new_version})
                 check_spec_contracts(spec, self._contracts)
+                await self._view_store().snapshot(address, record.version)
+                await self._view_store().restore(address, version)
                 await store.replace_spec(address, spec, old_state)
                 await store.save_version(address, new_version, spec, old_state)
                 await self._sched().sync_spec_wakes(address, spec.schedule, self._clock())

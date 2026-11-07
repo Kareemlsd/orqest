@@ -62,6 +62,13 @@ CREATE TABLE IF NOT EXISTS views (
     updated_at TEXT NOT NULL,
     PRIMARY KEY(address, name)
 );
+CREATE TABLE IF NOT EXISTS view_versions (
+    address TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    spec_json TEXT NOT NULL,
+    PRIMARY KEY(address, version, name)
+);
 """
 
 

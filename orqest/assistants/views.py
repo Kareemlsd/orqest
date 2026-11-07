@@ -67,6 +67,37 @@ class ViewStore:
         views = [self._decode_or_report(r) for r in await cur.fetchall()]
         return [v for v in views if v is not None]
 
+    async def snapshot(self, address: str, version: int) -> None:
+        """Copy all of ``address``'s current views under ``version`` (replacing its rows)."""
+        await self._db.execute(
+            "DELETE FROM view_versions WHERE address=? AND version=?", (address, version)
+        )
+        await self._db.execute(
+            "INSERT INTO view_versions (address, version, name, spec_json)"
+            " SELECT address, ?, name, spec_json FROM views WHERE address=?",
+            (version, address),
+        )
+
+    async def restore(self, address: str, version: int) -> bool:
+        """Replace ``address``'s current views with ``version``'s snapshot.
+
+        Undecodable snapshot rows are skipped (logged once). Returns ``False``
+        and changes nothing when no decodable row exists for ``version``.
+        """
+        cur = await self._db.execute(
+            "SELECT address, name, spec_json FROM view_versions"
+            " WHERE address=? AND version=? ORDER BY name",
+            (address, version),
+        )
+        decoded = [self._decode_or_report(r) for r in await cur.fetchall()]
+        specs = [v for v in decoded if v is not None]
+        if not specs:
+            return False
+        await self._db.execute("DELETE FROM views WHERE address=?", (address,))
+        for spec in specs:
+            await self.put(address, spec)
+        return True
+
     def _decode_or_report(self, row: aiosqlite.Row) -> ViewSpec | None:
         try:
             return ViewSpec.model_validate_json(row["spec_json"])
