@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`orqest.assistants` — durable long-lived assistants.** Named assistants (code handlers or spec-driven LLM agents) with persistent state, a crash-safe SQLite inbox and a persisted scheduler. Each message commits state, outgoing messages, scheduled wakes and its own completion in one transaction (transactional outbox), so a crash leaves nothing half-applied and the message is retried after `recover()`; bad handler data goes through retry and dead-lettering (`assistant.message.dead`) instead of wedging the runtime. Missed wakes fire once; paused assistants are skipped; contracts (`Contract` / `ContractRegistry`) validate messages and are the only capability channel for LLM assistants (plus `update_state`, `reply_to_message`, `schedule_wake`). Lifecycle: `pause` / `resume` / `retire` / `redesign` / `rollback` with append-only spec history. `AssistantRuntime.run_forever()` drives `tick()` until cancelled. See `docs/concepts/assistants.md`.
+
 ### Security
 
 - **Sandbox Phase 1 — defense-in-depth hardening** ([#8](https://github.com/Kareemlsd/orqest/pull/8)). Five focused commits closing documented and undocumented holes in `orqest.sandbox`. None of the changes break the public API or constructor signatures; behavior changes are strictly "things that were quietly unsafe now refuse to run."

@@ -75,6 +75,19 @@ orqest/
 │   ├── event_bus_hook.py    # EventBusPublishHook (ToolHook → EventBus bridge)
 │   └── sse_sidecar.py       # sse_sidecar() — SSE stream w/ replay + heartbeat + ring buffer
 │
+├── assistants/              # Durable long-lived assistants (code + LLM kinds) over one SQLite file
+│   ├── spec.py              # AssistantSpec (serializable; output_schema required, no agent.tools) + ContractRef
+│   ├── store.py             # AssistantStore + AssistantRecord (state, status, append-only spec history)
+│   ├── inbox.py             # Inbox — crash-safe FIFO message queue (claim / complete / retry / recover)
+│   ├── messages.py          # Message model
+│   ├── context.py           # WakeContext (buffered state/send/reply/schedule), CodeHandler, merge_patch
+│   ├── contracts.py         # Contract + ContractRegistry (payload validation; LLM capability channel)
+│   ├── schedule.py          # Wake + next_fire (daily / weekly / once)
+│   ├── scheduler.py         # Scheduler — persisted wakes; missed fire once, paused skipped
+│   ├── llm.py               # Runtime tools + contract tools + prompt rendering for LLM assistants
+│   ├── runtime.py           # AssistantRuntime — transactional outbox, tick(), run_forever(), lifecycle
+│   └── _db.py               # aiosqlite open + serialised transaction()
+│
 ├── workbench/               # Runtime container (bundles memory + tracer + bus + recent-events buffer + ui_registry)
 │   └── workbench.py         # Workbench, reset(), snapshot()
 │
@@ -169,7 +182,7 @@ The `notebooks/` tour (12 narrative notebooks) is the empirical dogfooding pass 
 - **Python 3.12+.** Modern typing (`type X = ...`, generic `class Foo[T]:`) used throughout.
 - **Testing.** pytest + pytest-asyncio. Mock the model layer; never require real API keys for the CI-blocking suite.
 - **Package docs live at `docs/`** (MkDocs Material + mkdocstrings). Every battery gets a concept doc under `docs/concepts/<name>.md` and an API reference entry wired via mkdocstrings.
-- **Every battery ships with a benchmark.** Convention established in `[0.9.0]`: when a new battery (or a meaningful composition of batteries) lands, it ships with a reproducible head-to-head in `benchmarks/<name>/` that measures its delta over a sensible baseline. The benchmark folder contains: `run.py` (the entry point), a `README.md` documenting expected numbers + variance + cost, and any problem-fixture modules. Multi-trial averaging is the default (single-LLM-run variance swings ±10pp; one trial misleads). The benchmark is the contract: if the numbers regress, the battery regressed — and consumers can verify the win claim with one shell command. Notebook 12 (`notebooks/12_combo_autonomous_coder.ipynb`) walks the architecture; `benchmarks/coding/` is the canonical reference for the layout. *Don't ship a new battery without one.* See `benchmarks/README.md`.
+- **Benchmarks were removed in `d122a1f`; reliability claims are pinned by property tests instead** (e.g. `tests/assistants/test_crash_safety.py`).
 
 ## Dev Commands
 

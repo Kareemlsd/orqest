@@ -507,6 +507,22 @@ class AssistantRuntime:
             raise
         return sum(counts)
 
+    async def run_forever(self, poll_interval_s: float = 0.5) -> None:
+        """Call :meth:`tick` in a loop until cancelled.
+
+        Sleeps ``poll_interval_s`` only after a tick that completed nothing, so
+        a backlog drains without delay. Cancellation ends the loop cleanly (the
+        method returns). Any other exception, including database errors from
+        the runtime's own transactions, is fatal and propagates (crash-early);
+        in-flight messages are recovered on the next start.
+        """
+        try:
+            while True:
+                if await self.tick() == 0:
+                    await asyncio.sleep(poll_interval_s)
+        except asyncio.CancelledError:
+            return
+
     def _lock_for(self, address: str) -> asyncio.Lock:
         lock = self._locks.get(address)
         if lock is None:
