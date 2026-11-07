@@ -110,7 +110,7 @@ Each primitive accepts agents, callables, or other primitives — they compose.
 
 ### Generative UI
 
-Agents emit typed component specs; the frontend resolves. 17 first-party components across three layers (primitives, declarative grammars, sandboxed HTML).
+Agents emit typed component specs; the frontend resolves. 22 first-party components across three layers (primitives, declarative grammars, sandboxed HTML).
 
 ```python
 from orqest.ui import UIEmitter, ChartComponent

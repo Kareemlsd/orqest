@@ -128,7 +128,7 @@ See [Orchestration](concepts/orchestration.md).
 
 ### Generative UI
 
-Agents emit typed component specifications; the frontend resolves them into rendered UI. The first-party registry ships 17 components across three layers: primitives, declarative grammars (Vega, Mermaid, LaTeX), and a sandboxed HTML escape hatch.
+Agents emit typed component specifications; the frontend resolves them into rendered UI. The first-party registry ships 22 components across three layers: primitives, declarative grammars (Vega, Mermaid, LaTeX), and a sandboxed HTML escape hatch.
 
 ```python
 from orqest.ui import UIEmitter, ChartComponent

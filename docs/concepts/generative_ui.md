@@ -51,8 +51,8 @@ Hand-typed components for common UI patterns:
 - `StatTileComponent` — one headline number with label, unit and optional trend
 - `ChecklistComponent` — items with a checked flag
 - `TimelineComponent` — dated events in order
-- `MapComponent` — points and markers
-- `MediaComponent` — audio / video by URL
+- `MapComponent` — markers, an optional center and a zoom level
+- `MediaComponent` — image, video or audio by URL
 
 ### Layer 2 — Declarative grammars
 

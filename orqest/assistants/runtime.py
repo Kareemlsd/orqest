@@ -101,10 +101,11 @@ class AssistantRuntime:
             expiry the run fails with ``TimeoutError`` and goes through the
             normal retry / dead-letter path. ``None`` disables the limit.
             :meth:`tick` waits for its slowest recipient: up to this limit
-            per message, and a code assistant runs up to 20 messages per
-            tick. With a bus set, live-view emission after each commit
-            adds up to one builder budget (see ``view_context_timeout_s``)
-            on top, while the address lock is held.
+            per message, plus up to another ``run_timeout_s`` for view
+            emission when a bus is set, and a code assistant runs up to 20
+            messages per tick. Emission (database reads, the view-context
+            builder and ``bus.emit``) runs after each commit while the
+            address lock is held.
         ui_registry: Components assistants' views may use; defaults to
             :func:`orqest.ui.registry.default_registry`.
         view_context: Async builder of the binding context views are
@@ -588,15 +589,16 @@ class AssistantRuntime:
         Recipients are chosen at the start of the tick, so a recipient first
         messaged during this tick runs on a later one. Different recipients run
         concurrently, and the tick returns when the slowest has finished, so a
-        slow assistant delays it by up to ``run_timeout_s`` per message. A code assistant's due messages
-        run in FIFO order, claimed one at a time, at most 20 per tick. An llm
+        slow assistant delays it by up to ``run_timeout_s`` per message, plus
+        up to another ``run_timeout_s`` for view emission when a bus is set.
+        A code assistant's due messages run in FIFO order, claimed one at a time, at most 20 per tick. An llm
         assistant claims its due batch (at most 20) and handles it in one model
         run committed as one unit. Handler and model exceptions (including a
         timeout, or a ``CancelledError`` that is not a cancellation of the
         tick) are retried or dead-lettered (for every message of the batch)
         and never escape. With a bus set, live views are emitted after every
         commit — for a code assistant after each of its up to 20 messages —
-        each emission adding up to one view-context builder budget. A
+        each emission bounded by ``run_timeout_s``. A
         recipient whose record cannot be decoded is skipped (logged once); its
         messages wait.
 
