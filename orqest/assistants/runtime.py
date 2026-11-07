@@ -1,0 +1,312 @@
+"""The assistants runtime: registration, sending, and transactional ``tick()``."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Self
+
+from jsonschema import Draft202012Validator
+
+from orqest.assistants._db import open_db, transaction
+from orqest.assistants.context import CodeHandler, WakeContext, validate_state
+from orqest.assistants.contracts import ContractRegistry
+from orqest.assistants.inbox import Inbox
+from orqest.assistants.messages import Message
+from orqest.assistants.store import AssistantRecord, AssistantStore
+from orqest.observability.events import AgentEvent
+from orqest.sandbox._identifiers import check_identifier
+
+if TYPE_CHECKING:
+    import aiosqlite
+    from pydantic_ai.models import Model
+
+    from orqest.autonomy.factory import AgentFactory
+    from orqest.memory.store import MemoryStore
+    from orqest.observability.events import EventBus
+
+
+class UnknownRecipient(LookupError):
+    """The addressed assistant does not exist or is retired."""
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+class AssistantRuntime:
+    """Runs durable assistants over one SQLite database.
+
+    Every processed message is either fully committed (state change, outgoing
+    messages and the message's completion in one transaction) or leaves no
+    trace beyond a retry/failure record. Use as an async context manager.
+
+    Args:
+        db_path: SQLite database file (created if missing).
+        factory: Agent factory for llm assistants (unused until llm support).
+        contracts: Message contracts; defaults to an empty registry (accept all).
+        memory: Memory store for llm assistants (unused until llm support).
+        bus: Event bus for runtime events such as dead-lettered messages.
+        clock: Source of tz-aware "now".
+        model: Default model for llm assistants (unused until llm support).
+        max_attempts: Processing attempts before a message is marked failed.
+        backoff_base_s: Base of the exponential retry backoff, in seconds.
+    """
+
+    def __init__(
+        self,
+        db_path: str | Path,
+        *,
+        factory: AgentFactory | None = None,
+        contracts: ContractRegistry | None = None,
+        memory: MemoryStore | None = None,
+        bus: EventBus | None = None,
+        clock: Callable[[], datetime] = _utc_now,
+        model: Model | None = None,
+        max_attempts: int = 5,
+        backoff_base_s: float = 2.0,
+    ) -> None:
+        self._db_path = db_path
+        self._factory = factory
+        self._contracts = contracts if contracts is not None else ContractRegistry()
+        self._memory = memory
+        self._bus = bus
+        self._clock = clock
+        self._model = model
+        self._max_attempts = max_attempts
+        self._backoff_base_s = backoff_base_s
+        self._db: aiosqlite.Connection | None = None
+        self._inbox: Inbox | None = None
+        self._store: AssistantStore | None = None
+        self._handlers: dict[str, CodeHandler] = {}
+        self._locks: dict[str, asyncio.Lock] = {}
+
+    async def __aenter__(self) -> Self:
+        """Open the database and return interrupted (``processing``) messages to pending."""
+        self._db = await open_db(self._db_path)
+        self._inbox = Inbox(self._db)
+        self._store = AssistantStore(self._db)
+        try:
+            async with transaction(self._db):
+                await self._inbox.recover()
+        except BaseException:
+            await self._close()
+            raise
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        """Close the database. Handlers are unbound (re-register on every start)."""
+        await self._close()
+
+    async def _close(self) -> None:
+        db, self._db, self._inbox, self._store = self._db, None, None, None
+        self._handlers.clear()
+        self._locks.clear()
+        if db is not None:
+            await db.close()
+
+    def _conn(self) -> tuple[aiosqlite.Connection, Inbox, AssistantStore]:
+        if self._db is None or self._inbox is None or self._store is None:
+            raise RuntimeError("AssistantRuntime is not open; use 'async with'")
+        return self._db, self._inbox, self._store
+
+    @property
+    def inbox(self) -> Inbox:
+        """The message inbox (read-only views for tests and admin tooling)."""
+        return self._conn()[1]
+
+    async def get(self, address: str) -> AssistantRecord:
+        """Fetch an assistant record.
+
+        Raises:
+            UnknownRecipient: If no assistant has this address.
+        """
+        db, _, store = self._conn()
+        async with transaction(db):
+            record = await store.get(address)
+        if record is None:
+            raise UnknownRecipient(address)
+        return record
+
+    async def register_code(
+        self,
+        address: str,
+        handler: CodeHandler,
+        *,
+        state_schema: dict[str, Any] | None = None,
+        initial_state: dict[str, Any] | None = None,
+    ) -> None:
+        """Bind an in-process handler, creating the ``code`` record if missing.
+
+        An existing record keeps its persisted state and schema; only the
+        handler is bound. Handlers live in memory, so register on every start.
+
+        Raises:
+            ValueError: If the address is invalid or belongs to an llm assistant.
+            StateValidationError: If a new record's initial state violates the schema.
+        """
+        check_identifier(address, kind="address")
+        db, _, store = self._conn()
+        state = dict(initial_state or {})
+        async with transaction(db):
+            existing = await store.get(address)
+            if existing is None:
+                if state_schema is not None:
+                    Draft202012Validator.check_schema(state_schema)
+                validate_state(state, state_schema)
+                await store.insert(
+                    AssistantRecord(
+                        address=address,
+                        kind="code",
+                        status="active",
+                        version=1,
+                        state=state,
+                        state_schema=state_schema,
+                    )
+                )
+            elif existing.kind != "code":
+                raise ValueError(f"assistant {address!r} is a {existing.kind!r} assistant")
+        self._handlers[address] = handler
+
+    async def send(
+        self,
+        sender: str,
+        recipient: str,
+        message_type: str,
+        payload: dict[str, Any],
+        *,
+        reply_to: str | None = None,
+    ) -> str:
+        """Enqueue a message to an existing, non-retired assistant.
+
+        Returns:
+            The new message id.
+
+        Raises:
+            UnknownRecipient: If the recipient is missing or retired.
+            ContractViolation: If the recipient's contracts reject the message.
+        """
+        db, inbox, store = self._conn()
+        now = self._clock()
+        msg = Message(
+            sender=sender,
+            recipient=recipient,
+            type=message_type,
+            payload=payload,
+            reply_to=reply_to,
+            available_at=now,
+            created_at=now,
+        )
+        async with transaction(db):
+            record = await store.get(recipient)
+            if record is None or record.status == "retired":
+                raise UnknownRecipient(recipient)
+            self._contracts.validate(recipient, message_type, payload)
+            return await inbox.enqueue(msg)
+
+    async def tick(self) -> int:
+        """Process due messages for every runnable recipient once.
+
+        Recipients are chosen at the start of the tick; messages they send are
+        handled on a later tick. Different recipients run concurrently, one
+        recipient's messages run in order.
+
+        Returns:
+            The number of messages completed.
+        """
+        db, inbox, store = self._conn()
+        now = self._clock()
+        async with transaction(db):
+            recipients = await inbox.pending_recipients(now)
+            records = [await store.get(a) for a in recipients]
+        runnable = [
+            r.address
+            for r in records
+            if r is not None
+            and r.status == "active"
+            and r.kind == "code"
+            and r.address in self._handlers
+        ]
+        tasks = [asyncio.create_task(self._run_recipient(a, now)) for a in runnable]
+        try:
+            counts = await asyncio.gather(*tasks)
+        except BaseException:
+            # One run crashed: stop the others so nothing touches the
+            # connection after tick() returns (their messages stay in
+            # ``processing`` until ``recover()`` on the next start).
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        return sum(counts)
+
+    def _lock_for(self, address: str) -> asyncio.Lock:
+        lock = self._locks.get(address)
+        if lock is None:
+            lock = self._locks[address] = asyncio.Lock()
+        return lock
+
+    async def _run_recipient(self, address: str, now: datetime) -> int:
+        db, inbox, store = self._conn()
+        async with self._lock_for(address):
+            handler = self._handlers.get(address)
+            async with transaction(db):
+                record = await store.get(address)
+                if handler is None or record is None or record.status != "active":
+                    return 0
+                batch = await inbox.claim(address, now)
+            completed = 0
+            for msg in batch:
+                completed += await self._process(address, handler, msg)
+            return completed
+
+    async def _process(self, address: str, handler: CodeHandler, msg: Message) -> int:
+        db, inbox, store = self._conn()
+        async with transaction(db):
+            record = await store.get(address)
+        if record is None:
+            raise UnknownRecipient(address)
+        ctx = WakeContext(
+            address=address,
+            now=self._clock(),
+            state=record.state,
+            state_schema=record.state_schema,
+            contracts=self._contracts,
+            clock=self._clock,
+        )
+        try:
+            await handler.handle(msg, ctx)  # outside any transaction: may be slow
+            ctx.validate()
+        except Exception as exc:
+            await self._fail(address, msg, exc)
+            return 0
+        async with transaction(db):
+            await store.set_state(address, ctx.state)
+            for out in ctx.outbox:
+                await inbox.enqueue(out)
+            # ctx.scheduled is buffered only; persisting one-shot wakes in this
+            # transaction arrives with the scheduler.
+            await inbox.complete(msg.id)
+        return 1
+
+    async def _fail(self, address: str, msg: Message, exc: Exception) -> None:
+        db, inbox, _ = self._conn()
+        error = f"{type(exc).__name__}: {exc}"
+        async with transaction(db):
+            outcome = await inbox.fail(
+                msg.id,
+                error,
+                self._clock(),
+                backoff_base_s=self._backoff_base_s,
+                max_attempts=self._max_attempts,
+            )
+        if outcome == "dead" and self._bus is not None:
+            await self._bus.emit(
+                AgentEvent(
+                    event_type="assistant.message.dead",
+                    agent_name=address,
+                    data={"message_id": msg.id, "type": msg.type, "error": error},
+                )
+            )

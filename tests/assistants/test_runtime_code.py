@@ -1,0 +1,376 @@
+import asyncio
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from orqest.assistants import (
+    AssistantRuntime,
+    Contract,
+    ContractRegistry,
+    ContractViolation,
+    Message,
+    StateValidationError,
+    UnknownRecipient,
+    WakeContext,
+    merge_patch,
+)
+from orqest.assistants._db import transaction
+from orqest.assistants.spec import AssistantSpec
+from orqest.assistants.store import AssistantRecord, AssistantStore
+from orqest.autonomy.spec import AgentSpec
+from orqest.observability import EventBus
+
+T0 = datetime(2026, 11, 9, 12, 0, tzinfo=UTC)
+
+COUNT = {"type": "object", "properties": {"count": {"type": "integer"}}, "required": ["count"]}
+LIST = {"type": "object", "properties": {"got": {"type": "array"}}, "required": ["got"]}
+
+
+class Echo:  # replies to every message and counts it
+    async def handle(self, m, ctx):
+        ctx.update_state({"count": ctx.state["count"] + 1})
+        ctx.reply(m, "echoed", {"n": ctx.state["count"]})
+
+
+class Sink:  # appends {"type": m.type, **m.payload} to state["got"]
+    async def handle(self, m, ctx):
+        ctx.update_state({"got": ctx.state["got"] + [{"type": m.type, **m.payload}]})
+
+
+class Boom:
+    async def handle(self, m, ctx):
+        raise RuntimeError("boom")
+
+
+class Crash(BaseException):
+    pass
+
+
+def _clock():
+    now = [T0]
+    return now, (lambda: now[0])
+
+
+async def _db_of(rt: AssistantRuntime):
+    return rt._db  # test-only access to the shared connection
+
+
+@pytest.mark.asyncio
+async def test_code_handler_roundtrip(tmp_path):
+    now, clock = _clock()
+    async with AssistantRuntime(tmp_path / "r.db", clock=clock) as rt:
+        await rt.register_code("echo", Echo(), state_schema=COUNT, initial_state={"count": 0})
+        await rt.register_code("sink", Sink(), state_schema=LIST, initial_state={"got": []})
+        await rt.send("sink", "echo", "ping", {})
+        assert await rt.tick() == 1 and await rt.tick() == 1  # echo, then sink
+        assert (await rt.get("echo")).state == {"count": 1}
+        assert (await rt.get("sink")).state["got"] == [{"type": "echoed", "n": 1}]
+        assert await rt.tick() == 0
+        reply = (await rt.inbox.list(recipient="sink"))[0]
+        assert reply.sender == "echo" and reply.status == "done"
+        assert reply.created_at == reply.available_at == T0
+
+
+@pytest.mark.asyncio
+async def test_handler_exception_retries_with_backoff_then_dead(tmp_path):
+    now, clock = _clock()
+    bus = EventBus()
+    dead = []
+    bus.subscribe("assistant.message.dead", dead.append)
+    async with AssistantRuntime(tmp_path / "r.db", clock=clock, bus=bus, max_attempts=2) as rt:
+        await rt.register_code("boom", Boom())
+        mid = await rt.send("tester", "boom", "ping", {})
+        assert await rt.tick() == 0
+        m = await rt.inbox.get(mid)
+        assert m.status == "pending" and m.attempts == 1 and "boom" in m.last_error
+        assert m.available_at == T0 + timedelta(seconds=2)
+        assert dead == []
+        assert await rt.tick() == 0  # not yet available
+        assert (await rt.inbox.get(mid)).attempts == 1
+        now[0] = T0 + timedelta(seconds=2)
+        assert await rt.tick() == 0
+        assert (await rt.inbox.get(mid)).status == "failed"
+    assert len(dead) == 1
+    ev = dead[0]
+    assert ev.agent_name == "boom"
+    assert ev.data["message_id"] == mid and ev.data["type"] == "ping"
+    assert "boom" in ev.data["error"]
+
+
+@pytest.mark.asyncio
+async def test_failed_handler_leaves_state_and_outbox_untouched(tmp_path):
+    class UpdateSendRaise:
+        async def handle(self, m, ctx):
+            ctx.update_state({"count": 99})
+            ctx.send("other", "note", {})
+            ctx.schedule_once(T0 + timedelta(hours=1), "later")
+            raise RuntimeError("after side effects")
+
+    now, clock = _clock()
+    async with AssistantRuntime(tmp_path / "r.db", clock=clock) as rt:
+        await rt.register_code(
+            "a", UpdateSendRaise(), state_schema=COUNT, initial_state={"count": 0}
+        )
+        await rt.register_code("other", Sink(), state_schema=LIST, initial_state={"got": []})
+        await rt.send("tester", "a", "ping", {})
+        assert await rt.tick() == 0
+        assert (await rt.get("a")).state == {"count": 0}
+        assert await rt.inbox.list(recipient="other") == []
+
+
+@pytest.mark.asyncio
+async def test_invalid_state_patch_raises_and_keeps_state(tmp_path):
+    seen = []
+
+    class BadPatch:
+        async def handle(self, m, ctx):
+            try:
+                ctx.update_state({"count": "x"})
+            except StateValidationError:
+                seen.append(dict(ctx.state))
+                raise
+
+    now, clock = _clock()
+    async with AssistantRuntime(tmp_path / "r.db", clock=clock) as rt:
+        await rt.register_code("a", BadPatch(), state_schema=COUNT, initial_state={"count": 0})
+        mid = await rt.send("tester", "a", "ping", {})
+        assert await rt.tick() == 0
+        assert seen == [{"count": 0}]  # working copy unchanged after the failed patch
+        m = await rt.inbox.get(mid)
+        assert m.status == "pending" and "StateValidationError" in m.last_error
+        assert (await rt.get("a")).state == {"count": 0}
+
+
+@pytest.mark.asyncio
+async def test_direct_state_mutation_is_validated_before_commit(tmp_path):
+    class Mutator:
+        async def handle(self, m, ctx):
+            ctx.state["count"] = "not-an-int"
+
+    now, clock = _clock()
+    async with AssistantRuntime(tmp_path / "r.db", clock=clock) as rt:
+        await rt.register_code("a", Mutator(), state_schema=COUNT, initial_state={"count": 0})
+        mid = await rt.send("tester", "a", "ping", {})
+        assert await rt.tick() == 0
+        assert (await rt.inbox.get(mid)).status == "pending"
+        assert (await rt.get("a")).state == {"count": 0}
+
+
+@pytest.mark.asyncio
+async def test_send_to_unknown_recipient_raises(tmp_path):
+    now, clock = _clock()
+    async with AssistantRuntime(tmp_path / "r.db", clock=clock) as rt:
+        with pytest.raises(UnknownRecipient):
+            await rt.send("tester", "nobody", "ping", {})
+        assert await rt.inbox.list() == []
+
+
+@pytest.mark.asyncio
+async def test_send_to_retired_recipient_raises(tmp_path):
+    now, clock = _clock()
+    async with AssistantRuntime(tmp_path / "r.db", clock=clock) as rt:
+        await rt.register_code("echo", Echo(), state_schema=COUNT, initial_state={"count": 0})
+        async with transaction(await _db_of(rt)) as db:
+            await AssistantStore(db).set_status("echo", "retired")
+        with pytest.raises(UnknownRecipient):
+            await rt.send("tester", "echo", "ping", {})
+
+
+@pytest.mark.asyncio
+async def test_send_validates_contract(tmp_path):
+    contracts = ContractRegistry()
+    contracts.register(
+        Contract(
+            address="echo",
+            message_type="ping",
+            payload_schema={"type": "object", "required": ["x"]},
+            description="d",
+        )
+    )
+    now, clock = _clock()
+    async with AssistantRuntime(tmp_path / "r.db", clock=clock, contracts=contracts) as rt:
+        await rt.register_code("echo", Echo(), state_schema=COUNT, initial_state={"count": 0})
+        with pytest.raises(ContractViolation):
+            await rt.send("tester", "echo", "ping", {})
+        with pytest.raises(ContractViolation):
+            await rt.send("tester", "echo", "other", {"x": 1})
+        assert await rt.inbox.list() == []
+        await rt.send("tester", "echo", "ping", {"x": 1})
+
+
+@pytest.mark.asyncio
+async def test_contract_violation_in_handler_send_fails_message(tmp_path):
+    contracts = ContractRegistry()
+    contracts.register(
+        Contract(address="sink", message_type="only", payload_schema={}, description="d")
+    )
+    now, clock = _clock()
+    async with AssistantRuntime(tmp_path / "r.db", clock=clock, contracts=contracts) as rt:
+        await rt.register_code("echo", Echo(), state_schema=COUNT, initial_state={"count": 0})
+        await rt.register_code("sink", Sink(), state_schema=LIST, initial_state={"got": []})
+        mid = await rt.send("sink", "echo", "ping", {})
+        assert await rt.tick() == 0  # Echo replies "echoed", which sink does not accept
+        m = await rt.inbox.get(mid)
+        assert m.status == "pending" and "ContractViolation" in m.last_error
+        assert (await rt.get("echo")).state == {"count": 0}
+
+
+@pytest.mark.asyncio
+async def test_unregistered_code_handler_messages_wait(tmp_path):
+    now, clock = _clock()
+    async with AssistantRuntime(tmp_path / "r.db", clock=clock) as rt:
+        await rt.register_code("echo", Echo(), state_schema=COUNT, initial_state={"count": 0})
+        mid = await rt.send("tester", "echo", "ping", {})
+    async with AssistantRuntime(tmp_path / "r.db", clock=clock) as rt:
+        assert await rt.tick() == 0
+        assert (await rt.inbox.get(mid)).status == "pending"
+        await rt.register_code("echo", Echo(), state_schema=COUNT, initial_state={"count": 5})
+        assert await rt.tick() == 1
+        assert (await rt.get("echo")).state == {"count": 1}  # existing record kept
+
+
+@pytest.mark.asyncio
+async def test_register_code_rejects_llm_record_and_bad_address(tmp_path):
+    spec = AssistantSpec(
+        agent=AgentSpec(name="a", system_prompt="p", output_schema={"type": "object"}),
+        state_schema=COUNT,
+        initial_state={"count": 0},
+    )
+    now, clock = _clock()
+    async with AssistantRuntime(tmp_path / "r.db", clock=clock) as rt:
+        async with transaction(await _db_of(rt)) as db:
+            await AssistantStore(db).insert(
+                AssistantRecord(
+                    address="coach",
+                    kind="llm",
+                    status="active",
+                    version=1,
+                    spec=spec,
+                    state={"count": 0},
+                    state_schema=COUNT,
+                )
+            )
+        with pytest.raises(ValueError):
+            await rt.register_code("coach", Echo())
+        with pytest.raises(ValueError):
+            await rt.register_code("../bad", Echo())
+        with pytest.raises(StateValidationError):
+            await rt.register_code("x", Echo(), state_schema=COUNT, initial_state={})
+        with pytest.raises(UnknownRecipient):
+            await rt.get("x")
+        # llm recipients are not run by the code path yet
+        await rt.send("tester", "coach", "ping", {})
+        assert await rt.tick() == 0
+
+
+@pytest.mark.asyncio
+async def test_paused_recipient_is_skipped(tmp_path):
+    now, clock = _clock()
+    async with AssistantRuntime(tmp_path / "r.db", clock=clock) as rt:
+        await rt.register_code("echo", Echo(), state_schema=COUNT, initial_state={"count": 0})
+        mid = await rt.send("tester", "echo", "ping", {})
+        async with transaction(await _db_of(rt)) as db:
+            await AssistantStore(db).set_status("echo", "paused")
+        assert await rt.tick() == 0
+        assert (await rt.inbox.get(mid)).status == "pending"
+
+
+@pytest.mark.asyncio
+async def test_base_exception_propagates_and_leaves_message_processing(tmp_path):
+    class Crasher:
+        async def handle(self, m, ctx):
+            ctx.update_state({"count": 1})
+            ctx.send("echo", "ping", {})
+            raise Crash()
+
+    now, clock = _clock()
+    async with AssistantRuntime(tmp_path / "r.db", clock=clock) as rt:
+        await rt.register_code("c", Crasher(), state_schema=COUNT, initial_state={"count": 0})
+        await rt.register_code("echo", Echo(), state_schema=COUNT, initial_state={"count": 0})
+        mid = await rt.send("tester", "c", "ping", {})
+        with pytest.raises(Crash):
+            await rt.tick()
+        m = await rt.inbox.get(mid)
+        assert m.status == "processing" and m.attempts == 1
+        assert (await rt.get("c")).state == {"count": 0}
+        assert await rt.inbox.list(recipient="echo") == []
+        # no transaction or lock left open: further work on the connection proceeds
+        await asyncio.wait_for(rt.send("tester", "echo", "ping", {}), timeout=2)
+        assert await asyncio.wait_for(rt.tick(), timeout=2) == 1
+    async with AssistantRuntime(tmp_path / "r.db", clock=clock) as rt:  # restart recovers
+        assert (await rt.inbox.get(mid)).status == "pending"
+
+
+@pytest.mark.asyncio
+async def test_recipients_run_concurrently_and_sequentially_per_recipient(tmp_path):
+    started: list[str] = []
+    gate = asyncio.Event()
+
+    class Waiter:
+        def __init__(self, name):
+            self.name = name
+
+        async def handle(self, m, ctx):
+            started.append(f"{self.name}:{m.payload['i']}")
+            if len(started) == 2:
+                gate.set()
+            await asyncio.wait_for(gate.wait(), timeout=2)
+            ctx.update_state({"seen": ctx.state["seen"] + [m.payload["i"]]})
+
+    now, clock = _clock()
+    async with AssistantRuntime(tmp_path / "r.db", clock=clock) as rt:
+        for name in ("a", "b"):
+            await rt.register_code(name, Waiter(name), initial_state={"seen": []})
+        for i in range(3):
+            now[0] += timedelta(seconds=1)  # distinct created_at: FIFO is by (created_at, id)
+            await rt.send("tester", "a", "ping", {"i": i})
+        await rt.send("tester", "b", "ping", {"i": 0})
+        assert await rt.tick() == 4
+        # both recipients started before either finished (else the gate would time out)
+        assert sorted(started[:2]) == ["a:0", "b:0"]
+        assert (await rt.get("a")).state == {"seen": [0, 1, 2]}
+        assert (await rt.get("b")).state == {"seen": [0]}
+
+
+def test_merge_patch_rfc7386():
+    assert merge_patch({"a": 1, "b": {"c": 2, "d": 3}}, {"a": None, "b": {"c": 9}}) == {
+        "b": {"c": 9, "d": 3}
+    }
+    target = {"a": {"b": 1}, "l": [1]}
+    out = merge_patch(target, {"a": {"c": {"d": None, "e": 2}}, "l": [2], "n": 1})
+    assert out == {"a": {"b": 1, "c": {"e": 2}}, "l": [2], "n": 1}
+    assert target == {"a": {"b": 1}, "l": [1]}  # input not mutated
+    assert merge_patch({"a": 1}, {"a": {"x": None, "y": 1}}) == {"a": {"y": 1}}
+    assert merge_patch({}, {"missing": None}) == {}
+
+
+def test_wake_context_buffers_and_validates():
+    contracts = ContractRegistry()
+    contracts.register(Contract(address="b", message_type="ok", payload_schema={}, description="d"))
+    ctx = WakeContext(
+        address="a", now=T0, state={"count": 0}, state_schema=COUNT, contracts=contracts
+    )
+    incoming = Message(sender="b", recipient="a", type="q", available_at=T0, created_at=T0)
+    rid = ctx.reply(incoming, "ok", {"v": 1})
+    with pytest.raises(ContractViolation):
+        ctx.send("b", "nope", {})
+    with pytest.raises(ValueError):
+        ctx.send("../x", "ok", {})
+    assert [m.id for m in ctx.outbox] == [rid]
+    out = ctx.outbox[0]
+    assert (out.sender, out.recipient, out.reply_to, out.payload) == (
+        "a",
+        "b",
+        incoming.id,
+        {"v": 1},
+    )
+    ctx.outbox.clear()  # read-only view: does not affect the buffer
+    assert len(ctx.outbox) == 1
+    assert ctx.update_state({"count": 2}) == {"count": 2} == ctx.state
+    with pytest.raises(StateValidationError):
+        ctx.update_state({"count": None})  # deleting a required key
+    assert ctx.state == {"count": 2}
+    ctx.schedule_once(T0 + timedelta(hours=1), "follow up")
+    assert ctx.scheduled[0].kind == "once" and ctx.scheduled[0].reason == "follow up"
+    free = WakeContext(address="z", now=T0, state={}, state_schema=None, contracts=contracts)
+    assert free.update_state({"anything": [1]}) == {"anything": [1]}
