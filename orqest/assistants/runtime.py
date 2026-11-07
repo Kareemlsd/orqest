@@ -3,21 +3,28 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
 
 from jsonschema import Draft202012Validator
+from loguru import logger
+from pydantic import BaseModel
 
+from orqest.agents.state import GlobalState
 from orqest.assistants._db import open_db, transaction
 from orqest.assistants.context import CodeHandler, WakeContext, validate_state
 from orqest.assistants.contracts import ContractRegistry
 from orqest.assistants.inbox import Inbox
+from orqest.assistants.llm import build_runtime_tools, memory_query, render_wake_prompt
 from orqest.assistants.messages import Message
 from orqest.assistants.schedule import Wake
 from orqest.assistants.scheduler import Scheduler
+from orqest.assistants.spec import AssistantSpec
 from orqest.assistants.store import AssistantRecord, AssistantStore
+from orqest.memory.store import MemoryEntry, MemoryFilter, MemoryStore
 from orqest.observability.events import AgentEvent
 from orqest.sandbox._identifiers import check_identifier
 
@@ -26,7 +33,6 @@ if TYPE_CHECKING:
     from pydantic_ai.models import Model
 
     from orqest.autonomy.factory import AgentFactory
-    from orqest.memory.store import MemoryStore
     from orqest.observability.events import EventBus
 
 
@@ -51,12 +57,13 @@ class AssistantRuntime:
 
     Args:
         db_path: SQLite database file (created if missing).
-        factory: Agent factory for llm assistants (unused until llm support).
+        factory: Agent factory that spawns llm assistants; required by
+            :meth:`create` and for llm assistants to run.
         contracts: Message contracts; defaults to an empty registry (accept all).
-        memory: Memory store for llm assistants (unused until llm support).
+        memory: Optional episodic memory for llm assistants (best-effort).
         bus: Event bus for runtime events such as dead-lettered messages.
         clock: Source of tz-aware "now".
-        model: Default model for llm assistants (unused until llm support).
+        model: Model for llm assistants; ``None`` resolves ``spec.agent.model``.
         max_attempts: Processing attempts before a message is marked failed.
         backoff_base_s: Base of the exponential retry backoff, in seconds.
     """
@@ -183,6 +190,45 @@ class AssistantRuntime:
                 raise ValueError(f"assistant {address!r} is a {existing.kind!r} assistant")
         self._handlers[address] = handler
 
+    async def create(self, address: str, spec: AssistantSpec) -> AssistantRecord:
+        """Create an llm assistant from a spec.
+
+        Inserts the record (state = ``spec.initial_state``), snapshots the spec
+        version and installs the spec's wakes, all in one transaction.
+
+        Returns:
+            The created record.
+
+        Raises:
+            RuntimeError: If the runtime has no agent factory.
+            ValueError: If the address is invalid or taken, or an
+                ``allowed_contracts`` ref is not registered.
+        """
+        if self._factory is None:
+            raise RuntimeError("create() needs an AgentFactory; pass factory= to AssistantRuntime")
+        check_identifier(address, kind="address")
+        for ref in spec.allowed_contracts:
+            if self._contracts.get(ref.address, ref.message_type) is None:
+                raise ValueError(
+                    f"allowed contract {ref.address}/{ref.message_type} is not registered"
+                )
+        db, _, store = self._conn()
+        state = dict(spec.initial_state)
+        record = AssistantRecord(
+            address=address,
+            kind="llm",
+            status="active",
+            version=spec.version,
+            spec=spec,
+            state=state,
+            state_schema=spec.state_schema,
+        )
+        async with transaction(db):
+            await store.insert(record)  # ValueError if the address exists
+            await store.save_version(address, spec.version, spec, state)
+            await self._sched().sync_spec_wakes(address, spec.schedule, self._clock())
+        return record
+
     async def send(
         self,
         sender: str,
@@ -251,9 +297,11 @@ class AssistantRuntime:
 
         Recipients are chosen at the start of the tick, so a recipient first
         messaged during this tick runs on a later one. Different recipients run
-        concurrently; one recipient's messages run in FIFO order, claimed one at
-        a time, at most 20 per tick. Handler exceptions are retried or
-        dead-lettered and never escape.
+        concurrently. A code assistant's messages run in FIFO order, claimed one
+        at a time, at most 20 per tick. An llm assistant claims its due batch
+        (at most 20) and handles it in one model run committed as one unit.
+        Handler and model exceptions are retried or dead-lettered (for every
+        message of the batch) and never escape.
 
         Returns:
             The number of messages completed.
@@ -274,14 +322,7 @@ class AssistantRuntime:
         async with transaction(db):
             recipients = await inbox.pending_recipients(now)
             records = [await store.get(a) for a in recipients]
-        runnable = [
-            r.address
-            for r in records
-            if r is not None
-            and r.status == "active"
-            and r.kind == "code"
-            and r.address in self._handlers
-        ]
+        runnable = [r.address for r in records if r is not None and self._runnable(r)]
         tasks = [asyncio.create_task(self._run_recipient(a, now)) for a in runnable]
         try:
             counts = await asyncio.gather(*tasks)
@@ -301,25 +342,112 @@ class AssistantRuntime:
             lock = self._locks[address] = asyncio.Lock()
         return lock
 
-    async def _run_recipient(self, address: str, now: datetime) -> int:
-        db, inbox, store = self._conn()
-        async with self._lock_for(address):
-            completed = 0
-            for _ in range(_MAX_MESSAGES_PER_TICK):
-                handler = self._handlers.get(address)
-                # Claim one message at a time, so a crash never burns retry
-                # budget on messages that have not run.
-                async with transaction(db):
-                    record = await store.get(address)
-                    if handler is None or record is None or record.status != "active":
-                        break
-                    claimed = await inbox.claim(address, now, limit=1)
-                if not claimed:
-                    break
-                completed += await self._process(record, handler, claimed[0])
-            return completed
+    def _runnable(self, record: AssistantRecord | None) -> bool:
+        """Whether this runtime can run ``record`` now (active and has a driver)."""
+        if record is None or record.status != "active":
+            return False
+        if record.kind == "code":
+            return record.address in self._handlers
+        return self._factory is not None
 
-    async def _process(self, record: AssistantRecord, handler: CodeHandler, msg: Message) -> int:
+    async def _claim(
+        self, address: str, now: datetime, limit: int
+    ) -> tuple[AssistantRecord, list[Message]] | None:
+        """Re-check the recipient and claim up to ``limit`` due messages, or ``None``."""
+        db, inbox, store = self._conn()
+        async with transaction(db):
+            record = await store.get(address)
+            if not self._runnable(record):
+                return None
+            claimed = await inbox.claim(address, now, limit=limit)
+        return (record, claimed) if claimed else None
+
+    async def _run_recipient(self, address: str, now: datetime) -> int:
+        async with self._lock_for(address):
+            if address in self._handlers:
+                return await self._run_code(address, now)
+            # No handler: only an llm record passes ``_runnable`` in ``_claim``.
+            claim = await self._claim(address, now, _MAX_MESSAGES_PER_TICK)
+            return 0 if claim is None else await self._process_llm(*claim)
+
+    async def _run_code(self, address: str, now: datetime) -> int:
+        """Run a code assistant's due messages one at a time, FIFO."""
+        completed = 0
+        for _ in range(_MAX_MESSAGES_PER_TICK):
+            # Claim one message at a time, so a crash never burns retry
+            # budget on messages that have not run.
+            claim = await self._claim(address, now, 1)
+            if claim is None:
+                break
+            record, [msg] = claim
+            handler = self._handlers[address]
+            completed += await self._execute(record, [msg], partial(handler.handle, msg))
+        return completed
+
+    async def _process_llm(self, record: AssistantRecord, batch: list[Message]) -> int:
+        """Run one model call over the whole batch and commit it as one unit."""
+        assert self._factory is not None and record.spec is not None
+        factory, spec = self._factory, record.spec
+        address = record.address
+        outputs: list[BaseModel] = []
+
+        async def run(ctx: WakeContext) -> None:
+            memories = await self._recall(address, batch)
+            agent = factory.spawn(spec.agent, model=self._model)
+            if agent.tools or agent.toolsets:  # spec §8: no capability beyond contracts
+                raise RuntimeError(f"factory gave {address!r} tools outside allowed_contracts")
+            for tool in build_runtime_tools(ctx, record, self._contracts, batch):
+                agent.add_tool(tool)
+            state = GlobalState()
+            state.add_message("user", render_wake_prompt(record, batch, memories, ctx.now))
+            outputs.append(await agent.run(state))
+
+        completed = await self._execute(record, batch, run)
+        if completed:
+            await self._remember(address, outputs[0])
+        return completed
+
+    async def _recall(self, address: str, batch: list[Message]) -> list[MemoryEntry]:
+        """Best-effort recall of this assistant's episodic memories for the batch."""
+        if self._memory is None:
+            return []
+        try:
+            return await self._memory.recall(
+                memory_query(batch), k=5, filters=MemoryFilter(source_agent=address)
+            )
+        except Exception as exc:  # memory never blocks an assistant
+            logger.warning("memory recall failed for {a}: {e}", a=address, e=exc)
+            return []
+
+    async def _remember(self, address: str, output: BaseModel) -> None:
+        """Best-effort store of a committed run's output as an episodic memory."""
+        if self._memory is None:
+            return
+        try:
+            await self._memory.store(
+                MemoryEntry(
+                    content=output.model_dump_json(),
+                    memory_type="episodic",
+                    source_agent=address,
+                )
+            )
+        except Exception as exc:  # memory never blocks an assistant
+            logger.warning("memory store failed for {a}: {e}", a=address, e=exc)
+
+    async def _execute(
+        self,
+        record: AssistantRecord,
+        batch: list[Message],
+        run: Callable[[WakeContext], Awaitable[None]],
+    ) -> int:
+        """Run ``run`` on a fresh context, then commit or fail the whole batch.
+
+        The single validate → commit → fail path shared by code and llm
+        assistants. ``run`` executes outside any transaction (it may be slow).
+
+        Returns:
+            ``len(batch)`` if committed, else ``0`` (every message failed).
+        """
         address = record.address
         db, inbox, store = self._conn()
         ctx = WakeContext(
@@ -331,10 +459,10 @@ class AssistantRuntime:
             clock=self._clock,
         )
         try:
-            await handler.handle(msg, ctx)  # outside any transaction: may be slow
+            await run(ctx)
             ctx.validate()  # everything buffered must be persistable
         except Exception as exc:
-            await self._fail(address, msg, exc)
+            await self._fail(address, batch, exc)
             return 0
         outbox = ctx.outbox
         try:
@@ -348,28 +476,37 @@ class AssistantRuntime:
                     await inbox.enqueue(out)
                 for wake in ctx.scheduled:
                     await self._sched().add_once(address, wake, ctx.now)
-                await inbox.complete(msg.id)
+                for msg in batch:
+                    await inbox.complete(msg.id)
         except UnknownRecipient as exc:
-            await self._fail(address, msg, exc)
+            await self._fail(address, batch, exc)
             return 0
-        return 1
+        return len(batch)
 
-    async def _fail(self, address: str, msg: Message, exc: Exception) -> None:
+    async def _fail(self, address: str, batch: list[Message], exc: Exception) -> None:
+        """Record ``exc`` against every message of the batch (retry or dead-letter)."""
         db, inbox, _ = self._conn()
         error = f"{type(exc).__name__}: {exc}"
+        now = self._clock()
         async with transaction(db):
-            outcome = await inbox.fail(
-                msg.id,
-                error,
-                self._clock(),
-                backoff_base_s=self._backoff_base_s,
-                max_attempts=self._max_attempts,
-            )
-        if outcome == "dead" and self._bus is not None:
-            await self._bus.emit(
-                AgentEvent(
-                    event_type="assistant.message.dead",
-                    agent_name=address,
-                    data={"message_id": msg.id, "type": msg.type, "error": error},
+            outcomes = [
+                await inbox.fail(
+                    msg.id,
+                    error,
+                    now,
+                    backoff_base_s=self._backoff_base_s,
+                    max_attempts=self._max_attempts,
                 )
-            )
+                for msg in batch
+            ]
+        if self._bus is None:
+            return
+        for msg, outcome in zip(batch, outcomes, strict=True):
+            if outcome == "dead":
+                await self._bus.emit(
+                    AgentEvent(
+                        event_type="assistant.message.dead",
+                        agent_name=address,
+                        data={"message_id": msg.id, "type": msg.type, "error": error},
+                    )
+                )

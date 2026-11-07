@@ -259,7 +259,7 @@ async def test_register_code_rejects_llm_record_and_bad_address(tmp_path):
             await rt.register_code("x", Echo(), state_schema=COUNT, initial_state={})
         with pytest.raises(UnknownRecipient):
             await rt.get("x")
-        # llm recipients are not run by the code path yet
+        # llm recipients need a factory to run; this runtime has none
         await rt.send("tester", "coach", "ping", {})
         assert await rt.tick() == 0
 
