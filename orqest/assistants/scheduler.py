@@ -38,6 +38,10 @@ class Scheduler:
             nxt = next_fire(wake, now)
             await self._insert(address, wake, "spec", nxt)
 
+    async def deactivate(self, address: str) -> None:
+        """Stop every wake of ``address`` from firing."""
+        await self._db.execute("UPDATE wakes SET active=0 WHERE address=?", (address,))
+
     async def add_once(self, address: str, wake: Wake, now: datetime) -> str:
         """Persist a one-shot wake and return its id.
 

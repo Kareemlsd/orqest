@@ -129,6 +129,15 @@ class Inbox:
         )
         return "retry"
 
+    async def fail_pending(self, recipient: str, error: str) -> int:
+        """Mark every ``pending`` message to ``recipient`` failed; return the count."""
+        cur = await self._db.execute(
+            "UPDATE messages SET status='failed', last_error=?"
+            " WHERE recipient=? AND status='pending'",
+            (error, recipient),
+        )
+        return cur.rowcount
+
     async def recover(self) -> int:
         """Return every ``processing`` message to ``pending``; return the count."""
         cur = await self._db.execute(

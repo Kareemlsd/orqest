@@ -149,12 +149,19 @@ class AssistantStore:
     async def save_version(
         self, address: str, version: int, spec: AssistantSpec | None, state: dict[str, Any]
     ) -> None:
-        """Snapshot a spec and state under ``(address, version)`` (idempotent overwrite)."""
-        await self._db.execute(
-            "INSERT OR REPLACE INTO assistant_versions"
-            " (address, version, spec_json, state_json, created_at) VALUES (?,?,?,?,?)",
-            (address, version, _dump_spec(spec), json.dumps(state), _now()),
-        )
+        """Snapshot a spec and state under ``(address, version)``; history is append-only.
+
+        Raises:
+            ValueError: If that version is already saved.
+        """
+        try:
+            await self._db.execute(
+                "INSERT INTO assistant_versions"
+                " (address, version, spec_json, state_json, created_at) VALUES (?,?,?,?,?)",
+                (address, version, _dump_spec(spec), json.dumps(state), _now()),
+            )
+        except sqlite3.IntegrityError as e:
+            raise ValueError(f"{address!r} version {version} already saved") from e
 
     async def get_version(
         self, address: str, version: int

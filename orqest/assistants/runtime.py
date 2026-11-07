@@ -15,7 +15,13 @@ from pydantic import BaseModel
 
 from orqest.agents.state import GlobalState
 from orqest.assistants._db import open_db, transaction
-from orqest.assistants.context import CodeHandler, WakeContext, validate_state
+from orqest.assistants.context import (
+    CodeHandler,
+    WakeContext,
+    check_persistable_state,
+    json_roundtrip,
+    validate_state,
+)
 from orqest.assistants.contracts import ContractRegistry
 from orqest.assistants.inbox import Inbox
 from orqest.assistants.llm import (
@@ -29,7 +35,7 @@ from orqest.assistants.messages import Message
 from orqest.assistants.schedule import Wake
 from orqest.assistants.scheduler import Scheduler
 from orqest.assistants.spec import AssistantSpec
-from orqest.assistants.store import AssistantRecord, AssistantStore
+from orqest.assistants.store import AssistantRecord, AssistantStatus, AssistantStore
 from orqest.memory.store import MemoryEntry, MemoryFilter, MemoryStore
 from orqest.observability.events import AgentEvent
 from orqest.sandbox._identifiers import check_identifier
@@ -196,6 +202,17 @@ class AssistantRuntime:
                 raise ValueError(f"assistant {address!r} is a {existing.kind!r} assistant")
         self._handlers[address] = handler
 
+    def _check_spec_contracts(self, spec: AssistantSpec) -> None:
+        allowed = []
+        for ref in spec.allowed_contracts:
+            contract = self._contracts.get(ref.address, ref.message_type)
+            if contract is None:
+                raise ValueError(
+                    f"allowed contract {ref.address}/{ref.message_type} is not registered"
+                )
+            allowed.append(contract)
+        check_contract_tools(allowed)
+
     async def create(self, address: str, spec: AssistantSpec) -> AssistantRecord:
         """Create an llm assistant from a spec.
 
@@ -215,15 +232,7 @@ class AssistantRuntime:
         if self._factory is None:
             raise RuntimeError("create() needs an AgentFactory; pass factory= to AssistantRuntime")
         check_identifier(address, kind="address")
-        allowed = []
-        for ref in spec.allowed_contracts:
-            contract = self._contracts.get(ref.address, ref.message_type)
-            if contract is None:
-                raise ValueError(
-                    f"allowed contract {ref.address}/{ref.message_type} is not registered"
-                )
-            allowed.append(contract)
-        check_contract_tools(allowed)
+        self._check_spec_contracts(spec)
         db, _, store = self._conn()
         state = dict(spec.initial_state)
         record = AssistantRecord(
@@ -240,6 +249,145 @@ class AssistantRuntime:
             await store.save_version(address, spec.version, spec, state)
             await self._sched().sync_spec_wakes(address, spec.schedule, self._clock())
         return record
+
+    async def _active_record(self, store: AssistantStore, address: str) -> AssistantRecord:
+        record = await store.get(address)
+        if record is None or record.status == "retired":
+            raise UnknownRecipient(address)
+        return record
+
+    async def _emit_lifecycle(self, address: str, action: str, version: int) -> None:
+        if self._bus is not None:
+            await self._bus.emit(
+                AgentEvent(
+                    event_type="assistant.lifecycle",
+                    agent_name=address,
+                    data={"action": action, "version": version},
+                )
+            )
+
+    async def _set_status(self, address: str, status: AssistantStatus, action: str) -> None:
+        db, inbox, store = self._conn()
+        async with transaction(db):
+            record = await self._active_record(store, address)
+            await store.set_status(address, status)
+            if status == "retired":
+                await inbox.fail_pending(address, "recipient retired")
+                await self._sched().deactivate(address)
+        await self._emit_lifecycle(address, action, record.version)
+
+    async def pause(self, address: str) -> None:
+        """Stop processing an assistant; its pending messages wait and its wakes are skipped.
+
+        Raises:
+            UnknownRecipient: If the assistant is missing or retired.
+        """
+        await self._set_status(address, "paused", "pause")
+
+    async def resume(self, address: str) -> None:
+        """Resume a paused assistant.
+
+        Raises:
+            UnknownRecipient: If the assistant is missing or retired.
+        """
+        await self._set_status(address, "active", "resume")
+
+    async def retire(self, address: str) -> None:
+        """Retire an assistant permanently.
+
+        Pending messages become ``failed`` (``last_error="recipient retired"``)
+        and its wakes go inactive. Retired is terminal.
+
+        Raises:
+            UnknownRecipient: If the assistant is missing or already retired.
+        """
+        await self._set_status(address, "retired", "retire")
+
+    async def redesign(
+        self,
+        address: str,
+        spec: AssistantSpec,
+        *,
+        migrate: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    ) -> AssistantRecord:
+        """Replace an llm assistant's spec with the next version, migrating its state.
+
+        The new state is ``migrate(old_state)`` (default: unchanged) and must
+        satisfy ``spec.state_schema``. The whole change is one transaction, so
+        a failure leaves everything as it was.
+
+        Returns:
+            The updated record.
+
+        Raises:
+            UnknownRecipient: If the assistant is missing or retired.
+            TypeError: If the assistant is a code assistant.
+            ValueError: If ``spec.version`` is not ``current + 1`` or an
+                allowed contract is not registered.
+            StateValidationError: If the migrated state is invalid.
+        """
+        db, _, store = self._conn()
+        async with transaction(db):
+            record = await self._active_record(store, address)
+            if record.kind != "llm":
+                raise TypeError(f"{address!r} is a code assistant; it has no spec to redesign")
+            if spec.version != record.version + 1:
+                raise ValueError(f"spec.version must be {record.version + 1}, got {spec.version}")
+            self._check_spec_contracts(spec)
+            old = json_roundtrip(record.state, "state")
+            new_state = check_persistable_state(
+                migrate(old) if migrate is not None else old, spec.state_schema
+            )
+            await store.replace_spec(address, spec, new_state)
+            await store.save_version(address, spec.version, spec, new_state)
+            await self._sched().sync_spec_wakes(address, spec.schedule, self._clock())
+        await self._emit_lifecycle(address, "redesign", spec.version)
+        return record.model_copy(
+            update={
+                "version": spec.version,
+                "spec": spec,
+                "state": new_state,
+                "state_schema": spec.state_schema,
+            }
+        )
+
+    async def rollback(self, address: str, version: int) -> AssistantRecord:
+        """Restore an old version's spec and state as a new version.
+
+        History stays append-only: the old content is copied to
+        ``current + 1``.
+
+        Returns:
+            The updated record.
+
+        Raises:
+            UnknownRecipient: If the assistant is missing or retired.
+            TypeError: If the assistant is a code assistant.
+            ValueError: If ``version`` was never saved.
+        """
+        db, _, store = self._conn()
+        async with transaction(db):
+            record = await self._active_record(store, address)
+            if record.kind != "llm":
+                raise TypeError(f"{address!r} is a code assistant; it has no versions to roll back")
+            saved = await store.get_version(address, version)
+            if saved is None or saved[0] is None:
+                raise ValueError(f"{address!r} has no version {version}")
+            old_spec, old_state = saved
+            new_version = record.version + 1
+            spec = old_spec.model_copy(update={"version": new_version})
+            await store.replace_spec(address, spec, old_state)
+            await store.save_version(address, new_version, spec, old_state)
+            await self._sched().sync_spec_wakes(address, spec.schedule, self._clock())
+        await self._emit_lifecycle(address, "rollback", new_version)
+        return record.model_copy(
+            update={
+                "version": new_version,
+                "spec": spec,
+                "state": old_state,
+                "state_schema": spec.state_schema,
+            }
+        )
 
     async def send(
         self,
