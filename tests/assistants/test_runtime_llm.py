@@ -39,7 +39,13 @@ TIME_REQ = Contract(
 )
 SESSIONS = {"type": "object", "properties": {"sessions_done": {"type": "integer"}}}
 LIST = {"type": "object", "properties": {"got": {"type": "array"}}, "required": ["got"]}
-RUNTIME_TOOLS = {"update_state", "reply_to_message", "schedule_wake"}
+RUNTIME_TOOLS = {
+    "update_state",
+    "reply_to_message",
+    "schedule_wake",
+    "publish_view",
+    "describe_blocks",
+}
 
 
 class Sink:  # appends {"type": m.type, **m.payload} to state["got"]
@@ -495,6 +501,7 @@ async def test_render_wake_prompt_sections_in_order():
     assert prompt.rstrip().endswith(
         "Use update_state to change your state, the contract tools to send requests, "
         "reply_to_message to answer a message, schedule_wake for reminders. "
+        "Use describe_blocks and publish_view to design or update your screen. "
         "Then return your output."
     )
     assert "## Relevant memories" not in render_wake_prompt(

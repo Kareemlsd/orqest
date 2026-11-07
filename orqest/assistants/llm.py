@@ -14,17 +14,22 @@ import json
 from datetime import datetime
 from typing import Any
 
+from pydantic import ValidationError
 from pydantic_ai import Tool
 
 from orqest.assistants.context import WakeContext
 from orqest.assistants.contracts import Contract, ContractRegistry
 from orqest.assistants.messages import Message
 from orqest.assistants.store import AssistantRecord
+from orqest.assistants.views import ViewValidationError
 from orqest.memory.store import MemoryEntry
+from orqest.ui.registry import ComponentRegistry
+from orqest.ui.view import Hints, ViewNode, ViewSpec
 
 HOW_TO_ACT = (
     "Use update_state to change your state, the contract tools to send requests, "
     "reply_to_message to answer a message, schedule_wake for reminders. "
+    "Use describe_blocks and publish_view to design or update your screen. "
     "Then return your output."
 )
 
@@ -125,6 +130,10 @@ def _error(exc: Exception) -> str:
     return f"ERROR: {exc}"
 
 
+def _pydantic_problems(exc: ValidationError) -> list[str]:
+    return [f"{'.'.join(str(p) for p in e['loc']) or 'view'}: {e['msg']}" for e in exc.errors()]
+
+
 def _unreachable(address: str) -> str:
     return f"ERROR: {address!r} cannot receive messages"
 
@@ -136,6 +145,7 @@ def build_runtime_tools(
     messages: list[Message],
     *,
     known_addresses: frozenset[str],
+    ui_registry: ComponentRegistry,
 ) -> list[Tool]:
     """Build every tool an LLM assistant may use during one wake.
 
@@ -148,10 +158,11 @@ def build_runtime_tools(
         known_addresses: Snapshot of addresses that can receive messages.
             Sends to any other address return an error at tool time; the
             commit still re-checks recipients authoritatively.
+        ui_registry: Block types ``describe_blocks`` documents.
 
     Returns:
-        ``update_state``, ``reply_to_message``, ``schedule_wake`` and one tool
-        per allowed contract.
+        ``update_state``, ``reply_to_message``, ``schedule_wake``,
+        ``publish_view``, ``describe_blocks`` and one tool per allowed contract.
 
     Raises:
         LookupError: If an allowed contract is not in ``contracts``.
@@ -210,7 +221,43 @@ def build_runtime_tools(
         ctx.schedule_once(at, reason)
         return f"scheduled: {at.isoformat()}"
 
-    tools = [Tool(update_state), Tool(reply_to_message), Tool(schedule_wake)]
+    def publish_view(name: str, root: dict[str, Any], version: int = 1) -> str:
+        """Publish (replace) your screen named ``name``; root is a view tree. See describe_blocks."""
+        try:
+            ctx.publish_view(
+                ViewSpec(name=name, root=ViewNode.model_validate(root), version=version)
+            )
+        except ViewValidationError as exc:
+            return "ERROR: " + "; ".join(exc.problems)
+        except ValidationError as exc:
+            return "ERROR: " + "; ".join(_pydantic_problems(exc))
+        except (ValueError, TypeError) as exc:
+            return _error(exc)
+        return f"published: {name}"
+
+    def describe_blocks(types: list[str] | None = None) -> str:
+        """JSON schemas of the data each block type accepts (all types, or only ``types``)."""
+        wanted = ui_registry.list_types() if types is None else types
+        out: dict[str, Any] = {}
+        unknown: list[str] = []
+        for t in wanted:
+            cls = ui_registry.get(t)
+            if cls is None:
+                unknown.append(t)
+            else:
+                out[t] = cls.model_fields["data"].annotation.model_json_schema()
+        out["hints"] = Hints.model_json_schema()
+        if unknown:
+            out["unknown"] = unknown
+        return json.dumps(out, separators=(",", ":"))
+
+    tools = [
+        Tool(update_state),
+        Tool(reply_to_message),
+        Tool(schedule_wake),
+        Tool(publish_view),
+        Tool(describe_blocks),
+    ]
     for ref in spec.allowed_contracts if spec is not None else []:
         contract = contracts.get(ref.address, ref.message_type)
         if contract is None:

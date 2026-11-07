@@ -758,7 +758,14 @@ class AssistantRuntime:
             agent = factory.spawn(spec.agent, model=self._model)
             if agent.tools or agent.toolsets:  # spec §8: no capability beyond contracts
                 raise RuntimeError(f"factory gave {address!r} tools outside allowed_contracts")
-            tools = build_runtime_tools(ctx, record, self._contracts, batch, known_addresses=known)
+            tools = build_runtime_tools(
+                ctx,
+                record,
+                self._contracts,
+                batch,
+                known_addresses=known,
+                ui_registry=self._ui_registry,
+            )
             for tool in tools:
                 agent.add_tool(tool)
             prompt = render_wake_prompt(record, batch, memories, ctx.now, known_addresses=known)
