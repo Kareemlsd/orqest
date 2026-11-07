@@ -15,6 +15,8 @@ from orqest.assistants.context import CodeHandler, WakeContext, validate_state
 from orqest.assistants.contracts import ContractRegistry
 from orqest.assistants.inbox import Inbox
 from orqest.assistants.messages import Message
+from orqest.assistants.schedule import Wake
+from orqest.assistants.scheduler import Scheduler
 from orqest.assistants.store import AssistantRecord, AssistantStore
 from orqest.observability.events import AgentEvent
 from orqest.sandbox._identifiers import check_identifier
@@ -84,6 +86,7 @@ class AssistantRuntime:
         self._db: aiosqlite.Connection | None = None
         self._inbox: Inbox | None = None
         self._store: AssistantStore | None = None
+        self._scheduler: Scheduler | None = None
         self._handlers: dict[str, CodeHandler] = {}
         self._locks: dict[str, asyncio.Lock] = {}
 
@@ -92,6 +95,7 @@ class AssistantRuntime:
         self._db = await open_db(self._db_path)
         self._inbox = Inbox(self._db)
         self._store = AssistantStore(self._db)
+        self._scheduler = Scheduler(self._db, self._inbox, self._store)
         try:
             async with transaction(self._db):
                 await self._inbox.recover()
@@ -106,6 +110,7 @@ class AssistantRuntime:
 
     async def _close(self) -> None:
         db, self._db, self._inbox, self._store = self._db, None, None, None
+        self._scheduler = None
         self._handlers.clear()
         self._locks.clear()
         if db is not None:
@@ -214,6 +219,33 @@ class AssistantRuntime:
             self._contracts.validate(recipient, message_type, payload)
             return await inbox.enqueue(msg)
 
+    def _sched(self) -> Scheduler:
+        self._conn()
+        assert self._scheduler is not None
+        return self._scheduler
+
+    async def schedule_once(self, address: str, at: datetime, reason: str) -> str:
+        """Persist a one-shot wake for an assistant.
+
+        Returns:
+            The wake id.
+
+        Raises:
+            UnknownRecipient: If the assistant is missing or retired.
+            ValueError: If ``at`` is not timezone-aware.
+        """
+        if at.tzinfo is None or at.utcoffset() is None:
+            raise ValueError("'at' must be timezone-aware")
+        db, _, store = self._conn()
+        now = self._clock()
+        async with transaction(db):
+            record = await store.get(address)
+            if record is None or record.status == "retired":
+                raise UnknownRecipient(address)
+            return await self._sched().add_once(
+                address, Wake(kind="once", at=at, reason=reason), now
+            )
+
     async def tick(self) -> int:
         """Process due messages for every runnable recipient once.
 
@@ -237,6 +269,8 @@ class AssistantRuntime:
         """
         db, inbox, store = self._conn()
         now = self._clock()
+        async with transaction(db):
+            await self._sched().fire_due(now)  # wakes fired now are processed now
         async with transaction(db):
             recipients = await inbox.pending_recipients(now)
             records = [await store.get(a) for a in recipients]
@@ -312,8 +346,8 @@ class AssistantRuntime:
                 await store.set_state(address, ctx.state)
                 for out in outbox:
                     await inbox.enqueue(out)
-                # ctx.scheduled is buffered only; persisting one-shot wakes in this
-                # transaction arrives with the scheduler.
+                for wake in ctx.scheduled:
+                    await self._sched().add_once(address, wake, ctx.now)
                 await inbox.complete(msg.id)
         except UnknownRecipient as exc:
             await self._fail(address, msg, exc)
