@@ -1,8 +1,9 @@
 """Live view emission: ``ui.view.init`` / ``ui.view.delta`` and the escape-hatch signal.
 
-After a commit, the runtime hands an address's stored views and their binding
-context to :class:`LiveViews`, which resolves each view and pushes only what
-changed since the last emission to the event bus.
+After a commit, the runtime asks :class:`ViewService` to emit the address's
+views: it re-reads the committed record and views, builds their binding
+context and hands them to :class:`LiveViews`, which resolves each view and
+pushes only what changed since the last emission to the event bus.
 """
 
 from __future__ import annotations
@@ -15,12 +16,23 @@ from typing import TYPE_CHECKING, Any
 from loguru import logger
 from pydantic import BaseModel
 
+from orqest.assistants._db import transaction
 from orqest.observability.events import AgentEvent
 from orqest.ui.events import ui_delta_event_type, ui_init_event_type
-from orqest.ui.view import ResolvedView, ViewSpec, diff_view, iter_nodes, resolve_view
+from orqest.ui.view import (
+    ResolvedView,
+    ViewSpec,
+    diff_view,
+    fallback_view,
+    iter_nodes,
+    resolve_view,
+)
 
 if TYPE_CHECKING:
-    from orqest.assistants.store import AssistantRecord
+    import aiosqlite
+
+    from orqest.assistants.store import AssistantRecord, AssistantStore
+    from orqest.assistants.views import ViewStore
     from orqest.observability.events import EventBus
     from orqest.ui.registry import ComponentRegistry
 
@@ -225,3 +237,116 @@ class LiveViews:
             )
             return False
         return True
+
+
+class ViewService:
+    """The runtime's view plumbing: binding contexts, live emission and snapshots.
+
+    Takes no locks and never writes: the runtime holds the address lock around
+    :meth:`emit` (so one address's emissions never overlap) and checks the
+    address's status before :meth:`render`. Emission only opens a short read
+    transaction.
+
+    Binding contexts come from ``view_context`` (see :class:`SafeViewContext`):
+    it is awaited once per run (outside any transaction, within the run's
+    ``run_timeout_s``) with a copy of the record, its ``"state"`` key
+    replaced by the run's working state when a view is published, and by the
+    committed state when views are emitted or rendered (it is then awaited
+    again, with the committed record).
+
+    Args:
+        registry: Components views are resolved against.
+        view_context: The failure-proof view-context builder.
+        bus: Where live events go; ``None`` disables emission.
+        run_timeout_s: Bound on one emission (database reads, the builder and
+            ``bus.emit``), or ``None`` for no limit.
+    """
+
+    def __init__(
+        self,
+        registry: ComponentRegistry,
+        view_context: SafeViewContext,
+        bus: EventBus | None,
+        run_timeout_s: float | None,
+    ) -> None:
+        self._registry = registry
+        self._view_context = view_context
+        self._run_timeout_s = run_timeout_s
+        self.live = None if bus is None else LiveViews(bus, registry)
+
+    async def base_context(self, record: AssistantRecord) -> dict[str, Any]:
+        """Binding context for a run of ``record`` (before its state is swapped in)."""
+        return await self._view_context(record)
+
+    async def resolution_context(self, record: AssistantRecord) -> dict[str, Any]:
+        """Binding context for emitting or rendering ``record``'s committed views."""
+        return {**await self._view_context(record), "state": record.state}
+
+    async def emit(
+        self,
+        db: aiosqlite.Connection,
+        store: AssistantStore,
+        view_store: ViewStore,
+        address: str,
+        published: list[ViewSpec],
+    ) -> None:
+        """Best-effort live emission after ``address``'s commit; never raises.
+
+        Re-reads the committed record and views in a short transaction (so
+        emission reflects exactly what was committed), then builds the context
+        and emits outside any transaction, bounded by ``run_timeout_s``. Without
+        a bus it does nothing. A real cancellation propagates.
+        """
+        if self.live is None:
+            return
+        try:
+            async with asyncio.timeout(self._run_timeout_s):
+                async with transaction(db):
+                    record = await store.get_decodable(address)
+                    views = await view_store.list(address)
+                if record is None or not views:
+                    return
+                context = await self.resolution_context(record)
+                await self.live.emit(address, views, context, published)
+        except asyncio.CancelledError as exc:
+            task = asyncio.current_task()
+            if task is None or task.cancelling():
+                raise  # a real cancellation; the commit already happened
+            logger.warning("live view emission for {a} failed: {e!r}", a=address, e=exc)
+        except Exception as exc:  # emission never fails a commit
+            logger.warning(
+                "live view emission for {a} failed: {e}",
+                a=address,
+                e=f"{type(exc).__name__}: {exc}",
+            )
+
+    async def render(
+        self, record: AssistantRecord, name: str, spec: ViewSpec | None
+    ) -> ViewSnapshot:
+        """Snapshot view ``name`` of ``record``, whose stored spec is ``spec``.
+
+        The last-emitted resolution and its ``seq`` when the view has been
+        emitted; otherwise ``spec`` (or :func:`orqest.ui.view.fallback_view`
+        when ``None``) resolved fresh against the committed state, with ``seq``
+        0. Does not change the live-emission cache.
+
+        Raises:
+            ValueError: If ``spec`` is ``None`` and ``name`` is not a valid view name.
+        """
+        cached = None if self.live is None else self.live.snapshot(record.address, name)
+        if cached is not None:
+            return cached
+        if spec is None:
+            spec = fallback_view(name)
+        resolved = resolve_view(spec, self._registry, await self.resolution_context(record))
+        return ViewSnapshot(resolved=resolved, seq=0)
+
+    def forget(self, address: str) -> None:
+        """Drop ``address``'s last-emitted cache entries (e.g. when it is retired)."""
+        if self.live is not None:
+            self.live.forget(address)
+
+    def clear(self) -> None:
+        """Drop the whole last-emitted cache; renderers re-initialise from the next emission."""
+        if self.live is not None:
+            self.live.clear()

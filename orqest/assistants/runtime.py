@@ -25,12 +25,13 @@ from orqest.assistants.context import (
 )
 from orqest.assistants.contracts import ContractRegistry
 from orqest.assistants.inbox import Inbox
-from orqest.assistants.live_views import LiveViews, SafeViewContext, ViewSnapshot
+from orqest.assistants.live_views import SafeViewContext, ViewService, ViewSnapshot
 from orqest.assistants.llm import (
     build_runtime_tools,
-    check_contract_tools,
-    memory_content,
-    message_types,
+    check_spec_contracts,
+    llm_blocker,
+    recall_memories,
+    remember_run,
     render_wake_prompt,
 )
 from orqest.assistants.messages import Message
@@ -39,11 +40,11 @@ from orqest.assistants.scheduler import Scheduler
 from orqest.assistants.spec import AssistantSpec
 from orqest.assistants.store import AssistantRecord, AssistantStatus, AssistantStore
 from orqest.assistants.views import ViewStore
-from orqest.memory.store import MemoryEntry, MemoryFilter, MemoryStore
+from orqest.memory.store import MemoryStore
 from orqest.observability.events import AgentEvent
 from orqest.sandbox._identifiers import check_identifier
 from orqest.ui.registry import ComponentRegistry, default_registry
-from orqest.ui.view import ViewSpec, fallback_view, resolve_view
+from orqest.ui.view import ViewSpec
 
 if TYPE_CHECKING:
     import aiosqlite
@@ -70,6 +71,14 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+def _with_spec(
+    record: AssistantRecord, spec: AssistantSpec, state: dict[str, Any]
+) -> AssistantRecord:
+    """``record`` as stored after ``spec`` and ``state`` replaced its own."""
+    fields = {"version": spec.version, "spec": spec, "state_schema": spec.state_schema}
+    return record.model_copy(update={**fields, "state": state})
+
+
 class AssistantRuntime:
     """Runs durable assistants over one SQLite database.
 
@@ -84,11 +93,9 @@ class AssistantRuntime:
             :meth:`create` and for llm assistants to run.
         contracts: Message contracts; defaults to an empty registry (accept all).
         memory: Optional episodic memory for llm assistants (best-effort).
-        bus: Event bus for runtime events such as dead-lettered messages and
-            live views: after each successful commit the committing
-            assistant's stored views are resolved against the committed state
-            and their changes emitted as ``ui.view.init`` / ``ui.view.delta``
-            (best-effort; see :class:`orqest.assistants.live_views.LiveViews`).
+        bus: Event bus for runtime events such as dead-lettered messages, and
+            for live views, emitted best-effort after each commit (see
+            :class:`orqest.assistants.live_views.ViewService`).
         clock: Source of tz-aware "now".
         model: Model for llm assistants; ``None`` resolves ``spec.agent.model``.
         max_attempts: Processing attempts before a message is marked failed.
@@ -101,25 +108,19 @@ class AssistantRuntime:
             normal retry / dead-letter path. ``None`` disables the limit.
             :meth:`tick` waits for its slowest recipient: up to this limit
             per message, plus up to another ``run_timeout_s`` for view
-            emission when a bus is set, and a code assistant runs up to 20
-            messages per tick. Emission (database reads, the view-context
-            builder and ``bus.emit``) runs after each commit while the
-            address lock is held.
+            emission (after each commit, under the address lock) when a bus
+            is set, and a code assistant runs up to 20 messages per tick.
         ui_registry: Components assistants' views may use; defaults to
             :func:`orqest.ui.registry.default_registry`.
         view_context: Async builder of the binding context views are
-            validated against, awaited once per run (outside any transaction,
-            within ``run_timeout_s``) with a copy of the assistant's record.
-            Its ``"state"`` key is replaced by the run's working state when a
-            view is published, and by the committed state when views are
-            emitted or rendered (it is then awaited again, with the committed
-            record). Defaults to ``{"state": record.state}``. A builder that
-            raises, times out or returns a non-dict does not fail the run: a
-            warning is logged (once per failure streak per address) and the
-            default context is used instead. One exception: when
-            ``run_timeout_s`` is not larger than ``view_context_timeout_s``,
-            a hung builder is cut off by the run timeout itself and fails the
-            run.
+            validated against (see :class:`~orqest.assistants.live_views.ViewService`);
+            defaults to ``{"state": record.state}``. A builder that raises,
+            times out or returns a non-dict does not fail the run: a warning
+            is logged and the default context is used. One exception: when
+            ``run_timeout_s`` is not larger than ``view_context_timeout_s``, a
+            hung builder is cut off by the run timeout itself and fails the
+            run. A builder that calls a lifecycle method on the address it
+            builds for gets ``RuntimeError`` (it would wait for itself).
         view_context_timeout_s: Budget for one ``view_context`` call, capped
             by ``run_timeout_s``; ``None`` leaves only that cap. On expiry the
             default context is used, as for a builder exception.
@@ -163,6 +164,8 @@ class AssistantRuntime:
         self._ui_registry = ui_registry if ui_registry is not None else default_registry()
         budgets = [t for t in (view_context_timeout_s, run_timeout_s) if t is not None]
         self._view_context = SafeViewContext(view_context, min(budgets) if budgets else None)
+        self._view_svc = ViewService(self._ui_registry, self._view_context, bus, run_timeout_s)
+        self._live = self._view_svc.live  # the last-emitted cache (inspected by tests)
         self._db: aiosqlite.Connection | None = None
         self._inbox: Inbox | None = None
         self._store: AssistantStore | None = None
@@ -171,7 +174,6 @@ class AssistantRuntime:
         self._handlers: dict[str, CodeHandler] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._warned_blockers: set[tuple[str, str]] = set()
-        self._live = None if bus is None else LiveViews(bus, self._ui_registry)
 
     async def __aenter__(self) -> Self:
         """Open the database and recover messages interrupted by a crash.
@@ -195,7 +197,7 @@ class AssistantRuntime:
             await self._close()
             raise
         for msg in dead:
-            await self._emit_dead(msg.recipient, msg.id, msg.type, msg.last_error or "")
+            await self._emit_dead(msg.recipient, msg, msg.last_error or "")
         return self
 
     async def __aexit__(self, *exc_info: object) -> None:
@@ -207,8 +209,7 @@ class AssistantRuntime:
         self._scheduler, self._views = None, None
         self._handlers.clear()
         self._locks.clear()
-        if self._live is not None:
-            self._live.clear()  # renderers re-initialise from the next emission
+        self._view_svc.clear()
         if db is not None:
             await db.close()
 
@@ -287,17 +288,6 @@ class AssistantRuntime:
                 )
         self._handlers[address] = handler
 
-    def _check_spec_contracts(self, spec: AssistantSpec) -> None:
-        allowed = []
-        for ref in spec.allowed_contracts:
-            contract = self._contracts.get(ref.address, ref.message_type)
-            if contract is None:
-                raise ValueError(
-                    f"allowed contract {ref.address}/{ref.message_type} is not registered"
-                )
-            allowed.append(contract)
-        check_contract_tools(allowed)
-
     async def create(self, address: str, spec: AssistantSpec) -> AssistantRecord:
         """Create an llm assistant from a spec.
 
@@ -319,7 +309,7 @@ class AssistantRuntime:
         if self._factory is None:
             raise RuntimeError("create() needs an AgentFactory; pass factory= to AssistantRuntime")
         check_identifier(address, kind="address")
-        self._check_spec_contracts(spec)
+        check_spec_contracts(spec, self._contracts)
         db, _, store = self._conn()
         state = check_persistable_state(dict(spec.initial_state), spec.state_schema)
         record = AssistantRecord(
@@ -343,15 +333,12 @@ class AssistantRuntime:
             raise UnknownRecipient(address)
         return record
 
-    async def _emit_lifecycle(self, address: str, action: str, version: int) -> None:
+    async def _emit(self, event_type: str, address: str, data: dict[str, Any]) -> None:
         if self._bus is not None:
-            await self._bus.emit(
-                AgentEvent(
-                    event_type="assistant.lifecycle",
-                    agent_name=address,
-                    data={"action": action, "version": version},
-                )
-            )
+            await self._bus.emit(AgentEvent(event_type=event_type, agent_name=address, data=data))
+
+    async def _emit_lifecycle(self, address: str, action: str, version: int) -> None:
+        await self._emit("assistant.lifecycle", address, {"action": action, "version": version})
 
     def _check_not_own_run(self, address: str, action: str) -> None:
         """Refuse a lifecycle call on the address whose run is calling it.
@@ -377,8 +364,8 @@ class AssistantRuntime:
             if status == "retired":
                 await inbox.fail_pending(address, "recipient retired")
                 await self._sched().deactivate(address)
-        if status == "retired" and self._live is not None:
-            self._live.forget(address)
+        if status == "retired":
+            self._view_svc.forget(address)
         await self._emit_lifecycle(address, action, record.version)
 
     async def pause(self, address: str) -> None:
@@ -452,7 +439,7 @@ class AssistantRuntime:
                 raise TypeError(f"{address!r} is a code assistant; it has no spec to redesign")
             if spec.version != record.version + 1:
                 raise ValueError(f"spec.version must be {record.version + 1}, got {spec.version}")
-            self._check_spec_contracts(spec)
+            check_spec_contracts(spec, self._contracts)
             # Migrate outside any transaction (it may be slow or async); the
             # address lock keeps runs and other lifecycle calls out meanwhile.
             old = json_roundtrip(record.state, "state")
@@ -466,14 +453,7 @@ class AssistantRuntime:
                 await self._sched().sync_spec_wakes(address, spec.schedule, self._clock())
             await self._emit_views(address, [])  # under the lock, outside the transaction
         await self._emit_lifecycle(address, "redesign", spec.version)
-        return record.model_copy(
-            update={
-                "version": spec.version,
-                "spec": spec,
-                "state": new_state,
-                "state_schema": spec.state_schema,
-            }
-        )
+        return _with_spec(record, spec, new_state)
 
     async def rollback(self, address: str, version: int) -> AssistantRecord:
         """Restore an old version's spec and state as a new version.
@@ -505,20 +485,13 @@ class AssistantRuntime:
                 old_spec, old_state = saved
                 new_version = record.version + 1
                 spec = old_spec.model_copy(update={"version": new_version})
-                self._check_spec_contracts(spec)
+                check_spec_contracts(spec, self._contracts)
                 await store.replace_spec(address, spec, old_state)
                 await store.save_version(address, new_version, spec, old_state)
                 await self._sched().sync_spec_wakes(address, spec.schedule, self._clock())
             await self._emit_views(address, [])  # under the lock, outside the transaction
         await self._emit_lifecycle(address, "rollback", new_version)
-        return record.model_copy(
-            update={
-                "version": new_version,
-                "spec": spec,
-                "state": old_state,
-                "state_schema": spec.state_schema,
-            }
-        )
+        return _with_spec(record, spec, old_state)
 
     async def send(
         self,
@@ -593,19 +566,17 @@ class AssistantRuntime:
 
         Recipients are chosen at the start of the tick, so a recipient first
         messaged during this tick runs on a later one. Different recipients run
-        concurrently, and the tick returns when the slowest has finished, so a
-        slow assistant delays it by up to ``run_timeout_s`` per message, plus
-        up to another ``run_timeout_s`` for view emission when a bus is set.
-        A code assistant's due messages run in FIFO order, claimed one at a time, at most 20 per tick. An llm
-        assistant claims its due batch (at most 20) and handles it in one model
-        run committed as one unit. Handler and model exceptions (including a
+        concurrently, and the tick returns when the slowest has finished. A
+        code assistant's due messages run in FIFO order, claimed and committed
+        one at a time, at most 20 per tick. An llm assistant claims its due
+        batch (at most 20) and handles it in one model run committed as one
+        unit. Each run is bounded by ``run_timeout_s``; with a bus set, live
+        views are emitted after every commit, each emission bounded by
+        another ``run_timeout_s``. Handler and model exceptions (including a
         timeout, or a ``CancelledError`` that is not a cancellation of the
         tick) are retried or dead-lettered (for every message of the batch)
-        and never escape. With a bus set, live views are emitted after every
-        commit — for a code assistant after each of its up to 20 messages —
-        each emission bounded by ``run_timeout_s``. A
-        recipient whose record cannot be decoded is skipped (logged once); its
-        messages wait.
+        and never escape. A recipient whose record cannot be decoded is
+        skipped (logged once); its messages wait.
 
         Returns:
             The number of messages completed.
@@ -628,7 +599,7 @@ class AssistantRuntime:
             records = [await store.get_decodable(a) for a in recipients]
         for r in records:
             if r is not None and r.kind == "llm" and r.status == "active" and self._factory:
-                reason = self._llm_blocker(r)
+                reason = llm_blocker(r, self._contracts)
                 # Its messages wait until it can run; say so once, not every tick.
                 if reason is not None and (r.address, reason) not in self._warned_blockers:
                     self._warned_blockers.add((r.address, reason))
@@ -674,20 +645,7 @@ class AssistantRuntime:
             return False
         if record.kind == "code":
             return record.address in self._handlers
-        return self._factory is not None and self._llm_blocker(record) is None
-
-    def _llm_blocker(self, record: AssistantRecord) -> str | None:
-        """Why an llm record cannot run against this runtime's config, or ``None``."""
-        if record.spec is None:
-            return "llm record has no spec"
-        missing = [
-            f"{ref.address}/{ref.message_type}"
-            for ref in record.spec.allowed_contracts
-            if self._contracts.get(ref.address, ref.message_type) is None
-        ]
-        if missing:
-            return f"allowed contracts not registered: {', '.join(missing)}"
-        return None
+        return self._factory is not None and llm_blocker(record, self._contracts) is None
 
     async def _claim(
         self, address: str, now: datetime, limit: int
@@ -762,7 +720,7 @@ class AssistantRuntime:
         async def run(ctx: WakeContext) -> None:
             if factory is None or spec is None:  # excluded by _runnable; fail, never wedge
                 raise RuntimeError(f"llm assistant {address!r} needs a factory and a spec")
-            memories = await self._recall(address, batch)
+            memories = await recall_memories(self._memory, address, batch)
             agent = factory.spawn(spec.agent, model=self._model)
             if agent.tools or agent.toolsets:  # spec §8: no capability beyond contracts
                 raise RuntimeError(f"factory gave {address!r} tools outside allowed_contracts")
@@ -783,41 +741,8 @@ class AssistantRuntime:
 
         completed = await self._execute(record, batch, run)
         if completed:
-            await self._remember(address, batch, outputs[0])
+            await remember_run(self._memory, address, batch, outputs[0])
         return completed
-
-    async def _recall(self, address: str, batch: list[Message]) -> list[MemoryEntry]:
-        """Best-effort recall: up to 5 of this assistant's memories, by message type.
-
-        One query per distinct type in the batch (stored memories are prefixed
-        with their batch's types), merged and deduplicated by entry id.
-        """
-        if self._memory is None:
-            return []
-        found: dict[str, MemoryEntry] = {}
-        filters = MemoryFilter(source_agent=address)
-        try:
-            for message_type in message_types(batch):
-                for entry in await self._memory.recall(message_type, k=5, filters=filters):
-                    found.setdefault(entry.id, entry)
-        except Exception as exc:  # memory never blocks an assistant
-            logger.warning("memory recall failed for {a}: {e}", a=address, e=exc)
-        return list(found.values())[:5]
-
-    async def _remember(self, address: str, batch: list[Message], output: BaseModel) -> None:
-        """Best-effort store of a committed run's output as an episodic memory."""
-        if self._memory is None:
-            return
-        try:
-            await self._memory.store(
-                MemoryEntry(
-                    content=memory_content(batch, output.model_dump_json()),
-                    memory_type="episodic",
-                    source_agent=address,
-                )
-            )
-        except Exception as exc:  # memory never blocks an assistant
-            logger.warning("memory store failed for {a}: {e}", a=address, e=exc)
 
     async def _execute(
         self,
@@ -883,7 +808,7 @@ class AssistantRuntime:
 
     async def _new_context(self, record: AssistantRecord) -> WakeContext:
         """Build a run's context, awaiting the view-context builder first."""
-        base_context = await self._view_context(record)
+        base_context = await self._view_svc.base_context(record)
         return WakeContext(
             address=record.address,
             now=self._clock(),
@@ -895,55 +820,27 @@ class AssistantRuntime:
             base_context=base_context,
         )
 
-    async def _resolution_context(self, record: AssistantRecord) -> dict[str, Any]:
-        """Binding context for emitting or rendering ``record``'s committed views."""
-        return {**await self._view_context(record), "state": record.state}
-
     async def _emit_views(self, address: str, published: list[ViewSpec]) -> None:
-        """Best-effort live emission after ``address``'s commit; never raises.
+        """Emit ``address``'s views after a commit (best-effort; never raises).
 
-        Re-reads the committed record and views in a short transaction (so
-        emission reflects exactly what was committed), then builds the context
-        and emits outside any transaction, bounded by ``run_timeout_s``. Called
-        with the address lock held, so one address's emissions never overlap.
+        Called with the address lock held. Emission runs as ``address``'s own
+        run, so a view-context builder that calls a lifecycle method on it
+        gets ``RuntimeError`` instead of waiting on that lock.
         """
-        if self._live is None:
-            return
+        db, _, store = self._conn()
+        token = _CURRENT_RUN.set((self, address))
         try:
-            async with asyncio.timeout(self._run_timeout_s):
-                db, _, store = self._conn()
-                async with transaction(db):
-                    record = await store.get_decodable(address)
-                    views = await self._view_store().list(address)
-                if record is None or not views:
-                    return
-                context = await self._resolution_context(record)
-                await self._live.emit(address, views, context, published)
-        except asyncio.CancelledError as exc:
-            task = asyncio.current_task()
-            if task is None or task.cancelling():
-                raise  # a real cancellation; the commit already happened
-            logger.warning("live view emission for {a} failed: {e!r}", a=address, e=exc)
-        except Exception as exc:  # emission never fails a commit
-            logger.warning(
-                "live view emission for {a} failed: {e}",
-                a=address,
-                e=f"{type(exc).__name__}: {exc}",
-            )
+            await self._view_svc.emit(db, store, self._view_store(), address, published)
+        finally:
+            _CURRENT_RUN.reset(token)
 
     async def render_view(self, address: str, name: str) -> ViewSnapshot:
         """Snapshot one view for a renderer that is (re)loading.
 
-        With a bus, when the view has been emitted, this is the last-emitted
-        resolution and its event ``seq``, so a renderer that subscribed
-        first can apply exactly the events after it. Otherwise ``address``'s
-        stored view ``name`` (or :func:`orqest.ui.view.fallback_view` when it
-        has none) is resolved fresh against the committed state and the
-        view-context builder, with ``seq`` 0; the next event for that view
-        is then an init. Does not change the live-emission cache.
-
-        Returns:
-            The snapshot.
+        The last-emitted resolution and its event ``seq`` (so a renderer that
+        subscribed first can apply exactly the events after it), else a fresh
+        resolution with ``seq`` 0; see
+        :meth:`~orqest.assistants.live_views.ViewService.render`.
 
         Raises:
             UnknownRecipient: If the assistant is missing or retired.
@@ -953,13 +850,7 @@ class AssistantRuntime:
         async with transaction(db):
             record = await self._active_record(store, address)
             spec = await self._view_store().get(address, name)
-        cached = None if self._live is None else self._live.snapshot(address, name)
-        if cached is not None:
-            return cached
-        if spec is None:
-            spec = fallback_view(name)
-        resolved = resolve_view(spec, self._ui_registry, await self._resolution_context(record))
-        return ViewSnapshot(resolved=resolved, seq=0)
+        return await self._view_svc.render(record, name, spec)
 
     async def list_views(self, address: str) -> list[str]:
         """Names of ``address``'s stored views, sorted.
@@ -996,29 +887,13 @@ class AssistantRuntime:
         db, inbox, _ = self._conn()
         error = f"{type(exc).__name__}: {exc}"
         now = self._clock()
+        retry = {"backoff_base_s": self._backoff_base_s, "max_attempts": self._max_attempts}
         async with transaction(db):
-            outcomes = [
-                await inbox.fail(
-                    msg.id,
-                    error,
-                    now,
-                    backoff_base_s=self._backoff_base_s,
-                    max_attempts=self._max_attempts,
-                )
-                for msg in batch
-            ]
+            outcomes = [await inbox.fail(msg.id, error, now, **retry) for msg in batch]
         for msg, outcome in zip(batch, outcomes, strict=True):
             if outcome == "dead":
-                await self._emit_dead(address, msg.id, msg.type, error)
+                await self._emit_dead(address, msg, error)
 
-    async def _emit_dead(
-        self, address: str, message_id: str, message_type: str, error: str
-    ) -> None:
-        if self._bus is not None:
-            await self._bus.emit(
-                AgentEvent(
-                    event_type="assistant.message.dead",
-                    agent_name=address,
-                    data={"message_id": message_id, "type": message_type, "error": error},
-                )
-            )
+    async def _emit_dead(self, address: str, msg: Message, error: str) -> None:
+        data = {"message_id": msg.id, "type": msg.type, "error": error}
+        await self._emit("assistant.message.dead", address, data)

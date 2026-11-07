@@ -14,15 +14,17 @@ import json
 from datetime import datetime
 from typing import Any
 
-from pydantic import TypeAdapter, ValidationError
+from loguru import logger
+from pydantic import BaseModel, TypeAdapter, ValidationError
 from pydantic_ai import Tool
 
 from orqest.assistants.context import WakeContext
 from orqest.assistants.contracts import Contract, ContractRegistry
 from orqest.assistants.messages import Message
+from orqest.assistants.spec import AssistantSpec
 from orqest.assistants.store import AssistantRecord
 from orqest.assistants.views import ViewValidationError
-from orqest.memory.store import MemoryEntry
+from orqest.memory.store import MemoryEntry, MemoryFilter, MemoryStore
 from orqest.ui.registry import ComponentRegistry
 from orqest.ui.view import MAX_VIEW_DEPTH, MAX_VIEW_NODES, Hints, ViewNode, ViewSpec
 
@@ -111,6 +113,46 @@ def memory_content(messages: list[Message], output_json: str) -> str:
     return f"[{', '.join(message_types(messages))}] {output_json}"
 
 
+async def recall_memories(
+    memory: MemoryStore | None, address: str, batch: list[Message]
+) -> list[MemoryEntry]:
+    """Best-effort recall: up to 5 of ``address``'s memories, by message type.
+
+    One query per distinct type in the batch (stored memories are prefixed
+    with their batch's types), merged and deduplicated by entry id. Errors
+    are logged, never raised: memory never blocks an assistant.
+    """
+    if memory is None:
+        return []
+    found: dict[str, MemoryEntry] = {}
+    filters = MemoryFilter(source_agent=address)
+    try:
+        for message_type in message_types(batch):
+            for entry in await memory.recall(message_type, k=5, filters=filters):
+                found.setdefault(entry.id, entry)
+    except Exception as exc:  # memory never blocks an assistant
+        logger.warning("memory recall failed for {a}: {e}", a=address, e=exc)
+    return list(found.values())[:5]
+
+
+async def remember_run(
+    memory: MemoryStore | None, address: str, batch: list[Message], output: BaseModel
+) -> None:
+    """Best-effort store of a committed run's output as an episodic memory."""
+    if memory is None:
+        return
+    try:
+        await memory.store(
+            MemoryEntry(
+                content=memory_content(batch, output.model_dump_json()),
+                memory_type="episodic",
+                source_agent=address,
+            )
+        )
+    except Exception as exc:  # memory never blocks an assistant
+        logger.warning("memory store failed for {a}: {e}", a=address, e=exc)
+
+
 def contract_tool_name(contract: Contract) -> str:
     """Tool name for a contract: ``<address>__<message_type>`` with dots as underscores."""
     return f"{contract.address}__{contract.message_type}".replace(".", "_")
@@ -158,6 +200,36 @@ def _data_schema(cls: Any) -> dict[str, Any] | None:
 
 def _unreachable(address: str) -> str:
     return f"ERROR: {address!r} cannot receive messages"
+
+
+def check_spec_contracts(spec: AssistantSpec, contracts: ContractRegistry) -> None:
+    """Check ``spec``'s allowed contracts are registered and can become distinct tools.
+
+    Raises:
+        ValueError: If an allowed contract is not registered, or the allowed
+            contracts cannot become distinct tools (see :func:`check_contract_tools`).
+    """
+    allowed = []
+    for ref in spec.allowed_contracts:
+        contract = contracts.get(ref.address, ref.message_type)
+        if contract is None:
+            raise ValueError(f"allowed contract {ref.address}/{ref.message_type} is not registered")
+        allowed.append(contract)
+    check_contract_tools(allowed)
+
+
+def llm_blocker(record: AssistantRecord, contracts: ContractRegistry) -> str | None:
+    """Why an llm record cannot run against ``contracts``, or ``None``."""
+    if record.spec is None:
+        return "llm record has no spec"
+    missing = [
+        f"{ref.address}/{ref.message_type}"
+        for ref in record.spec.allowed_contracts
+        if contracts.get(ref.address, ref.message_type) is None
+    ]
+    if missing:
+        return f"allowed contracts not registered: {', '.join(missing)}"
+    return None
 
 
 def build_runtime_tools(
