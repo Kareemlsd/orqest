@@ -1,5 +1,7 @@
 """Live view emission: ``ui.view.init`` / ``ui.view.delta``, snapshots, escape hatch."""
 
+import asyncio
+import time
 from datetime import UTC, datetime
 
 import pytest
@@ -435,3 +437,259 @@ async def test_llm_commit_emits(tmp_path):
     [event] = rec.view_events()
     assert event.event_type == "ui.view.init"
     assert event.data["tree"] == _expected_tree(_today(), _state(streak=4))
+
+
+# --- fix round 1 (P2-R6) ------------------------------------------------------
+
+
+def _pair(order: tuple[str, str], *, importance: str = "secondary") -> ViewSpec:
+    nodes = {
+        "a": ViewNode(
+            id="a",
+            component_type="stat_tile",
+            data={"label": "A", "value": 1},
+            hints={"importance": importance},
+        ),
+        "b": ViewNode(id="b", component_type="stat_tile", data={"label": "B", "value": 2}),
+    }
+    return ViewSpec(
+        name="today",
+        root=ViewNode(id="root", component_type="layout", children=[nodes[i] for i in order]),
+    )
+
+
+class Republisher:
+    async def handle(self, m, ctx):
+        ctx.publish_view(ViewSpec.model_validate(m.payload["view"]))
+
+
+async def _republish_cycle(tmp_path, first: ViewSpec, second: ViewSpec) -> list[AgentEvent]:
+    bus = EventBus()
+    rec = Recorder(bus)
+    async with _runtime(tmp_path, bus) as rt:
+        await rt.register_code("coach", Republisher(), initial_state={})
+        await _commit(rt, "publish", {"view": first.model_dump(mode="json")})
+        rec.clear()
+        await _commit(rt, "publish", {"view": second.model_dump(mode="json")})
+        snap = await rt.render_view("coach", "today")
+    [event] = rec.view_events()
+    assert event.event_type == "ui.view.init"
+    assert event.data["tree"] == snap.tree
+    return [event]
+
+
+@pytest.mark.asyncio
+async def test_republish_with_reordered_children_reinits(tmp_path):
+    [event] = await _republish_cycle(tmp_path, _pair(("a", "b")), _pair(("b", "a")))
+    assert [c["component_id"] for c in event.data["tree"]["data"]["children"]] == ["b", "a"]
+
+
+@pytest.mark.asyncio
+async def test_republish_with_changed_hints_reinits(tmp_path):
+    [event] = await _republish_cycle(
+        tmp_path, _pair(("a", "b")), _pair(("a", "b"), importance="primary")
+    )
+    a = event.data["tree"]["data"]["children"][0]
+    assert a["metadata"]["hints"]["importance"] == "primary"
+
+
+@pytest.mark.asyncio
+async def test_identical_republish_emits_nothing(tmp_path):
+    bus = EventBus()
+    rec = Recorder(bus)
+    async with _runtime(tmp_path, bus) as rt:
+        await rt.register_code("coach", Coach(), initial_state=_state())
+        await _commit(rt, "publish")
+        rec.clear()
+        await _commit(rt, "publish")
+    assert rec.view_events() == []
+
+
+def _llm_runtime(tmp_path, bus, **kw) -> AssistantRuntime:
+    def respond(messages, info: AgentInfo) -> ModelResponse:
+        output = info.output_tools[0].name
+        return ModelResponse(parts=[ToolCallPart(tool_name=output, args={"summary": "ok"})])
+
+    return _runtime(tmp_path, bus, factory=AgentFactory(), model=FunctionModel(respond), **kw)
+
+
+def _llm_spec(version: int = 1, state: dict | None = None) -> AssistantSpec:
+    return AssistantSpec(
+        version=version,
+        agent=AgentSpec(
+            name="coach",
+            system_prompt="You coach swimming.",
+            output_schema={
+                "type": "object",
+                "properties": {"summary": {"type": "string"}},
+                "required": ["summary"],
+            },
+        ),
+        state_schema={"type": "object"},
+        initial_state=_state() if state is None else state,
+    )
+
+
+async def _seed_view(rt: AssistantRuntime, view: ViewSpec) -> None:
+    async with transaction(rt._db) as db:  # test-only: seed a stored view
+        await ViewStore(db).put("coach", view)
+
+
+@pytest.mark.asyncio
+async def test_redesign_emits_migrated_state(tmp_path):
+    bus = EventBus()
+    rec = Recorder(bus)
+    async with _llm_runtime(tmp_path, bus) as rt:
+        await rt.create("coach", _llm_spec())
+        await _seed_view(rt, _today())
+        await _commit(rt, "nudge")  # first emission: init
+        rec.clear()
+        await rt.redesign("coach", _llm_spec(2), migrate=lambda s: {**s, "streak": 10})
+    [event] = rec.view_events()
+    assert event.event_type == "ui.view.delta"
+    assert [(d["component_id"], d["value"]) for d in event.data["deltas"]] == [("streak", 10)]
+
+
+@pytest.mark.asyncio
+async def test_rollback_emits_restored_state(tmp_path):
+    bus = EventBus()
+    rec = Recorder(bus)
+    async with _llm_runtime(tmp_path, bus) as rt:
+        await rt.create("coach", _llm_spec())
+        await _seed_view(rt, _today())
+        await rt.redesign("coach", _llm_spec(2), migrate=lambda s: {**s, "streak": 10})
+        rec.clear()
+        await rt.rollback("coach", 1)
+    [event] = rec.view_events()  # redesign already sent the init; this is the delta
+    assert event.event_type == "ui.view.delta"
+    assert [(d["component_id"], d["value"]) for d in event.data["deltas"]] == [("streak", 3)]
+
+
+@pytest.mark.asyncio
+async def test_hanging_builder_falls_back_within_its_budget(tmp_path):
+    logs: list[str] = []
+    sink = logger.add(lambda m: logs.append(str(m)), level="WARNING")
+    bus = EventBus()
+    rec = Recorder(bus)
+
+    async def builder(record):
+        await asyncio.sleep(30)
+        return {}
+
+    try:
+        async with _runtime(tmp_path, bus, view_context=builder, view_context_timeout_s=0.05) as rt:
+            await rt.register_code("coach", Coach(), initial_state=_state())
+            started = time.monotonic()
+            await _commit(rt, "publish")  # message done, not timed out
+            elapsed = time.monotonic() - started
+    finally:
+        logger.remove(sink)
+    assert elapsed < 2  # run builder + emission builder each bounded by 0.05s
+    [event] = rec.view_events()
+    assert event.data["tree"] == _expected_tree(_today(), _state())
+    assert any("view_context failed" in line and "TimeoutError" in line for line in logs)
+
+
+def test_view_context_timeout_must_be_positive(tmp_path):
+    with pytest.raises(ValueError, match="view_context_timeout_s"):
+        _runtime(tmp_path, view_context_timeout_s=0)
+
+
+@pytest.mark.parametrize(
+    ("view_budget", "run_budget", "expected"),
+    [(5.0, 300.0, 5.0), (5.0, 0.5, 0.5), (None, 0.5, 0.5), (0.1, None, 0.1), (None, None, None)],
+)
+def test_builder_budget_is_capped_by_run_timeout(tmp_path, view_budget, run_budget, expected):
+    rt = _runtime(tmp_path, view_context_timeout_s=view_budget, run_timeout_s=run_budget)
+    assert rt._view_context.timeout_s == expected  # internal: the effective builder budget
+
+
+@pytest.mark.asyncio
+async def test_render_view_leaves_existing_cache_entry_intact(tmp_path):
+    bus = EventBus()
+    rec = Recorder(bus)
+    async with _runtime(tmp_path, bus) as rt:
+        await rt.register_code("coach", Coach(), initial_state=_state())
+        await _commit(rt, "publish")
+        await rt.render_view("coach", "today")
+        rec.clear()
+        await _commit(rt, "tick", {"id": "kick"})
+    assert [e.event_type for e in rec.view_events()] == ["ui.view.delta"]
+
+
+@pytest.mark.asyncio
+async def test_two_addresses_emit_in_one_tick(tmp_path):
+    bus = EventBus()
+    rec = Recorder(bus)
+    async with _runtime(tmp_path, bus) as rt:
+        await rt.register_code("coach", Coach(), initial_state=_state())
+        await rt.register_code("other", Coach(), initial_state=_state())
+        await rt.send("t", "coach", "publish", {})
+        await rt.send("t", "other", "publish", {})
+        assert await rt.tick() == 2
+    events = rec.view_events()
+    assert sorted((e.event_type, e.data["address"]) for e in events) == [
+        ("ui.view.init", "coach"),
+        ("ui.view.init", "other"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_render_view_on_paused_address(tmp_path):
+    async with _runtime(tmp_path) as rt:
+        await rt.register_code("coach", Coach(), initial_state=_state())
+        await _commit(rt, "publish")
+        await rt.pause("coach")
+        snap = await rt.render_view("coach", "today")
+    assert snap.tree == _expected_tree(_today(), _state())
+
+
+class MutatingSubscriber:
+    """Mutates every tree / delta payload it receives."""
+
+    def __call__(self, event: AgentEvent) -> None:
+        if "tree" in event.data:
+            event.data["tree"]["data"]["children"].clear()
+        for d in event.data.get("deltas", []):
+            d["value"] = "corrupted"
+
+
+@pytest.mark.asyncio
+async def test_subscribers_cannot_corrupt_the_cache(tmp_path):
+    bus = EventBus()
+    rec = Recorder(bus)
+    bus.subscribe_all(MutatingSubscriber())
+    async with _runtime(tmp_path, bus) as rt:
+        await rt.register_code("coach", Coach(), initial_state=_state())
+        await _commit(rt, "publish")
+        _, cached = rt._live._last[("coach", "today")]  # internal: the cached resolution
+        assert len(cached.tree["data"]["children"]) == 2
+        rec.clear()
+        await _commit(rt, "tick", {"id": "kick"})
+        await _commit(rt, "tick", {"id": "pull"})
+    assert [e.event_type for e in rec.view_events()] == ["ui.view.delta", "ui.view.delta"]
+
+
+class CancellingBus(EventBus):
+    def __init__(self) -> None:
+        super().__init__()
+        self.broken = False
+
+    async def emit(self, event: AgentEvent) -> None:
+        if self.broken and event.event_type.startswith("ui.view."):
+            raise KeyboardInterrupt  # any BaseException mid-send
+        await super().emit(event)
+
+
+@pytest.mark.asyncio
+async def test_base_exception_mid_send_drops_cache_entry():
+    from orqest.assistants.live_views import LiveViews
+
+    bus = CancellingBus()
+    live = LiveViews(bus, default_registry())
+    await live.emit("coach", [_today()], {"state": _state()}, [])
+    assert live.cached("coach") == ["today"]
+    bus.broken = True
+    with pytest.raises(KeyboardInterrupt):
+        await live.emit("coach", [_today()], {"state": _state(streak=4)}, [])
+    assert live.cached("coach") == []  # no stale entry: the next emission re-inits

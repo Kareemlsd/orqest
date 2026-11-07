@@ -7,14 +7,16 @@ changed since the last emission to the event bus.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Iterator
+import asyncio
+import copy
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
 from orqest.observability.events import AgentEvent
 from orqest.ui.events import ui_delta_event_type, ui_init_event_type
-from orqest.ui.view import ResolvedView, ViewNode, ViewSpec, diff_view, resolve_view
+from orqest.ui.view import ResolvedView, ViewSpec, diff_view, iter_nodes, resolve_view
 
 if TYPE_CHECKING:
     from orqest.assistants.store import AssistantRecord
@@ -29,17 +31,22 @@ class SafeViewContext:
     """A view-context builder that never fails the caller.
 
     Awaits ``builder`` with a deep copy of the record (so it cannot alter the
-    caller's inputs). An exception or a non-dict result is logged once per
-    failure streak per address and replaced by ``{"state": record.state}``.
+    caller's inputs), bounded by :attr:`timeout_s`. An exception, a timeout or
+    a non-dict result is logged once per failure streak per address and
+    replaced by ``{"state": record.state}``.
 
     Args:
         builder: The user's async builder; ``None`` means the default context.
+        timeout_s: Budget for one builder call, or ``None`` for no limit.
     """
 
     def __init__(
-        self, builder: Callable[[AssistantRecord], Awaitable[dict[str, Any]]] | None
+        self,
+        builder: Callable[[AssistantRecord], Awaitable[dict[str, Any]]] | None,
+        timeout_s: float | None = None,
     ) -> None:
         self._builder = builder
+        self.timeout_s = timeout_s
         self._failing: set[str] = set()
 
     async def __call__(self, record: AssistantRecord) -> dict[str, Any]:
@@ -47,8 +54,15 @@ class SafeViewContext:
         if self._builder is None:
             return {"state": record.state}
         address = record.address
+        budget = asyncio.timeout(self.timeout_s)
         try:
-            context = await self._builder(record.model_copy(deep=True))
+            try:
+                async with budget:
+                    context = await self._builder(record.model_copy(deep=True))
+            except TimeoutError as exc:
+                if budget.expired():
+                    raise TimeoutError(f"view_context exceeded {self.timeout_s}s") from exc
+                raise
             if not isinstance(context, dict):
                 raise TypeError(f"view_context must return a dict, got {type(context).__name__}")
         except Exception as exc:
@@ -64,17 +78,13 @@ class SafeViewContext:
         return context
 
 
-def _walk(node: ViewNode) -> Iterator[ViewNode]:
-    yield node
-    for child in node.children:
-        yield from _walk(child)
-
-
 class LiveViews:
     """Emits view changes to a bus, remembering what each renderer last saw.
 
     The last-emitted cache lives in memory, keyed ``(address, view_name)``, so
     the first emission after a restart is always a full ``ui.view.init``.
+    Each entry holds the emitted spec and its resolution; a stored spec that
+    differs from the cached one (reordered children, new hints) re-inits.
     Emission is best-effort: a failed ``bus.emit`` is logged and drops the
     view's cache entry, so the next emission re-initialises that view.
 
@@ -86,7 +96,7 @@ class LiveViews:
     def __init__(self, bus: EventBus, registry: ComponentRegistry) -> None:
         self._bus = bus
         self._registry = registry
-        self._last: dict[tuple[str, str], ResolvedView] = {}
+        self._last: dict[tuple[str, str], tuple[ViewSpec, ResolvedView]] = {}
         self._escaped: set[tuple[str, str, str]] = set()
 
     def cached(self, address: str) -> list[str]:
@@ -111,8 +121,8 @@ class LiveViews:
     ) -> None:
         """Emit what changed in ``views``, then escape-hatch signals for ``published``.
 
-        Per view: no cache entry or a non-diffable change emits ``ui.view.init``
-        with the full tree; otherwise all deltas go in one ``ui.view.delta``;
+        Per view: no cache entry, a spec different from the cached one, or a
+        non-diffable change emits ``ui.view.init`` with the full tree; otherwise all deltas go in one ``ui.view.delta``;
         no change emits nothing. Never raises for a failed ``bus.emit``.
 
         Args:
@@ -124,7 +134,7 @@ class LiveViews:
         for spec in views:
             await self._emit_view(address, spec, context)
         for spec in published:
-            for node in _walk(spec.root):
+            for node in iter_nodes(spec.root):
                 if node.component_type == _ESCAPE_HATCH_TYPE:
                     await self._emit_escape_hatch(address, spec.name, node.id)
 
@@ -132,18 +142,28 @@ class LiveViews:
         key = (address, spec.name)
         resolved = resolve_view(spec, self._registry, context)
         previous = self._last.get(key)
-        deltas = None if previous is None else diff_view(previous, resolved)
+        # diff_view ignores children order and metadata (hints), and versions
+        # often stay at 1: a changed spec always re-inits.
+        if previous is None or previous[0] != spec:
+            deltas = None
+        else:
+            deltas = diff_view(previous[1], resolved)
         if deltas == []:
-            self._last[key] = resolved
+            self._last[key] = (spec, resolved)
             return
         data: dict[str, Any] = {"address": address, "view": spec.name, "version": spec.version}
         if deltas is None:
-            event_type, data["tree"] = ui_init_event_type("view"), resolved.tree
-        else:
+            event_type, data["tree"] = ui_init_event_type("view"), copy.deepcopy(resolved.tree)
+        else:  # model_dump builds fresh structures; subscribers cannot reach the cache
             event_type = ui_delta_event_type("view")
             data["deltas"] = [d.model_dump(mode="json") for d in deltas]
-        if await self._send(event_type, address, data):
-            self._last[key] = resolved
+        try:
+            sent = await self._send(event_type, address, data)
+        except BaseException:
+            self._last.pop(key, None)  # e.g. cancelled mid-send: re-init next time
+            raise
+        if sent:
+            self._last[key] = (spec, resolved)
         else:
             self._last.pop(key, None)  # the renderer may have missed it: re-init next time
 

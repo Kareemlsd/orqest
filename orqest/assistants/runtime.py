@@ -100,7 +100,10 @@ class AssistantRuntime:
         run_timeout_s: Time limit for one handler call or model run; on
             expiry the run fails with ``TimeoutError`` and goes through the
             normal retry / dead-letter path. ``None`` disables the limit.
-            :meth:`tick` waits for its slowest recipient, up to this limit.
+            :meth:`tick` waits for its slowest recipient, up to this limit
+            per run. With a bus set, live-view emission after each commit
+            adds up to one builder budget (see ``view_context_timeout_s``)
+            on top, while the address lock is held.
         ui_registry: Components assistants' views may use; defaults to
             :func:`orqest.ui.registry.default_registry`.
         view_context: Async builder of the binding context views are
@@ -110,12 +113,16 @@ class AssistantRuntime:
             view is published, and by the committed state when views are
             emitted or rendered (it is then awaited again, with the committed
             record). Defaults to ``{"state": record.state}``. A builder that
-            raises or returns a non-dict never fails the run: a warning is
-            logged (once per failure streak per address) and the default
-            context is used instead.
+            raises, times out or returns a non-dict never fails the run: a
+            warning is logged (once per failure streak per address) and the
+            default context is used instead.
+        view_context_timeout_s: Budget for one ``view_context`` call, capped
+            by ``run_timeout_s``; ``None`` leaves only that cap. On expiry the
+            default context is used, as for a builder exception.
 
     Raises:
-        ValueError: If ``run_timeout_s`` is not positive.
+        ValueError: If ``run_timeout_s`` or ``view_context_timeout_s`` is
+            not positive.
     """
 
     def __init__(
@@ -133,9 +140,12 @@ class AssistantRuntime:
         run_timeout_s: float | None = 300.0,
         ui_registry: ComponentRegistry | None = None,
         view_context: Callable[[AssistantRecord], Awaitable[dict[str, Any]]] | None = None,
+        view_context_timeout_s: float | None = 5.0,
     ) -> None:
         if run_timeout_s is not None and run_timeout_s <= 0:
             raise ValueError("run_timeout_s must be positive or None")
+        if view_context_timeout_s is not None and view_context_timeout_s <= 0:
+            raise ValueError("view_context_timeout_s must be positive or None")
         self._db_path = db_path
         self._factory = factory
         self._contracts = contracts if contracts is not None else ContractRegistry()
@@ -147,7 +157,8 @@ class AssistantRuntime:
         self._backoff_base_s = backoff_base_s
         self._run_timeout_s = run_timeout_s
         self._ui_registry = ui_registry if ui_registry is not None else default_registry()
-        self._view_context = SafeViewContext(view_context)
+        budgets = [t for t in (view_context_timeout_s, run_timeout_s) if t is not None]
+        self._view_context = SafeViewContext(view_context, min(budgets) if budgets else None)
         self._db: aiosqlite.Connection | None = None
         self._inbox: Inbox | None = None
         self._store: AssistantStore | None = None
@@ -446,6 +457,7 @@ class AssistantRuntime:
                 await store.replace_spec(address, spec, new_state)
                 await store.save_version(address, spec.version, spec, new_state)
                 await self._sched().sync_spec_wakes(address, spec.schedule, self._clock())
+            await self._emit_views(address, [])  # under the lock, outside the transaction
         await self._emit_lifecycle(address, "redesign", spec.version)
         return record.model_copy(
             update={
@@ -473,20 +485,24 @@ class AssistantRuntime:
         """
         self._check_not_own_run(address, "rollback")
         db, _, store = self._conn()
-        async with self._lock_for(address), transaction(db):
-            record = await self._active_record(store, address)
-            if record.kind != "llm":
-                raise TypeError(f"{address!r} is a code assistant; it has no versions to roll back")
-            saved = await store.get_version(address, version)
-            if saved is None or saved[0] is None:
-                raise ValueError(f"{address!r} has no version {version}")
-            old_spec, old_state = saved
-            new_version = record.version + 1
-            spec = old_spec.model_copy(update={"version": new_version})
-            self._check_spec_contracts(spec)
-            await store.replace_spec(address, spec, old_state)
-            await store.save_version(address, new_version, spec, old_state)
-            await self._sched().sync_spec_wakes(address, spec.schedule, self._clock())
+        async with self._lock_for(address):
+            async with transaction(db):
+                record = await self._active_record(store, address)
+                if record.kind != "llm":
+                    raise TypeError(
+                        f"{address!r} is a code assistant; it has no versions to roll back"
+                    )
+                saved = await store.get_version(address, version)
+                if saved is None or saved[0] is None:
+                    raise ValueError(f"{address!r} has no version {version}")
+                old_spec, old_state = saved
+                new_version = record.version + 1
+                spec = old_spec.model_copy(update={"version": new_version})
+                self._check_spec_contracts(spec)
+                await store.replace_spec(address, spec, old_state)
+                await store.save_version(address, new_version, spec, old_state)
+                await self._sched().sync_spec_wakes(address, spec.schedule, self._clock())
+            await self._emit_views(address, [])  # under the lock, outside the transaction
         await self._emit_lifecycle(address, "rollback", new_version)
         return record.model_copy(
             update={
@@ -577,8 +593,11 @@ class AssistantRuntime:
         run committed as one unit. Handler and model exceptions (including a
         timeout, or a ``CancelledError`` that is not a cancellation of the
         tick) are retried or dead-lettered (for every message of the batch)
-        and never escape. A recipient whose record cannot be decoded is skipped
-        (logged once); its messages wait.
+        and never escape. With a bus set, live views are emitted after every
+        commit — for a code assistant after each of its up to 20 messages —
+        each emission adding up to one view-context builder budget. A
+        recipient whose record cannot be decoded is skipped (logged once); its
+        messages wait.
 
         Returns:
             The number of messages completed.

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import copy
 import re
+from collections.abc import Iterator
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
@@ -87,7 +88,7 @@ class ViewSpec(BaseModel):
         if self.root.component_type != "layout":
             raise ValueError("root node must be a layout")
         seen: set[str] = set()
-        for node in _walk(self.root):
+        for node in iter_nodes(self.root):
             if node.id in seen:
                 raise ValueError(f"duplicate node id {node.id!r}")
             seen.add(node.id)
@@ -97,10 +98,11 @@ class ViewSpec(BaseModel):
 ViewNode.model_rebuild()
 
 
-def _walk(node: ViewNode):
+def iter_nodes(node: ViewNode) -> Iterator[ViewNode]:
+    """Yield ``node`` and every descendant, depth-first in child order."""
     yield node
     for child in node.children:
-        yield from _walk(child)
+        yield from iter_nodes(child)
 
 
 class BindingError(LookupError):
