@@ -159,3 +159,29 @@ async def test_duplicate_save_version_raises(tmp_path):
             await store.save_version("coach", 1, _spec(), {"sessions_done": 1})
     assert (await store.get_version("coach", 1))[1] == {"sessions_done": 0}
     await db.close()
+
+
+@pytest.mark.asyncio
+async def test_open_db_stamps_schema_version(tmp_path):
+    db = await open_db(tmp_path / "a.db")
+    cur = await db.execute("PRAGMA user_version")
+    assert (await cur.fetchone())[0] == 1
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_list_skips_undecodable_records_and_get_status_needs_no_decode(tmp_path):
+    db = await open_db(tmp_path / "a.db")
+    store = AssistantStore(db)
+    async with transaction(db):
+        await store.insert(_llm("coach"))
+        await store.insert(_llm("zed"))
+        await db.execute("UPDATE assistants SET state_json='{oops' WHERE address='coach'")
+    async with transaction(db):
+        assert [r.address for r in await store.list()] == ["zed"]
+        assert await store.get_status("coach") == "active"
+        assert await store.get_status("missing") is None
+        assert await store.get_decodable("coach") is None
+        with pytest.raises(ValueError):
+            await store.get("coach")
+    await db.close()

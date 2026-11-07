@@ -3376,6 +3376,7 @@ dependencies = [
     { name = "pydantic-ai" },
     { name = "pytest-asyncio" },
     { name = "python-dotenv" },
+    { name = "tzdata" },
     { name = "uvicorn" },
 ]
 
@@ -3419,6 +3420,7 @@ requires-dist = [
     { name = "pydantic-ai", specifier = ">=1.37.0" },
     { name = "pytest-asyncio", specifier = ">=1.0.0" },
     { name = "python-dotenv", specifier = ">=1.1.1" },
+    { name = "tzdata", specifier = ">=2026.2" },
     { name = "uvicorn", specifier = ">=0.35.0" },
 ]
 

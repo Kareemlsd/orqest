@@ -73,17 +73,24 @@ def from_iso(s: str) -> datetime:
     return datetime.strptime(s, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=UTC)
 
 
+SCHEMA_VERSION = 1
+"""Stamped into ``PRAGMA user_version``. There is no migration code yet: a
+future schema change bumps this and adds the upgrade path."""
+
+
 async def open_db(path: str | Path) -> aiosqlite.Connection:
     """Open (creating if needed) the assistants database.
 
-    Enables WAL, uses ``aiosqlite.Row`` rows, and disables implicit
-    transactions so :func:`transaction` controls them explicitly.
+    Enables WAL, uses ``aiosqlite.Row`` rows, disables implicit transactions
+    so :func:`transaction` controls them explicitly, and stamps
+    ``PRAGMA user_version`` with :data:`SCHEMA_VERSION`.
     Idempotent: safe to reopen an existing file.
     """
     db = await aiosqlite.connect(str(path), isolation_level=None)
     db.row_factory = aiosqlite.Row
     await db.execute("PRAGMA journal_mode=WAL")
     await db.executescript(_SCHEMA)
+    await db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     return db
 
 

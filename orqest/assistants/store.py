@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 
 import aiosqlite
+from loguru import logger
 from pydantic import BaseModel
 
 from orqest.assistants._db import to_iso
@@ -73,6 +74,7 @@ class AssistantStore:
 
     def __init__(self, db: aiosqlite.Connection) -> None:
         self._db = db
+        self._reported_corrupt: set[str] = set()
 
     async def insert(self, record: AssistantRecord) -> None:
         """Insert a record.
@@ -107,15 +109,46 @@ class AssistantStore:
         row = await cur.fetchone()
         return _row_to_record(row) if row else None
 
+    async def get_decodable(self, address: str) -> AssistantRecord | None:
+        """Like :meth:`get`, but an undecodable record is logged once and read as ``None``.
+
+        For the runtime's per-tick reads: one corrupt row must not stop every tick.
+        """
+        cur = await self._db.execute("SELECT * FROM assistants WHERE address=?", (address,))
+        row = await cur.fetchone()
+        return None if row is None else self._decode_or_report(row)
+
+    async def get_status(self, address: str) -> AssistantStatus | None:
+        """An assistant's status without decoding its record, or ``None`` if absent."""
+        cur = await self._db.execute("SELECT status FROM assistants WHERE address=?", (address,))
+        row = await cur.fetchone()
+        return None if row is None else row["status"]
+
     async def list(self, *, status: AssistantStatus | None = None) -> list[AssistantRecord]:
-        """List records ordered by address, optionally filtered by status."""
+        """List records ordered by address, optionally filtered by status.
+
+        Records that fail to decode are skipped (logged once per address).
+        """
         if status is None:
             cur = await self._db.execute("SELECT * FROM assistants ORDER BY address")
         else:
             cur = await self._db.execute(
                 "SELECT * FROM assistants WHERE status=? ORDER BY address", (status,)
             )
-        return [_row_to_record(r) for r in await cur.fetchall()]
+        records = [self._decode_or_report(r) for r in await cur.fetchall()]
+        return [r for r in records if r is not None]
+
+    def _decode_or_report(self, row: aiosqlite.Row) -> AssistantRecord | None:
+        try:
+            return _row_to_record(row)
+        except (ValueError, TypeError) as exc:  # bad JSON, failed pydantic validation
+            address = row["address"]
+            if address not in self._reported_corrupt:
+                self._reported_corrupt.add(address)
+                logger.error(
+                    "assistant record {a!r} could not be decoded; skipped: {e}", a=address, e=exc
+                )
+            return None
 
     async def _update(self, address: str, assignments: str, args: tuple[Any, ...]) -> None:
         cur = await self._db.execute(

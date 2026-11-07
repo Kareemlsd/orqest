@@ -1,6 +1,7 @@
 from datetime import UTC, datetime, time, timedelta
 
 import pytest
+from loguru import logger
 
 from orqest.assistants import AssistantRuntime, UnknownRecipient
 from orqest.assistants._db import from_iso, transaction
@@ -205,3 +206,47 @@ async def test_runtime_schedule_once_validation(tmp_path):
             await rt.schedule_once("bot", T0 + timedelta(hours=1), "x")
     finally:
         await rt.__aexit__(None, None, None)
+
+
+@pytest.mark.asyncio
+async def test_paused_once_wake_waits_in_the_inbox_until_resume(tmp_path):
+    now, clock = _clock()
+    rt = await _open(tmp_path, clock)
+    try:
+        wake_id = await rt.schedule_once("bot", T0 + timedelta(minutes=5), "remind")
+        await rt.pause("bot")
+        now[0] = T0 + timedelta(minutes=10)
+        assert await rt.tick() == 0
+        [msg] = await rt.inbox.list(recipient="bot")
+        assert (msg.type, msg.status) == ("wake", "pending")
+        (row,) = await _wakes(rt)
+        assert row["active"] == 0  # a once wake fires a single time
+        await rt.resume("bot")
+        now[0] = T0 + timedelta(minutes=20)
+        assert await rt.tick() == 1
+        [got] = (await rt.get("bot")).state["got"]
+        assert (got["type"], got["reason"], got["wake_id"]) == ("wake", "remind", wake_id)
+    finally:
+        await rt.__aexit__(None, None, None)
+
+
+@pytest.mark.asyncio
+async def test_undecodable_wake_row_is_deactivated_not_raised(tmp_path):
+    logs: list[str] = []
+    sink = logger.add(lambda m: logs.append(str(m)), level="WARNING")
+    now, clock = _clock()
+    rt = await _open(tmp_path, clock)
+    try:
+        await rt.schedule_once("bot", T0 + timedelta(minutes=1), "bad")
+        good = await rt.schedule_once("bot", T0 + timedelta(minutes=2), "good")
+        async with transaction(rt._db):
+            await rt._db.execute("UPDATE wakes SET wake_json='{oops' WHERE id<>?", (good,))
+        now[0] = T0 + timedelta(minutes=5)
+        assert await rt.tick() == 1
+        assert [g["reason"] for g in (await rt.get("bot")).state["got"]] == ["good"]
+        assert [r["active"] for r in await _wakes(rt)] == [0, 0]
+        assert await rt.tick() == 0
+    finally:
+        await rt.__aexit__(None, None, None)
+        logger.remove(sink)
+    assert sum("could not be decoded" in line for line in logs) == 1

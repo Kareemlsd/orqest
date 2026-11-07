@@ -6,6 +6,7 @@ from datetime import datetime
 from uuid import uuid4
 
 import aiosqlite
+from loguru import logger
 
 from orqest.assistants._db import from_iso, to_iso
 from orqest.assistants.inbox import Inbox
@@ -75,7 +76,10 @@ class Scheduler:
 
         Missed occurrences collapse: ``next_run`` jumps to the first fire time
         after ``now``, so any number of missed firings yield one message.
-        Paused assistants get no message; wakes of retired assistants go inactive.
+        A paused assistant's recurring wakes are skipped (advanced, no message);
+        its ``once`` wakes are still enqueued and wait in the inbox until
+        resume. Wakes of retired assistants, and rows that cannot be decoded
+        (logged), go inactive.
         """
         cur = await self._db.execute(
             "SELECT id, address, wake_json, next_run FROM wakes"
@@ -85,12 +89,23 @@ class Scheduler:
         rows = await cur.fetchall()
         enqueued = 0
         for r in rows:
-            wake = Wake.model_validate_json(r["wake_json"])
-            record = await self._store.get(r["address"])
-            if record is None or record.status == "retired":
+            try:
+                wake = Wake.model_validate_json(r["wake_json"])
+                scheduled_for = from_iso(r["next_run"])
+            except ValueError as exc:  # one bad row must not stop every tick
+                logger.error(
+                    "wake {w} of {a!r} could not be decoded; deactivated: {e}",
+                    w=r["id"],
+                    a=r["address"],
+                    e=exc,
+                )
                 await self._db.execute("UPDATE wakes SET active=0 WHERE id=?", (r["id"],))
                 continue
-            if record.status == "active":
+            status = await self._store.get_status(r["address"])
+            if status is None or status == "retired":
+                await self._db.execute("UPDATE wakes SET active=0 WHERE id=?", (r["id"],))
+                continue
+            if status == "active" or wake.kind == "once":
                 await self._inbox.enqueue(
                     Message(
                         sender="scheduler",
@@ -99,7 +114,7 @@ class Scheduler:
                         payload={
                             "reason": wake.reason,
                             "wake_id": r["id"],
-                            "scheduled_for": from_iso(r["next_run"]).isoformat(),
+                            "scheduled_for": scheduled_for.isoformat(),
                         },
                         created_at=now,
                         available_at=now,

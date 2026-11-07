@@ -138,6 +138,38 @@ class Inbox:
         )
         return cur.rowcount
 
+    async def fail_exhausted(self, max_attempts: int) -> list[Message]:
+        """Dead-letter every unfinished message that has used up its attempts.
+
+        A ``processing`` message with ``attempts >= max_attempts`` was claimed
+        for its last attempt and never finished: it crashed the runtime. A
+        ``pending`` one can only exist if ``max_attempts`` was lowered. Both
+        become ``failed``. Call before :meth:`recover`.
+
+        Returns:
+            The dead-lettered messages, with their new status and error.
+        """
+        cur = await self._db.execute(
+            "SELECT * FROM messages WHERE status IN ('pending','processing') AND attempts>=?"
+            " ORDER BY created_at, seq",
+            (max_attempts,),
+        )
+        dead = []
+        for r in await cur.fetchall():
+            m = _row_to_message(r)
+            if m.status == "processing":
+                error = (
+                    f"abandoned after {m.attempts} attempts; the last one crashed the runtime"
+                    f" (max_attempts={max_attempts})"
+                )
+            else:
+                error = f"abandoned after {m.attempts} attempts (max_attempts={max_attempts})"
+            await self._db.execute(
+                "UPDATE messages SET status='failed', last_error=? WHERE id=?", (error, m.id)
+            )
+            dead.append(m.model_copy(update={"status": "failed", "last_error": error}))
+        return dead
+
     async def recover(self) -> int:
         """Return every ``processing`` message to ``pending``; return the count."""
         cur = await self._db.execute(
