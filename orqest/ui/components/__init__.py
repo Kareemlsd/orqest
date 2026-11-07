@@ -16,6 +16,11 @@ from orqest.ui.components.chart import (
     ChartKind,
     ChartSeries,
 )
+from orqest.ui.components.checklist import (
+    ChecklistComponent,
+    ChecklistComponentData,
+    ChecklistItem,
+)
 from orqest.ui.components.form import (
     FieldKind,
     FormComponent,
@@ -45,9 +50,20 @@ from orqest.ui.components.layout import (
     LayoutComponentData,
     LayoutDirection,
 )
+from orqest.ui.components.map import (
+    MapComponent,
+    MapComponentData,
+    MapMarker,
+    MapPoint,
+)
 from orqest.ui.components.markdown import (
     MarkdownComponent,
     MarkdownComponentData,
+)
+from orqest.ui.components.media import (
+    MediaComponent,
+    MediaComponentData,
+    MediaKind,
 )
 from orqest.ui.components.mermaid import (
     MermaidComponent,
@@ -57,6 +73,10 @@ from orqest.ui.components.plan import PlanComponent, PlanComponentData
 from orqest.ui.components.sandboxed_html import (
     SandboxedHTMLComponent,
     SandboxedHTMLComponentData,
+)
+from orqest.ui.components.stat_tile import (
+    StatTileComponent,
+    StatTileComponentData,
 )
 from orqest.ui.components.table import (
     ColumnKind,
@@ -75,6 +95,12 @@ from orqest.ui.components.text import (
     TextTone,
     TextVariant,
 )
+from orqest.ui.components.timeline import (
+    TimelineComponent,
+    TimelineComponentData,
+    TimelineEvent,
+    TimelineStatus,
+)
 from orqest.ui.components.vega_chart import (
     VegaChartComponent,
     VegaChartComponentData,
@@ -91,6 +117,9 @@ __all__ = [
     "ChartComponentData",
     "ChartKind",
     "ChartSeries",
+    "ChecklistComponent",
+    "ChecklistComponentData",
+    "ChecklistItem",
     "ColumnKind",
     "FieldKind",
     "FormComponent",
@@ -109,14 +138,23 @@ __all__ = [
     "LayoutComponent",
     "LayoutComponentData",
     "LayoutDirection",
+    "MapComponent",
+    "MapComponentData",
+    "MapMarker",
+    "MapPoint",
     "MarkdownComponent",
     "MarkdownComponentData",
+    "MediaComponent",
+    "MediaComponentData",
+    "MediaKind",
     "MermaidComponent",
     "MermaidComponentData",
     "PlanComponent",
     "PlanComponentData",
     "SandboxedHTMLComponent",
     "SandboxedHTMLComponentData",
+    "StatTileComponent",
+    "StatTileComponentData",
     "TableColumn",
     "TableComponent",
     "TableComponentData",
@@ -127,6 +165,10 @@ __all__ = [
     "TextComponentData",
     "TextTone",
     "TextVariant",
+    "TimelineComponent",
+    "TimelineComponentData",
+    "TimelineEvent",
+    "TimelineStatus",
     "VegaChartComponent",
     "VegaChartComponentData",
 ]

@@ -112,8 +112,11 @@ def default_registry() -> ComponentRegistry:
        :class:`TakeoverDialogComponent`, :class:`LayoutComponent`,
        :class:`TextComponent`, :class:`MarkdownComponent`,
        :class:`ImageComponent`, :class:`BadgeComponent`,
-       :class:`ButtonComponent`, :class:`InputComponent`. The agent composes
-       these to build arbitrary UI.
+       :class:`ButtonComponent`, :class:`InputComponent`,
+       :class:`StatTileComponent`, :class:`ChecklistComponent`,
+       :class:`TimelineComponent`, :class:`MapComponent`,
+       :class:`MediaComponent`. The agent composes these to build
+       arbitrary UI.
     2. **Declarative grammars** — :class:`VegaChartComponent`,
        :class:`MermaidComponent`, :class:`LatexComponent`,
        :class:`JsonViewerComponent`. Thin wrappers around external
@@ -127,19 +130,24 @@ def default_registry() -> ComponentRegistry:
         BadgeComponent,
         ButtonComponent,
         ChartComponent,
+        ChecklistComponent,
         FormComponent,
         ImageComponent,
         InputComponent,
         JsonViewerComponent,
         LatexComponent,
         LayoutComponent,
+        MapComponent,
         MarkdownComponent,
+        MediaComponent,
         MermaidComponent,
         PlanComponent,
         SandboxedHTMLComponent,
+        StatTileComponent,
         TableComponent,
         TakeoverDialogComponent,
         TextComponent,
+        TimelineComponent,
         VegaChartComponent,
     )
 
@@ -158,6 +166,11 @@ def default_registry() -> ComponentRegistry:
     reg.register(BadgeComponent)
     reg.register(ButtonComponent)
     reg.register(InputComponent)
+    reg.register(StatTileComponent)
+    reg.register(ChecklistComponent)
+    reg.register(TimelineComponent)
+    reg.register(MapComponent)
+    reg.register(MediaComponent)
     # Layer 2 — declarative grammars.
     reg.register(VegaChartComponent)
     reg.register(MermaidComponent)

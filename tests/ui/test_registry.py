@@ -122,8 +122,8 @@ def test_default_registry_has_layer_three_sandboxed_html():
 def test_default_registry_count_matches_first_party_set():
     """Sanity: default_registry size is the union of all three layers."""
     reg = default_registry()
-    # 5 existing + 7 (Layer 1) + 4 (Layer 2) + 1 (Layer 3) = 17.
-    assert len(reg) == 17
+    # 5 existing + 7 + 5 (Layer 1) + 4 (Layer 2) + 1 (Layer 3) = 22.
+    assert len(reg) == 22
 
 
 def test_registry_extract_type_rejects_non_str_default():
