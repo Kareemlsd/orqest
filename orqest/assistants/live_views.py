@@ -18,7 +18,7 @@ from pydantic import BaseModel
 
 from orqest.assistants._db import transaction
 from orqest.observability.events import AgentEvent
-from orqest.ui.events import ui_delta_event_type, ui_init_event_type
+from orqest.ui.events import ui_delta_event_type, ui_init_event_type, ui_remove_event_type
 from orqest.ui.view import (
     ResolvedView,
     ViewSpec,
@@ -164,7 +164,8 @@ class LiveViews:
 
         Per view: no cache entry, a spec different from the cached one, or a
         non-diffable change emits ``ui.view.init`` with the full tree;
-        otherwise all deltas go in one ``ui.view.delta``; no change emits
+        a cached view no longer in ``views`` emits ``ui.view.remove`` and
+        leaves the cache; otherwise all deltas go in one ``ui.view.delta``; no change emits
         nothing. Each event carries the view's next ``seq``. Never raises for
         a failed ``bus.emit``.
 
@@ -174,6 +175,9 @@ class LiveViews:
             context: Binding context to resolve them against.
             published: Views stored by this commit (escape-hatch candidates).
         """
+        keep = {v.name for v in views}
+        for name in [n for n in self.cached(address) if n not in keep]:
+            await self._emit_remove(address, name)
         for spec in views:
             await self._emit_view(address, spec, context)
         for spec in published:
@@ -215,6 +219,13 @@ class LiveViews:
             self._last[key] = (spec, resolved, seq)
         else:
             self._last.pop(key, None)  # the renderer may have missed it: re-init next time
+
+    async def _emit_remove(self, address: str, name: str) -> None:
+        key = (address, name)
+        self._last.pop(key, None)  # gone either way; a republish must re-init
+        seq = self._seq[key] = self._seq.get(key, 0) + 1
+        data = {"address": address, "view": name, "seq": seq}
+        await self._send(ui_remove_event_type("view"), address, data)
 
     async def _emit_escape_hatch(self, address: str, view: str, node_id: str) -> None:
         key = (address, view, node_id)
@@ -317,9 +328,11 @@ class ViewService:
                 async with transaction(db):
                     record = await store.get_decodable(address)
                     views = self.effective(await view_store.list(address))
-                if record is None or not views:
+                if record is None:
                     return
-                context = await self.resolution_context(record)
+                if not views and not self.live.cached(address):
+                    return
+                context = await self.resolution_context(record) if views else {}
                 await self.live.emit(address, views, context, published)
         except asyncio.CancelledError as exc:
             task = asyncio.current_task()

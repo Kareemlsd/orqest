@@ -81,7 +81,7 @@ class ViewStore:
     async def restore(self, address: str, version: int) -> bool:
         """Replace ``address``'s current views with ``version``'s snapshot.
 
-        Undecodable snapshot rows are skipped (logged once). Returns ``False``
+        Undecodable snapshot rows are dropped (logged once), so they are not restored. Returns ``False``
         and changes nothing when no decodable row exists for ``version``.
         """
         cur = await self._db.execute(

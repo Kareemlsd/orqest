@@ -90,6 +90,15 @@ async def test_rollback_restores_views_of_that_version(tmp_path):
         # v1's views came back; "extra" did not exist in v1 so it is gone.
         assert await _kinds(rt) == {"page": "stat_tile"}
         assert any(e.event_type == "ui.view.init" for e in events)
+        removed = [e for e in events if e.event_type == "ui.view.remove"]
+        assert [e.data["view"] for e in removed] == ["extra"]
+        assert removed[0].data["address"] == "coach" and removed[0].data["seq"] >= 2
+        snap = await rt.render_view("coach", "extra")  # fallback, not the stale cache
+        assert snap.seq == 0
+        events.clear()
+        await _put(rt, _view("extra", "stat_tile"))  # identical to the removed one
+        await rt.refresh_views("coach")
+        assert [e.event_type for e in events if e.data.get("view") == "extra"] == ["ui.view.init"]
 
 
 @pytest.mark.asyncio
@@ -103,15 +112,40 @@ async def test_rollback_without_snapshot_keeps_current_views(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_redesign_snapshot_is_atomic(tmp_path):
+async def test_redesign_snapshot_is_atomic(tmp_path, monkeypatch):
     async with _rt(tmp_path) as rt:
         await rt.create("coach", _spec(1))
         await _put(rt, _view("page", "stat_tile"))
-        with pytest.raises(Exception):  # noqa: B017, PT011
-            await rt.redesign("coach", _spec(2), migrate=lambda s: {"streak": 1} | 5)  # type: ignore[operator]
+
+        async def boom(*a, **k):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(type(rt._sched()), "sync_spec_wakes", boom)
+        with pytest.raises(RuntimeError, match="boom"):
+            await rt.redesign("coach", _spec(2))
         assert await _snapshot_rows(rt) == []
+        assert await _kinds(rt) == {"page": "stat_tile"}
+        assert (await rt.get("coach")).version == 1
+
+
+@pytest.mark.asyncio
+async def test_rollback_failure_after_restore_leaves_everything(tmp_path, monkeypatch):
+    async with _rt(tmp_path) as rt:
+        await rt.create("coach", _spec(1))
+        await _put(rt, _view("page", "stat_tile"))
         await rt.redesign("coach", _spec(2))
-        assert await _snapshot_rows(rt) == [(1, "page")]
+        await _put(rt, _view("page", "checklist"))
+        before = await _snapshot_rows(rt)
+
+        async def boom(*a, **k):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(type(rt._sched()), "sync_spec_wakes", boom)
+        with pytest.raises(RuntimeError, match="boom"):
+            await rt.rollback("coach", 1)
+        assert await _kinds(rt) == {"page": "checklist"}
+        assert await _snapshot_rows(rt) == before
+        assert (await rt.get("coach")).version == 2
 
 
 @pytest.mark.asyncio
