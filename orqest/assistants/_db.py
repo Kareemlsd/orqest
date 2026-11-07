@@ -1,5 +1,8 @@
 """SQLite schema and transaction helper for the assistants runtime."""
 
+import asyncio
+import sqlite3
+import weakref
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -82,14 +85,35 @@ async def open_db(path: str | Path) -> aiosqlite.Connection:
     return db
 
 
+_LOCKS: weakref.WeakKeyDictionary[aiosqlite.Connection, asyncio.Lock] = weakref.WeakKeyDictionary()
+
+
+def _lock_for(db: aiosqlite.Connection) -> asyncio.Lock:
+    lock = _LOCKS.get(db)
+    if lock is None:
+        lock = _LOCKS[db] = asyncio.Lock()
+    return lock
+
+
+async def _rollback_quietly(db: aiosqlite.Connection) -> None:
+    try:
+        await db.execute("ROLLBACK")
+    except sqlite3.OperationalError:
+        pass  # no transaction active (SQLite already rolled back)
+
+
 @asynccontextmanager
 async def transaction(db: aiosqlite.Connection) -> AsyncIterator[aiosqlite.Connection]:
-    """Run a block in ``BEGIN IMMEDIATE``; commit on success, roll back on any BaseException."""
-    await db.execute("BEGIN IMMEDIATE")
-    try:
-        yield db
-    except BaseException:
-        await db.execute("ROLLBACK")
-        raise
-    else:
-        await db.execute("COMMIT")
+    """Run a block in ``BEGIN IMMEDIATE``; commit on success, roll back on any BaseException.
+
+    Transactions on one connection are serialised with a per-connection lock, so
+    concurrent tasks sharing a connection never nest ``BEGIN``.
+    """
+    async with _lock_for(db):
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            yield db
+            await db.execute("COMMIT")
+        except BaseException:
+            await _rollback_quietly(db)
+            raise

@@ -1,8 +1,11 @@
 from datetime import UTC, datetime, timedelta
 
+import asyncio
+import sqlite3
+
 import pytest
 
-from orqest.assistants._db import open_db, transaction
+from orqest.assistants._db import open_db, to_iso, transaction
 from orqest.assistants.inbox import Inbox
 from orqest.assistants.messages import Message
 
@@ -87,6 +90,9 @@ async def test_rollback_on_base_exception(tmp_path):
             await inbox.enqueue(_msg("x"))
             raise Boom
     assert await inbox.list() == []
+    async with transaction(db):
+        await inbox.enqueue(_msg("x"))
+    assert len(await inbox.list()) == 1
     await db.close()
 
 
@@ -107,3 +113,67 @@ async def test_recover_returns_processing_to_pending(tmp_path):
     assert (await inbox.get(mid)).status == "pending"
     assert [m.id for m in await inbox.list(status="pending", recipient="p")] == [mid]
     await db.close()
+
+
+@pytest.mark.asyncio
+async def test_commit_failure_propagates_and_connection_usable(tmp_path):
+    db = await open_db(tmp_path / "a.db")
+    inbox = Inbox(db)
+    real = db.execute
+    state = {"fail": True}
+
+    async def flaky(sql, *a, **k):
+        if sql == "COMMIT" and state["fail"]:
+            state["fail"] = False
+            raise sqlite3.OperationalError("disk I/O error")
+        return await real(sql, *a, **k)
+
+    db.execute = flaky
+    with pytest.raises(sqlite3.OperationalError, match="disk I/O"):
+        async with transaction(db):
+            await inbox.enqueue(_msg("x"))
+    assert await inbox.list() == []
+    async with transaction(db):
+        await inbox.enqueue(_msg("y"))
+    assert len(await inbox.list()) == 1
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_transactions_serialised(tmp_path):
+    db = await open_db(tmp_path / "a.db")
+    inbox = Inbox(db)
+
+    async def work(r):
+        async with transaction(db):
+            await inbox.enqueue(_msg(r))
+            await asyncio.sleep(0)
+
+    await asyncio.gather(work("a"), work("b"))
+    assert sorted(m.recipient for m in await inbox.list()) == ["a", "b"]
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_backoff_grows_exponentially(tmp_path):
+    db = await open_db(tmp_path / "a.db")
+    inbox = Inbox(db)
+    async with transaction(db):
+        mid = await inbox.enqueue(_msg("p"))
+    for expected in (2, 4, 8):
+        async with transaction(db):
+            assert len(await inbox.claim("p", NOW + timedelta(days=1))) == 1
+        async with transaction(db):
+            r = await inbox.fail(mid, "e", NOW, backoff_base_s=2, max_attempts=4)
+        assert r == "retry"
+        assert (await inbox.get(mid)).available_at == NOW + timedelta(seconds=expected)
+    await db.close()
+
+
+def test_to_iso_normalises_and_rejects_naive():
+    from datetime import timezone
+
+    d = datetime(2026, 11, 9, 17, 0, tzinfo=timezone(timedelta(hours=5)))
+    assert to_iso(d) == "2026-11-09T12:00:00.000000Z"
+    with pytest.raises(ValueError):
+        to_iso(datetime(2026, 11, 9, 12, 0))
