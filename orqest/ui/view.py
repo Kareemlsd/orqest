@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field, ValidationError, field_validator, model_v
 from orqest.sandbox._identifiers import check_identifier
 from orqest.ui.components.layout import LayoutComponentData
 from orqest.ui.registry import ComponentRegistry
+from orqest.ui.spec import UIDeltaEvent
 
 _BINDING_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.([A-Za-z_][A-Za-z0-9_]*|[0-9]+))*$")
 
@@ -358,3 +359,66 @@ def fallback_view(name: str) -> ViewSpec:
             ],
         ),
     )
+
+
+def diff_view(old: ResolvedView, new: ResolvedView) -> list[UIDeltaEvent] | None:
+    """Compute top-level-field deltas turning *old* into *new*.
+
+    Returns ``None`` when a full re-init is required: the view name or version
+    differs, the block id sets differ, or any block changed ``component_type``
+    (for example a placeholder that became a real block). Otherwise returns one
+    ``replace`` per changed or added top-level data key and one ``remove`` per
+    dropped key, ordered by block id then key. Metadata is not diffed (hints
+    only change with the spec version).
+    """
+    if old.name != new.name or old.version != new.version:
+        return None
+    if old.blocks.keys() != new.blocks.keys():
+        return None
+    if any(old.blocks[k]["component_type"] != new.blocks[k]["component_type"] for k in new.blocks):
+        return None
+    deltas: list[UIDeltaEvent] = []
+    for block_id in sorted(new.blocks):
+        component_type = new.blocks[block_id]["component_type"]
+        old_data = old.blocks[block_id]["data"]
+        new_data = new.blocks[block_id]["data"]
+        for key in sorted(old_data.keys() | new_data.keys()):
+            if key not in new_data:
+                deltas.append(
+                    UIDeltaEvent(
+                        component_id=block_id, component_type=component_type, op="remove", path=key
+                    )
+                )
+            elif key not in old_data or old_data[key] != new_data[key]:
+                deltas.append(
+                    UIDeltaEvent(
+                        component_id=block_id,
+                        component_type=component_type,
+                        op="replace",
+                        path=key,
+                        value=copy.deepcopy(new_data[key]),
+                    )
+                )
+    return deltas
+
+
+def apply_deltas(
+    blocks: dict[str, dict[str, Any]], deltas: list[UIDeltaEvent]
+) -> dict[str, dict[str, Any]]:
+    """Reference applier for :func:`diff_view` output; returns a new block map.
+
+    Supports exactly the ops ``diff_view`` emits (top-level ``replace`` and
+    ``remove``). An unknown op or component id raises :class:`ValueError`.
+    """
+    out = copy.deepcopy(blocks)
+    for delta in deltas:
+        block = out.get(delta.component_id)
+        if block is None:
+            raise ValueError(f"unknown component_id {delta.component_id!r}")
+        if delta.op == "replace":
+            block["data"][delta.path] = copy.deepcopy(delta.value)
+        elif delta.op == "remove":
+            block["data"].pop(delta.path, None)
+        else:
+            raise ValueError(f"unsupported delta op {delta.op!r}")
+    return out
