@@ -48,6 +48,11 @@ Hand-typed components for common UI patterns:
 - `FormComponent` — typed `FormField` + submit event handle
 - `TakeoverDialogComponent` — confirm / input / choice (the agent asks the user a question)
 - `LayoutComponent`, `TextComponent`, `MarkdownComponent`, `ImageComponent`, `BadgeComponent`, `ButtonComponent`, `InputComponent`
+- `StatTileComponent` — one headline number with label, unit and optional trend
+- `ChecklistComponent` — items with a checked flag
+- `TimelineComponent` — dated events in order
+- `MapComponent` — points and markers
+- `MediaComponent` — audio / video by URL
 
 ### Layer 2 — Declarative grammars
 
@@ -115,6 +120,76 @@ async def main():
 
 asyncio.run(main())
 ```
+
+## View specs and bindings
+
+A `ViewSpec` is a serializable *screen*: a named, versioned tree of `ViewNode`s whose leaves name a registered `component_type`. An assistant (or any code) publishes the spec once; the data flows in separately through bindings, so the screen updates without the spec being rewritten.
+
+- **Nodes.** `id` (unique within the view, same grammar as addresses), `component_type`, literal `data`, `bindings`, `hints` and, for `layout` nodes only, `children`. The root must be a `layout`. A layout's `data` must not contain `children`.
+- **Bindings.** `bindings={"value": "state.done"}` fills the top-level data field `value` from the context passed to `resolve_view`. A path is dot-separated: dict keys, and integers to index lists (`state.plan.today.drills.0.label`). `resolve_path` raises `BindingError` on a miss.
+- **Hints.** `Hints(importance="primary" | "secondary" | "glanceable", size="compact" | "wide", group=None)`. They are copied to each component's `metadata["hints"]` (the owning view's name goes in `metadata["view"]`). Assistants do not set colours, fonts or spacing; the frontend decides how to present hints.
+- **Placeholders.** `resolve_view` never raises. A node whose type is unknown, whose binding does not resolve, or whose data is invalid renders as a `text` component whose `content` is `"Unavailable"`, and the reason is appended to `ResolvedView.problems`. A degraded non-root layout becomes a placeholder too (its subtree is not rendered). A degraded *root* stays a layout holding one placeholder child with the reserved id `root_unavailable`, so `ResolvedView.tree` is always a layout.
+- **Validation.** `validate_view` reports only *structural* problems (unknown `component_type`, invalid literal data, invalid data after bindings that did resolve). A binding that does not resolve is not a problem there, because it may resolve later; it still shows up in `ResolvedView.problems` and renders as a placeholder.
+- **Result.** `ResolvedView` carries `tree` (nested, ready to render), `blocks` (a flat map of node id to `component_type`, `data` without `children`, and `metadata`) and `problems`. `fallback_view(name)` builds a minimal view that shows `state` in a JSON viewer.
+
+### Diffing two states
+
+`diff_view(old, new)` returns the `UIDeltaEvent`s that turn one resolution into the next:
+
+- one `replace` (`path=<key>`) per changed or added top-level `data` key, and one `remove` per dropped key, ordered by block id then key. Values inside a field are not diffed: a changed list is sent whole.
+- `None` when a **full re-init** is required: the view name or version changed, the set of block ids changed, or any block changed `component_type` (for example a placeholder that became a real block). Send the whole tree again in that case.
+- `[]` when nothing changed. Metadata (hints) is not diffed.
+
+`apply_deltas(blocks, deltas)` is the reference applier for exactly these ops; it returns a new block map.
+
+```python
+from orqest.ui import (
+    ViewNode,
+    ViewSpec,
+    apply_deltas,
+    default_registry,
+    diff_view,
+    resolve_view,
+)
+
+registry = default_registry()
+view = ViewSpec(
+    name="today",
+    root=ViewNode(
+        id="root",
+        component_type="layout",
+        children=[
+            ViewNode(
+                id="done",
+                component_type="stat_tile",
+                data={"label": "Drills done"},
+                bindings={"value": "state.done"},
+            ),
+            ViewNode(
+                id="missing",
+                component_type="stat_tile",
+                data={"label": "Streak"},
+                bindings={"value": "state.streak"},
+            ),
+        ],
+    ),
+)
+
+before = resolve_view(view, registry, {"state": {"done": 2}})
+after = resolve_view(view, registry, {"state": {"done": 3}})
+
+assert before.blocks["done"]["data"]["value"] == 2
+assert before.blocks["missing"]["data"]["content"] == "Unavailable"
+assert before.problems == ["binding 'state.streak' did not resolve at node 'missing'"]
+
+deltas = diff_view(before, after)
+assert [(d.component_id, d.op, d.path, d.value) for d in deltas] == [
+    ("done", "replace", "value", 3)
+]
+assert apply_deltas(before.blocks, deltas) == after.blocks
+```
+
+Views are events too: `ui.view.init` carries the full tree, `ui.view.delta` carries the deltas, and `ui.view.escape_hatch` flags a `sandboxed_html` node. When the views belong to a long-lived assistant, the runtime emits them for you; see [Long-Lived Assistants](assistants.md#screens).
 
 ## Event-type conventions
 

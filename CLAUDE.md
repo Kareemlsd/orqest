@@ -84,7 +84,9 @@ orqest/
 │   ├── contracts.py         # Contract + ContractRegistry (payload validation; LLM capability channel)
 │   ├── schedule.py          # Wake + next_fire (daily / weekly / once)
 │   ├── scheduler.py         # Scheduler — persisted wakes; missed fire once, paused skipped
-│   ├── llm.py               # Runtime tools + contract tools + prompt rendering for LLM assistants
+│   ├── llm.py               # Runtime tools (incl. publish_view / describe_blocks) + contract tools + prompt rendering for LLM assistants
+│   ├── views.py             # ViewStore (persisted views per address) + ViewValidationError
+│   ├── live_views.py        # LiveViews (ui.view.init/delta emission, escape-hatch signal) + SafeViewContext
 │   ├── runtime.py           # AssistantRuntime — transactional outbox, tick(), run_forever(), lifecycle
 │   └── _db.py               # aiosqlite open + serialised transaction()
 │
@@ -130,7 +132,9 @@ orqest/
 │   ├── registry.py          # ComponentRegistry per-Workbench + default_registry()
 │   ├── emitter.py           # UIEmitter — init/delta/remove convenience over EventBus
 │   ├── events.py            # ui_init/delta/remove_event_type() helpers
-│   └── components/          # First-party: 17 components in 3 layers (see default_registry())
+│   ├── view.py              # ViewSpec/ViewNode/Hints, resolve_view (placeholders, never raises), validate_view, diff_view/apply_deltas
+│   └── components/          # First-party: 22 components in 3 layers (see default_registry())
+│       ├── stat_tile.py · checklist.py · timeline.py · map.py · media.py   # the five view blocks
 │
 ├── tools/                   # First-party reusable pydantic-ai Tools
 │   └── web.py               # web_search, web_fetch + result models (tavily/exa/brave/serper)
@@ -163,7 +167,7 @@ Other subsystems are imported via their submodules (`from orqest.memory import L
 
 ### Tests
 
-Mirrors source layout under `tests/`. As of latest collect (2026-11-07, `feature/assistants-runtime`): **1306 tests** — 1304 pass + 2 skip in the default suite; two modules skip at import when optional deps are missing (`tests/optimization/test_adapter.py` without the `optimization` group, `tests/sandbox/test_docker.py` without the `docker` SDK — its `docker`-marked tests also need a Docker daemon AND the `orqest/agent-runtime` image). The Phase-13 wave added ~74 tests across the new `tests/sandbox/test_jwt.py`, `tests/sandbox/test_docker_compat.py`, `tests/sandbox/test_docker.py`, `tests/sandbox/docker_runtime/`, `tests/mcp/test_streamable_http_transport.py`, `tests/memory/test_tool_memory_type.py`, `tests/autonomy/test_generated_tool_spec_dependencies.py`, `tests/workbench/test_user_session.py`. History: 655 baseline → 664 (`[0.3.0]`) → 670 (`[0.4.0]`) → 689 (reasoning) → 768 (GEPA `optimization`) → 863 (W3 topology evolution) → 898 (runtime topology) → 959 (Phase 12 sandbox + dynamic tool spawning) → 1064 (Phase 13 Docker tier + per-user persisted MCP tool library) → **1117 (post-Phase-13 hardening: orphan-tool-return repair, schema-validation guard, benchmarks fixture, sandbox helpers, multi-trial evaluation)**. Coverage spans agents, orchestration (incl. spec/hydrate IR), memory, mcp, autonomy, observability, workbench, compound, plan, tools, utils, io_utils, **metacognition, healing, ui, optimization (incl. topology + meta_agent), sandbox (incl. docker_runtime)**, plus root-level tests for config, hooks, hook_decision, budget_tool_results, context_manager.
+Mirrors source layout under `tests/`. As of latest collect (2026-11-07, `feature/assistants-runtime`): **1436 tests** — 1432 pass + 4 skip in the default suite; optional-dep modules skip at import when optional deps are missing (`tests/optimization/test_adapter.py` without the `optimization` group, `tests/sandbox/test_docker.py` without the `docker` SDK — its `docker`-marked tests also need a Docker daemon AND the `orqest/agent-runtime` image). The Phase-13 wave added ~74 tests across the new `tests/sandbox/test_jwt.py`, `tests/sandbox/test_docker_compat.py`, `tests/sandbox/test_docker.py`, `tests/sandbox/docker_runtime/`, `tests/mcp/test_streamable_http_transport.py`, `tests/memory/test_tool_memory_type.py`, `tests/autonomy/test_generated_tool_spec_dependencies.py`, `tests/workbench/test_user_session.py`. History: 655 baseline → 664 (`[0.3.0]`) → 670 (`[0.4.0]`) → 689 (reasoning) → 768 (GEPA `optimization`) → 863 (W3 topology evolution) → 898 (runtime topology) → 959 (Phase 12 sandbox + dynamic tool spawning) → 1064 (Phase 13 Docker tier + per-user persisted MCP tool library) → **1117 (post-Phase-13 hardening: orphan-tool-return repair, schema-validation guard, benchmarks fixture, sandbox helpers, multi-trial evaluation)**. Coverage spans agents, orchestration (incl. spec/hydrate IR), memory, mcp, autonomy, observability, workbench, compound, plan, tools, utils, io_utils, **metacognition, healing, ui, optimization (incl. topology + meta_agent), sandbox (incl. docker_runtime)**, plus root-level tests for config, hooks, hook_decision, budget_tool_results, context_manager.
 
 ### Notebooks + concept docs are the entry surface
 
@@ -345,7 +349,7 @@ python -m build
 | 6. Self-healing primitives (`Watchdog` / `Detection` / `RecoveryAction` / `WatchdogHook` / `FallbackModel` / `HealingRunner`) | ✅ shipped (2026-04-25) | |
 | 7. Metacognition primitives (`EnrichedOutput`, `ConfidenceProtocol`, `MetacognitionHook`, integrations) | ✅ shipped (2026-04-25) | |
 | 8. Generative UI (`UIComponentSpec[T]`, `ComponentRegistry`, `UIEmitter`, 17 first-party components across 3 layers) | ✅ shipped (2026-04-25) | |
-| `orqest.assistants` — durable long-lived assistants (`AssistantRuntime`, SQLite inbox + scheduler, transactional outbox, contracts, lifecycle) | 🚧 on `feature/assistants-runtime` (2026-11-07) | Per-address workers deferred: `tick()` waits for its slowest recipient (bounded by `run_timeout_s`) |
+| `orqest.assistants` — durable long-lived assistants (`AssistantRuntime`, SQLite inbox + scheduler, transactional outbox, contracts, lifecycle) | 🚧 on `feature/assistants-runtime` (2026-11-07) | Per-address workers deferred: `tick()` waits for its slowest recipient — up to `run_timeout_s` per message, and a code assistant runs up to 20 messages per tick |
 
 **All five novel vision features ship.**
 

@@ -100,8 +100,9 @@ class AssistantRuntime:
         run_timeout_s: Time limit for one handler call or model run; on
             expiry the run fails with ``TimeoutError`` and goes through the
             normal retry / dead-letter path. ``None`` disables the limit.
-            :meth:`tick` waits for its slowest recipient, up to this limit
-            per run. With a bus set, live-view emission after each commit
+            :meth:`tick` waits for its slowest recipient: up to this limit
+            per message, and a code assistant runs up to 20 messages per
+            tick. With a bus set, live-view emission after each commit
             adds up to one builder budget (see ``view_context_timeout_s``)
             on top, while the address lock is held.
         ui_registry: Components assistants' views may use; defaults to
@@ -586,8 +587,8 @@ class AssistantRuntime:
 
         Recipients are chosen at the start of the tick, so a recipient first
         messaged during this tick runs on a later one. Different recipients run
-        concurrently, and the tick returns when the slowest has finished (each
-        run is bounded by ``run_timeout_s``). A code assistant's due messages
+        concurrently, and the tick returns when the slowest has finished, so a
+        slow assistant delays it by up to ``run_timeout_s`` per message. A code assistant's due messages
         run in FIFO order, claimed one at a time, at most 20 per tick. An llm
         assistant claims its due batch (at most 20) and handles it in one model
         run committed as one unit. Handler and model exceptions (including a

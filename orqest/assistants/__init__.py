@@ -7,6 +7,7 @@ from orqest.assistants.runtime import AssistantRuntime, UnknownRecipient
 from orqest.assistants.schedule import Wake, next_fire
 from orqest.assistants.spec import AssistantSpec, ContractRef
 from orqest.assistants.store import AssistantRecord
+from orqest.assistants.views import ViewValidationError
 
 __all__ = [
     "AssistantRecord",
@@ -20,6 +21,7 @@ __all__ = [
     "Message",
     "StateValidationError",
     "UnknownRecipient",
+    "ViewValidationError",
     "Wake",
     "WakeContext",
     "merge_patch",
