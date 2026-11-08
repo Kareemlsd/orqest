@@ -6,6 +6,7 @@ import copy
 import json
 from collections.abc import Callable
 from datetime import datetime
+from itertools import islice
 from typing import Any, Protocol
 
 from jsonschema import Draft202012Validator
@@ -49,6 +50,13 @@ def merge_patch(target: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]
     return result
 
 
+MAX_STATE_ERRORS = 3
+"""Schema violations reported per :class:`StateValidationError`."""
+
+MAX_STATE_ERROR_CHARS = 300
+"""Longest single violation message kept (instances are embedded by jsonschema)."""
+
+
 def validate_state(state: dict[str, Any], schema: dict[str, Any] | None) -> None:
     """Validate ``state`` against ``schema`` (no-op when ``schema`` is ``None``).
 
@@ -57,9 +65,18 @@ def validate_state(state: dict[str, Any], schema: dict[str, Any] | None) -> None
     """
     if schema is None:
         return
-    error = next(iter(Draft202012Validator(schema).iter_errors(state)), None)
-    if error is not None:
-        raise StateValidationError(error.message)
+    errors = list(islice(Draft202012Validator(schema).iter_errors(state), MAX_STATE_ERRORS))
+    if errors:
+        raise StateValidationError("; ".join(_located(e) for e in errors))
+
+
+def _located(error: Any) -> str:
+    """``error``'s message prefixed with its dot path into the state (view-binding syntax)."""
+    path = ".".join(["state", *(str(part) for part in error.absolute_path)])
+    message = error.message
+    if len(message) > MAX_STATE_ERROR_CHARS:
+        message = message[: MAX_STATE_ERROR_CHARS - 1] + "…"
+    return f"at {path}: {message}"
 
 
 def json_roundtrip(value: Any, what: str, *, strict: bool = False) -> Any:
