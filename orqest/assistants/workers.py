@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import traceback
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 
@@ -10,6 +11,16 @@ from loguru import logger
 
 FindRunnable = Callable[[datetime], Awaitable[list[str]]]
 RunRecipient = Callable[[str, datetime], Awaitable[int]]
+
+
+def log_crash(what: str, exc: BaseException) -> None:
+    """Log ``exc`` at ERROR with its traceback as text.
+
+    Not ``logger.opt(exception=exc)``: a sink with loguru's default ``diagnose=True``
+    prints the values of the variables on every traceback line, and a run's frames
+    hold tool arguments and state. Text has source lines and no values.
+    """
+    logger.error("{}:\n{}", what, "".join(traceback.format_exception(exc)))
 
 
 async def supervise(
@@ -70,7 +81,7 @@ def _reap(finished: list[tuple[str, asyncio.Task[int]]]) -> int:
     if not crashes:
         return sum(t.result() for _, t in finished)
     for address, exc in crashes[1:]:
-        logger.opt(exception=exc).error("worker {a!r} also crashed: {e!r}", a=address, e=exc)
+        log_crash(f"worker {address!r} also crashed", exc)
     raise crashes[0][1]
 
 
@@ -106,8 +117,6 @@ async def _cancel_and_wait(workers: dict[str, asyncio.Task[int]]) -> None:
             recancelled = True  # keep waiting: no worker may outlive the supervisor
     for address, t in workers.items():
         if not t.cancelled() and (exc := t.exception()) is not None:
-            logger.opt(exception=exc).error(
-                "worker {a!r} failed while stopping: {e!r}", a=address, e=exc
-            )
+            log_crash(f"worker {address!r} failed while stopping", exc)
     if recancelled:
         raise asyncio.CancelledError

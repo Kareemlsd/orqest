@@ -1350,6 +1350,66 @@ async def test_a_label_may_hold_a_short_value(keeper: Keeper) -> None:
     assert [p.label for p in await keeper.pointers("c")] == ["abc note"]
 
 
+# A release refused before it reached the keeper
+
+
+@pytest.mark.asyncio
+async def test_refuse_release_is_audited_and_does_nothing_else(
+    keeper: Keeper, db_path: Path
+) -> None:
+    pointer = await stored(keeper)
+    assert await keeper.refuse_release("a", "c", pointer.record_id) is None
+    event = (await keeper.audit(compartment="c"))[0]
+    assert (event.actor, event.action, event.record_id, event.allowed, event.reason) == (
+        "a",
+        "prepare_release",
+        pointer.record_id,
+        False,
+        "no owner message",
+    )
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM tickets").fetchone() == (0,)
+    conn.close()
+
+
+@pytest.mark.parametrize(
+    ("compartment", "record_id"),
+    [
+        (f"../{SECRET}", MISSING_ID),  # malformed
+        (SECRET, MISSING_ID),  # well formed, unknown
+        ("c", f"not an id {SECRET}"),  # malformed
+        ("c", SECRET),  # malformed
+    ],
+)
+@pytest.mark.asyncio
+async def test_refuse_release_keeps_what_a_model_typed_out_of_the_trail(
+    keeper: Keeper, db_path: Path, caplog_loguru: list[str], compartment: str, record_id: str
+) -> None:
+    await stored(keeper)
+    await keeper.refuse_release("a", compartment, record_id)
+    event = (await keeper.audit())[0]
+    assert (event.action, event.allowed, event.record_id) == ("prepare_release", False, None)
+    assert SECRET not in str(event.compartment)
+    assert SECRET not in "".join(caplog_loguru)
+
+
+@pytest.mark.asyncio
+async def test_refuse_release_blanks_a_malformed_actor(keeper: Keeper) -> None:
+    await keeper.refuse_release(f"../{SECRET}", "c", MISSING_ID)
+    assert (await keeper.audit())[0].actor is None
+
+
+@pytest.mark.asyncio
+async def test_refuse_release_of_a_record_in_another_compartment_drops_the_record(
+    keeper: Keeper,
+) -> None:
+    pointer = await stored(keeper)
+    await keeper.grant("a", "d", "read", approved_by="owner")
+    await keeper.refuse_release("a", "d", pointer.record_id)
+    event = (await keeper.audit(compartment="d"))[0]
+    assert (event.compartment, event.record_id) == ("d", None)
+
+
 # Owner turn in the audit (I4)
 
 

@@ -45,7 +45,7 @@ from orqest.assistants.scheduler import Scheduler
 from orqest.assistants.spec import AssistantSpec
 from orqest.assistants.store import AssistantRecord, AssistantStatus, AssistantStore
 from orqest.assistants.views import ViewStore
-from orqest.assistants.workers import supervise
+from orqest.assistants.workers import log_crash, supervise
 from orqest.memory.store import MemoryStore
 from orqest.observability.events import AgentEvent
 from orqest.sandbox._identifiers import check_identifier
@@ -76,6 +76,19 @@ _CURRENT_RUN: ContextVar[tuple[AssistantRuntime, str] | None] = ContextVar(
 
 def _utc_now() -> datetime:
     return datetime.now(UTC)
+
+
+def _logged_and_bare(what: str, exc: Exception) -> Exception:
+    """Log ``exc`` as text and return it without the frames behind it, ready to re-raise.
+
+    A database failure while recording a run leaves the runtime through the
+    application's own error handling, and a logger there with loguru's default
+    ``diagnose=True`` would print the values on each traceback line: tool arguments,
+    state. So the frames stop here and the full traceback goes to the log as text.
+    Raise the result ``from None``, which also leaves out the run's own failure.
+    """
+    log_crash(what, exc)
+    return exc.with_traceback(None)
 
 
 class AssistantRuntime:
@@ -325,7 +338,7 @@ class AssistantRuntime:
 
         Raises:
             RuntimeError: If the runtime has no agent factory.
-            ValueError: If the address is invalid or taken, an
+            ValueError: If the address is invalid, taken or in ``owner_senders``, an
                 ``allowed_contracts`` ref is not registered, or the allowed
                 contracts cannot become distinct tools (name collision, name
                 over 64 characters, non-object payload schema).
@@ -335,6 +348,8 @@ class AssistantRuntime:
         if self._factory is None:
             raise RuntimeError("create() needs an AgentFactory; pass factory= to AssistantRuntime")
         check_identifier(address, kind="address")
+        if address in self._owner_senders:
+            raise ValueError(f"{address!r} is an owner sender: its messages would be the owner's")
         check_spec_contracts(spec, self._contracts)
         db, _, store = self._conn()
         state = check_persistable_state(dict(spec.initial_state), spec.state_schema)
@@ -903,6 +918,10 @@ class AssistantRuntime:
         cancelled (e.g. a library's cancelled future) is an ordinary failure;
         a real cancellation propagates.
 
+        A database failure while committing or recording a failure propagates
+        (see :meth:`tick`), logged as text and without its traceback, because a run's
+        frames hold tool arguments and state (see :func:`_logged_and_bare`).
+
         Returns:
             ``len(batch)`` if committed, else ``0`` (every message failed).
         """
@@ -923,10 +942,10 @@ class AssistantRuntime:
             task = asyncio.current_task()
             if task is None or task.cancelling():
                 raise  # this run is being cancelled (tick cancelled or a sibling crashed)
-            await self._fail(address, batch, exc)
+            await self._fail_bare(address, batch, exc)
             return 0
         except Exception as exc:
-            await self._fail(address, batch, exc)
+            await self._fail_bare(address, batch, exc)
             return 0
         outbox, published = ctx.outbox, ctx.views
         try:
@@ -945,8 +964,10 @@ class AssistantRuntime:
                 for msg in batch:
                     await inbox.complete(msg.id)
         except UnknownRecipient as exc:
-            await self._fail(address, batch, exc)
+            await self._fail_bare(address, batch, exc)
             return 0
+        except Exception as exc:
+            raise _logged_and_bare(f"commit for {address!r} failed", exc) from None
         await self._emit_views(address, published)
         return len(batch)
 
@@ -1033,6 +1054,14 @@ class AssistantRuntime:
             async with transaction(db):
                 await self._active_record(store, address)
             await self._emit_views(address, [])
+
+    async def _fail_bare(self, address: str, batch: list[Message], exc: BaseException) -> None:
+        """:meth:`_fail`, but a failure to record it leaves as in :func:`_logged_and_bare`."""
+        try:
+            await self._fail(address, batch, exc)
+        except Exception as fail_exc:
+            what = f"recording the failure of {address!r} failed"
+            raise _logged_and_bare(what, fail_exc) from None
 
     async def _fail(self, address: str, batch: list[Message], exc: BaseException) -> None:
         """Record ``exc`` against every message of the batch (retry or dead-letter).

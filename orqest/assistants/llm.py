@@ -98,27 +98,36 @@ VIEW_NODE_NOTE = (
 )
 """How ``describe_blocks`` explains the view tree to the model."""
 
-COMPARTMENT_NOTE = (
-    "These hold private information, kept out of your state and memory. Read them for "
-    "your own work with compartment_read. Keep what you read out of your state, views, "
-    "messages and output: say what changed, not the private detail. A send holding a "
-    "stored value is refused, and an output holding one is not remembered. If the owner "
-    "asks to see a record, call compartment_prepare_release and pass on the ticket id: "
-    "the value goes to the owner's screen, never through you."
+COMPARTMENT_NOTE = "These hold private information, kept out of your state and memory."
+"""What the wake prompt tells an assistant holding any grant."""
+
+COMPARTMENT_READ_NOTE = (
+    "Read them for your own work with compartment_read. Keep what you read out of your "
+    "state, views, wake reasons, messages and output: say what changed, not the private "
+    "detail. A send, state change, view or label holding a stored value is refused, and "
+    "an output holding one is not remembered. If the owner asks to see a record, call "
+    "compartment_prepare_release and pass on the ticket id: the value goes to the owner's "
+    "screen, never through you."
 )
-"""What the wake prompt tells an assistant holding a grant."""
+"""What the wake prompt adds for a read grant."""
+
+COMPARTMENT_WRITE_NOTE = (
+    "Store a record with compartment_write and remove one with compartment_delete. "
+    "A label is plaintext, so keep it general."
+)
+"""What the wake prompt adds for a write grant."""
 
 LEAK_REFUSED = (
     "ERROR: this would reveal stored private information ({labels}); "
     "say what changed, not the private detail"
 )
-"""A send refused by the leak check."""
+"""A send, state change, view or label refused by the leak check."""
 
 LEAK_UNCHECKED = (
-    "ERROR: a stored record cannot be read, so this could not be checked and was not sent"
+    "ERROR: this could not be checked against stored private information, so it was not done"
     " — do not retry"
 )
-"""A send refused because the leak check could not read a record (fail closed)."""
+"""The same, refused because the leak check could not run (fail closed)."""
 
 NO_OWNER_TURN = "ERROR: a release needs a message from the owner in this wake — do not retry"
 """``compartment_prepare_release`` on a wake with no owner message."""
@@ -185,7 +194,12 @@ def render_wake_prompt(
         sections.append("## Relevant memories\n" + "\n".join(f"- {m.content}" for m in memories))
     if grants:
         lines = "\n".join(f"- {g.compartment}: {g.access}" for g in grants)
-        sections.append(f"## Your compartments\n{lines}\n{COMPARTMENT_NOTE}")
+        notes = [COMPARTMENT_NOTE]
+        if has_read_grant(grants):
+            notes.append(COMPARTMENT_READ_NOTE)
+        if _has_write_grant(grants):
+            notes.append(COMPARTMENT_WRITE_NOTE)
+        sections.append(f"## Your compartments\n{lines}\n{' '.join(notes)}")
     sections.append(f"## How to act\n{HOW_TO_ACT}")
     return "\n\n".join(sections)
 
@@ -229,19 +243,19 @@ def outgoing_text(payload: Any) -> str:
     """Everything ``payload`` says, as one text for :meth:`Keeper.leak_check`.
 
     Every decoded string, dict key and ``str()`` of any other value but ``None``,
-    one per line. Not the payload's JSON: ``json.dumps`` escapes non-ASCII, quotes
-    and newlines, so a real value would not match. A newline normalizes to a space,
-    so a value split on whitespace across items still matches.
+    one per line, in document order. Not the payload's JSON: ``json.dumps`` escapes
+    non-ASCII, quotes and newlines, so a real value would not match. A newline
+    normalizes to a space, so a value split on whitespace across neighbouring list
+    items still matches.
     """
     pieces: list[str] = []
     stack = [payload]
     while stack:
         item = stack.pop()
         if isinstance(item, dict):
-            stack.extend(item.keys())
-            stack.extend(item.values())
+            stack.extend(reversed([part for pair in item.items() for part in pair]))
         elif isinstance(item, list | tuple):
-            stack.extend(item)
+            stack.extend(reversed(item))
         elif item is not None:
             pieces.append(str(item))
     return "\n".join(pieces)
@@ -250,6 +264,10 @@ def outgoing_text(payload: Any) -> str:
 def has_read_grant(grants: Sequence[Grant]) -> bool:
     """Whether ``grants`` let the assistant read anything (what the leak check looks at)."""
     return any(g.access != "write" for g in grants)
+
+
+def _has_write_grant(grants: Sequence[Grant]) -> bool:
+    return any(g.access != "read" for g in grants)
 
 
 async def _stays_out_of_memory(keeper: Keeper, address: str, what: Any) -> bool:
@@ -484,10 +502,11 @@ def build_runtime_tools(
     :data:`MAX_VIEW_PROBLEM_CHARS` characters. Problems are compared by
     message, so the check is approximate (see ``docs/concepts/assistants.md``).
 
-    With a read grant, a contract tool or ``reply_to_message`` whose message holds
-    a stored value is refused with :data:`LEAK_REFUSED`, or
-    :data:`LEAK_UNCHECKED` if a stored record cannot be read. Any other keeper
-    failure there fails the run, so nothing is sent. See
+    With a read grant, ``update_state``, ``publish_view``, ``reply_to_message``, a
+    contract tool or a ``compartment_write`` label holding a stored value is refused
+    with :data:`LEAK_REFUSED` and nothing changes, or with :data:`LEAK_UNCHECKED` if
+    the keeper refuses the check or a stored record cannot be read. Any other keeper
+    failure there fails the run, so nothing is kept. See
     ``docs/concepts/compartments.md`` for what the check does not cover.
     """
     by_id = {m.id: m for m in messages}
@@ -502,10 +521,13 @@ def build_runtime_tools(
     # event loop (sync tools run in worker threads) and change the buffer without
     # yielding: no check-then-act races, and an update_state always sees a view
     # published before it. The leak check does yield, so it comes before the buffer
-    # is touched.
+    # is touched. It holds that order: the keeper's lock is first come, first served,
+    # and without a read grant the check never yields.
     @nudging
     async def update_state(run: RunContext[Any], patch: dict[str, Any]) -> str:
         """Merge-patch your state (RFC 7386: null deletes a key); returns the changed keys."""
+        if (refused := await leaks.refusal(patch)) is not None:
+            return refused
         before = ctx.state
         try:
             after = ctx.update_state(patch)
@@ -570,6 +592,8 @@ def build_runtime_tools(
         run: RunContext[Any], name: str, root: dict[str, Any], version: int = 1
     ) -> str:
         """Publish (replace) your screen named ``name``; root is a view tree. See describe_blocks."""
+        if (refused := await leaks.refusal([name, root])) is not None:
+            return refused
         try:
             warnings = ctx.publish_view(
                 ViewSpec(name=name, root=ViewNode.model_validate(root), version=version)
@@ -621,7 +645,7 @@ def build_runtime_tools(
     if keeper is not None:
         tools.extend(
             _compartment_tools(
-                keeper, record.address, grants, messages, owner_senders, request_limit
+                keeper, record.address, grants, messages, owner_senders, leaks, request_limit
             )
         )
     return tools
@@ -659,7 +683,7 @@ class _SentThisRun:
 
 
 class _LeakGuard:
-    """Refuses a send that holds a value the assistant can read.
+    """Refuses what would carry a value the assistant can read out of its compartment.
 
     Args:
         keeper: The keeper, or ``None`` if this assistant has nothing to check.
@@ -676,8 +700,8 @@ class _LeakGuard:
             return None
         try:
             labels = await self._keeper.leak_check(self._address, outgoing_text(outgoing))
-        except CompartmentCorrupt:
-            logger.warning("send by {a} refused: the leak check failed", a=self._address)
+        except (CompartmentCorrupt, CompartmentDenied):
+            logger.warning("{a}: refused, the leak check failed", a=self._address)
             return LEAK_UNCHECKED
         return LEAK_REFUSED.format(labels=", ".join(labels)) if labels else None
 
@@ -739,6 +763,7 @@ def _compartment_tools(
     grants: Sequence[Grant],
     messages: list[Message],
     owner_senders: frozenset[str],
+    leaks: _LeakGuard,
     request_limit: int | None,
 ) -> list[Tool]:
     """The tools ``grants`` allow; none at all without a grant.
@@ -772,7 +797,7 @@ def _compartment_tools(
         Works only while answering a message from the owner.
         """
         if owner_turn is None:
-            logger.warning("release by {a} refused: no owner message in this wake", a=address)
+            await keeper.refuse_release(address, compartment, record_id)
             return NO_OWNER_TURN
         try:
             ticket = await keeper.prepare_release(
@@ -787,6 +812,9 @@ def _compartment_tools(
         run: RunContext[Any], compartment: str, label: str, value: dict[str, Any]
     ) -> str:
         """Store a new private record at once; ``label`` is plaintext, so keep it general."""
+        # A label shows without any grant, so it must not hold what another record holds.
+        if (refused := await leaks.refusal(label)) is not None:
+            return refused
         try:
             pointer = await keeper.write(address, compartment, label, value)
         except _KEEPER_REFUSALS as exc:
@@ -805,7 +833,7 @@ def _compartment_tools(
     tools: list[Tool] = []
     if has_read_grant(grants):
         tools += [Tool(compartment_read), Tool(compartment_prepare_release)]
-    if any(g.access != "read" for g in grants):
+    if _has_write_grant(grants):
         tools += [Tool(compartment_write), Tool(compartment_delete)]
     return tools
 

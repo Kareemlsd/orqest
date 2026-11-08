@@ -692,6 +692,18 @@ class Keeper:
             await self._audit(db, attempt, allowed=True, reason=f"read grant and owner turn{turn}")
         return ticket
 
+    async def refuse_release(self, requester: str, compartment: str, record_id: str) -> None:
+        """Audit a release refused before :meth:`prepare_release`: no owner message at all.
+
+        Records the attempt and does nothing else: no ticket, no grant check, no
+        error. A malformed or unknown name is blanked as in any other refusal, and the
+        reason is the keeper's own, so nothing a model typed reaches the audit or logs.
+        """
+        attempt = _Attempt(requester, "prepare_release", compartment, record_id)
+        async with self._transaction() as db:
+            safe = await self._known_only(db, _well_formed_only(attempt))
+            await self._audit(db, safe, allowed=False, reason="no owner message")
+
     async def redeem(self, ticket_id: str, *, confirmed_by: str) -> Record:
         """Release a record. The caller must send it to the screen, never to a model.
 
