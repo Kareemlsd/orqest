@@ -207,6 +207,42 @@ What a frontend can rely on when it renders views from the event stream (as emit
 - **`version`.** Informational (the spec's version); ordering comes from `seq`.
 - **JSON.** Trees and deltas are strict JSON (no `NaN` or infinity), so any standard parser reads them.
 
+## Artifacts: show, update, pin, dismiss, expire
+
+An artifact is a view with a lifecycle, for a screen an assistant generates on demand. It is stored as the ordinary view `art-<artifact_id>` (so `render_view`, deltas and the renderer contract keep working) plus a metadata row, committed in the same transaction as the wake. A failed wake shows nothing.
+
+```python
+from orqest.assistants import AssistantRuntime
+from orqest.ui.view import ViewNode
+
+class Briefer:
+    async def handle(self, message, ctx):
+        ctx.show_artifact(
+            "morning-brief",
+            intent="summarise today",
+            title="Morning brief",
+            a11y_label="Today's summary",
+            root=ViewNode(id="root", component_type="layout"),
+            allowed_actions=["done"],
+            expires_in_s=3600,
+        )
+
+# async with AssistantRuntime(path) as rt:
+#     await rt.register_code("briefer", Briefer())
+#     await rt.send("app", "briefer", "go", {})
+#     await rt.tick()
+#     await rt.list_artifacts(status={"active"})
+#     await rt.pin_artifact("morning-brief", True)        # never expires while pinned
+#     await rt.artifact_action("morning-brief", "done", {}, sender="owner-app")
+```
+
+- **Statuses.** `active`, `pinned`, `dismissed`, `expired`. Showing the same id again updates it (version +1); showing a dismissed or expired one makes it active again; a pinned one stays pinned. Two shows of an id in one wake keep the last and bump once. Dismissing after showing a new id in the same wake shows nothing.
+- **Events.** `ui.artifact.show`, `update`, `dismiss`, `expire` and `pin`, each `{artifact_id, version, status}`, emitted after the commit (best-effort). Expiry runs in `tick()` and `run_forever` on the runtime's clock; each artifact emits `expire` once, also across restarts (a crash between the commit and the emit loses the event rather than repeating it).
+- **Ownership.** An id belongs to the first assistant that shows it. Another address showing it fails the commit (the LLM tool says the id is taken). `publish_view` refuses the reserved `art-` prefix, and an id that would land on an existing non-artifact view named `art-<id>` fails the commit, so a model can't reach another view by crafting an id. Ids are identifiers of at most 60 characters.
+- **Search.** `search_artifacts("swim")` matches every word in the title and intent, for any status, so dismissed and expired screens can be found and rendered from their stored view.
+- **Actions.** `artifact_action` refuses an action not in `allowed_actions` (and any action on a dismissed or expired artifact), and otherwise sends the owner a `ui.action` message `{artifact_id, action, value}`. The `sender` is trusted as given: pass a verified owner sender (one in `owner_senders`) for a voice or touch action to count as the owner's turn.
+- **Private information.** With a read grant, `show_artifact` is leak-checked like `publish_view`; see [compartments](compartments.md).
+
 ## Event-type conventions
 
 The emitter maps to SSE event types via dedicated helpers. The frontend resolves a renderer by parsing the event type.

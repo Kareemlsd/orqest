@@ -4,14 +4,22 @@ from __future__ import annotations
 
 import copy
 import json
-from collections.abc import Callable, Iterable
-from datetime import datetime
+from collections.abc import Awaitable, Callable, Iterable
+from datetime import datetime, timedelta
 from itertools import islice
 from typing import Any, Protocol
 
 from jsonschema import Draft202012Validator
 from pydantic_core import PydanticSerializationError
 
+from orqest.assistants.artifacts import (
+    ARTIFACT_VIEW_PREFIX,
+    MAX_EXPIRY_S,
+    ArtifactShow,
+    check_artifact_id,
+    checked_fields,
+    view_name_for,
+)
 from orqest.assistants.contracts import ContractRegistry
 from orqest.assistants.messages import Message
 from orqest.assistants.schedule import Wake
@@ -19,6 +27,7 @@ from orqest.assistants.views import ViewValidationError
 from orqest.sandbox._identifiers import check_identifier
 from orqest.ui.registry import ComponentRegistry, default_registry
 from orqest.ui.view import (
+    ViewNode,
     ViewSpec,
     iter_nodes,
     node_problems,
@@ -148,6 +157,9 @@ class WakeContext:
         stored_views: The assistant's views as stored before this wake. Only
             the LLM ``update_state`` tool reads them (to report views a
             patch breaks); the runtime passes them for llm assistants.
+        artifact_owner: Async lookup of the address that owns an artifact id (or
+            ``None``), which the LLM artifact tools use to refuse early. The
+            commit checks again.
     """
 
     def __init__(
@@ -162,6 +174,7 @@ class WakeContext:
         ui_registry: ComponentRegistry | None = None,
         base_context: dict[str, Any] | None = None,
         stored_views: list[ViewSpec] | None = None,
+        artifact_owner: Callable[[str], Awaitable[str | None]] | None = None,
     ) -> None:
         self.address = address
         self.now = now
@@ -175,6 +188,8 @@ class WakeContext:
         self._base_context = base_context if base_context is not None else {}
         self._views: dict[str, ViewSpec] = {}
         self._stored_views = {v.name: v for v in stored_views or []}
+        self._artifacts: dict[str, ArtifactShow | None] = {}
+        self._artifact_owner = artifact_owner
 
     @property
     def outbox(self) -> list[Message]:
@@ -190,6 +205,11 @@ class WakeContext:
     def views(self) -> list[ViewSpec]:
         """Buffered views, one per name, in first-publish order (deep copies)."""
         return [v.model_copy(deep=True) for v in self._views.values()]
+
+    @property
+    def artifacts(self) -> dict[str, ArtifactShow | None]:
+        """Buffered artifact changes by id: a show, or ``None`` for a dismissal (a copy)."""
+        return {k: v.model_copy(deep=True) if v else None for k, v in self._artifacts.items()}
 
     def send(
         self,
@@ -275,14 +295,96 @@ class WakeContext:
             spec = ViewSpec.model_validate_json(spec.model_dump_json())
         except PydanticSerializationError as exc:
             raise TypeError(f"view {spec.name!r} is not JSON-serialisable: {exc}") from exc
+        if spec.name.startswith(ARTIFACT_VIEW_PREFIX):
+            raise ViewValidationError(
+                spec.name,
+                [f"names starting with {ARTIFACT_VIEW_PREFIX!r} are reserved for artifacts"],
+            )
+        warnings = self._check_view(spec)
+        self._views[spec.name] = spec
+        return warnings
+
+    def _check_view(self, spec: ViewSpec) -> list[str]:
+        """Validate ``spec`` against the working state; return its unresolved-binding warnings."""
         if self._ui_registry is None:
             self._ui_registry = default_registry()
         context = self._context()
         problems = validate_view(spec, self._ui_registry, context)
         if problems:
             raise ViewValidationError(spec.name, problems)
-        self._views[spec.name] = spec
         return unresolved_bindings(spec, self._ui_registry, context)
+
+    def show_artifact(
+        self,
+        artifact_id: str,
+        *,
+        intent: str,
+        title: str,
+        a11y_label: str,
+        root: ViewNode,
+        allowed_actions: list[str] | None = None,
+        expires_in_s: float | None = None,
+        source_refs: list[str] | None = None,
+        approval_requirements: list[str] | None = None,
+    ) -> list[str]:
+        """Buffer an artifact to show: created, or updated if the id exists (version +1).
+
+        The tree is validated like :meth:`publish_view` and becomes the view
+        ``art-<artifact_id>``. Showing an id again in one wake replaces the earlier
+        show (one version bump); showing a dismissed or expired artifact makes it
+        active again. A pinned artifact stays pinned. An id owned by another
+        assistant fails the commit.
+
+        Returns:
+            One warning per binding that does not resolve.
+
+        Raises:
+            ValueError: For a malformed field or id, a bad ``expires_in_s`` or an
+                invalid tree (:class:`ViewValidationError`).
+            TypeError: If the tree is not JSON-serialisable.
+        """
+        fields = checked_fields(
+            artifact_id=artifact_id,
+            intent=intent,
+            title=title,
+            a11y_label=a11y_label,
+            allowed_actions=allowed_actions,
+            source_refs=source_refs,
+            approval_requirements=approval_requirements,
+        )
+        expires_at = None
+        if expires_in_s is not None:
+            if (
+                isinstance(expires_in_s, bool)
+                or not isinstance(expires_in_s, int | float)
+                or not 0 < expires_in_s <= MAX_EXPIRY_S
+            ):
+                raise ValueError(f"expires_in_s must be between 0 and {MAX_EXPIRY_S} seconds")
+            expires_at = self.now + timedelta(seconds=expires_in_s)
+        spec = ViewSpec(name=view_name_for(artifact_id), root=root)
+        try:
+            spec = ViewSpec.model_validate_json(spec.model_dump_json())
+        except PydanticSerializationError as exc:
+            raise TypeError(f"artifact {artifact_id!r} is not JSON-serialisable: {exc}") from exc
+        warnings = self._check_view(spec)
+        self._artifacts[artifact_id] = ArtifactShow(
+            root=spec.root, freshness=self.now, expires_at=expires_at, **fields
+        )
+        return warnings
+
+    def dismiss_artifact(self, artifact_id: str) -> None:
+        """Buffer the dismissal of an artifact (a no-op at commit if it isn't on screen).
+
+        Dismissing an id shown earlier in the same wake drops that show.
+        """
+        check_artifact_id(artifact_id)
+        self._artifacts[artifact_id] = None
+
+    async def artifact_owner(self, artifact_id: str) -> str | None:
+        """The address that owns ``artifact_id``, or ``None`` (always, without a lookup)."""
+        if self._artifact_owner is None:
+            return None
+        return await self._artifact_owner(artifact_id)
 
     def _view_breaks(self, before: dict[str, Any], changed: Iterable[str]) -> list[str]:
         """Problems a state change from ``before`` to the working state adds to views.

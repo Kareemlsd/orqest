@@ -24,6 +24,12 @@ from loguru import logger
 from pydantic import BaseModel, TypeAdapter, ValidationError
 from pydantic_ai import RunContext, Tool
 
+from orqest.assistants.artifacts import (
+    check_artifact_id,
+    checked_fields,
+    leak_text,
+    view_name_for,
+)
 from orqest.assistants.context import WakeContext
 from orqest.assistants.contracts import Contract, ContractRegistry
 from orqest.assistants.messages import Message
@@ -532,8 +538,8 @@ def build_runtime_tools(
 
     Returns:
         ``update_state``, ``reply_to_message``, ``schedule_wake``,
-        ``publish_view``, ``describe_blocks``, one tool per allowed contract and
-        the compartment tools ``grants`` allow (see :func:`_compartment_tools`).
+        ``publish_view``, ``show_artifact``, ``dismiss_artifact``, ``describe_blocks``,
+        one tool per allowed contract and the compartment tools ``grants`` allow (see :func:`_compartment_tools`).
 
     Raises:
         LookupError: If an allowed contract is not in ``contracts``.
@@ -558,7 +564,7 @@ def build_runtime_tools(
     :data:`MAX_VIEW_PROBLEM_CHARS` characters. Problems are compared by
     message, so the check is approximate (see ``docs/concepts/assistants.md``).
 
-    With a read grant, ``update_state``, ``publish_view``, ``reply_to_message``, a
+    With a read grant, ``update_state``, ``publish_view``, ``show_artifact``, ``reply_to_message``, a
     contract tool or a ``compartment_write`` label holding a stored value is refused
     with :data:`LEAK_REFUSED` and nothing changes, or with :data:`LEAK_UNCHECKED` if
     the keeper refuses the check or a stored record cannot be read. Any other keeper
@@ -666,6 +672,69 @@ def build_runtime_tools(
         return f"published: {name}"
 
     @nudging
+    async def show_artifact(
+        run: RunContext[Any],
+        artifact_id: str,
+        intent: str,
+        title: str,
+        a11y_label: str,
+        root: dict[str, Any],
+        allowed_actions: list[str] | None = None,
+        expires_in_s: float | None = None,
+        source_refs: list[str] | None = None,
+    ) -> str:
+        """Show (or update, same id) a generated screen on the owner's display; root is a view tree."""
+        try:
+            owner = await ctx.artifact_owner(artifact_id)
+            if owner is not None and owner != record.address:
+                return "ERROR: that artifact id is taken; choose another"
+            tree = ViewNode.model_validate(root)
+            fields = checked_fields(
+                artifact_id=artifact_id,
+                intent=intent,
+                title=title,
+                a11y_label=a11y_label,
+                allowed_actions=allowed_actions,
+                source_refs=source_refs,
+                approval_requirements=None,
+            )
+            spec = ViewSpec(name=view_name_for(artifact_id), root=tree)
+            if (refused := await leaks.artifact_refusal(spec, leak_text(spec, fields))) is not None:
+                return refused
+            warnings = ctx.show_artifact(
+                artifact_id,
+                intent=intent,
+                title=title,
+                a11y_label=a11y_label,
+                root=tree,
+                allowed_actions=allowed_actions,
+                expires_in_s=expires_in_s,
+                source_refs=source_refs,
+            )
+        except ViewValidationError as exc:
+            return "ERROR: " + "; ".join(exc.problems)
+        except ValidationError as exc:
+            return "ERROR: " + "; ".join(_pydantic_problems(exc))
+        except (ValueError, TypeError) as exc:
+            return _error(exc)
+        if warnings:
+            return f"shown: {artifact_id} (warnings: {'; '.join(warnings)})"
+        return f"shown: {artifact_id}"
+
+    @nudging
+    async def dismiss_artifact(run: RunContext[Any], artifact_id: str) -> str:
+        """Take one of your artifacts off the owner's display; it stays searchable."""
+        try:
+            check_artifact_id(artifact_id)
+            owner = await ctx.artifact_owner(artifact_id)
+            if owner != record.address and artifact_id not in ctx.artifacts:
+                return "ERROR: you have no such artifact"
+            ctx.dismiss_artifact(artifact_id)
+        except ValueError as exc:
+            return _error(exc)
+        return f"dismissed: {artifact_id}"
+
+    @nudging
     def describe_blocks(run: RunContext[Any], types: list[str] | None = None) -> str:
         """How to build a view: block data schemas (all, or only ``types``), hints, node shape."""
         wanted = ui_registry.list_types() if types is None else types
@@ -690,6 +759,8 @@ def build_runtime_tools(
         Tool(reply_to_message),
         Tool(schedule_wake),
         Tool(publish_view),
+        Tool(show_artifact),
+        Tool(dismiss_artifact),
         Tool(describe_blocks),
     ]
     for ref in spec.allowed_contracts if spec is not None else []:
@@ -777,6 +848,16 @@ class _LeakGuard:
         if self._keeper is None:
             return None
         return await self._check(self._keeper, _view_text(spec), match_keys=False)
+
+    async def artifact_refusal(self, spec: ViewSpec, words: list[Any]) -> str | None:
+        """The tool result refusing an artifact, or ``None`` if it may be shown.
+
+        Its tree as for a view, plus the words the artifact puts beside it.
+        """
+        if self._keeper is None:
+            return None
+        text = _view_text(spec) + "\n" + outgoing_text(words, keys=False)
+        return await self._check(self._keeper, text, match_keys=False)
 
     async def _check(self, keeper: Keeper, text: str, *, match_keys: bool) -> str | None:
         try:

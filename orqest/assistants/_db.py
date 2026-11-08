@@ -69,6 +69,26 @@ CREATE TABLE IF NOT EXISTS view_versions (
     spec_json TEXT NOT NULL,
     PRIMARY KEY(address, version, name)
 );
+CREATE TABLE IF NOT EXISTS artifacts (
+    artifact_id TEXT PRIMARY KEY,
+    address TEXT NOT NULL,
+    view_name TEXT NOT NULL,
+    intent TEXT NOT NULL,
+    title TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    source_refs_json TEXT NOT NULL,
+    allowed_actions_json TEXT NOT NULL,
+    approval_requirements_json TEXT NOT NULL,
+    a11y_label TEXT NOT NULL,
+    freshness TEXT,
+    expires_at TEXT,
+    status TEXT NOT NULL CHECK(status IN ('active','pinned','dismissed','expired')),
+    search_text TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_artifacts_status_expires
+    ON artifacts(status, expires_at);
 CREATE TABLE IF NOT EXISTS usage (
     address TEXT NOT NULL,
     day TEXT NOT NULL,

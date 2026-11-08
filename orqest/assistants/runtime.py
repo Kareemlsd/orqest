@@ -18,6 +18,13 @@ from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.usage import RunUsage, UsageLimits
 
 from orqest.assistants._db import open_db, transaction
+from orqest.assistants.artifacts import (
+    ArtifactChange,
+    ArtifactConflict,
+    ArtifactMeta,
+    ArtifactStore,
+    UnknownArtifact,
+)
 from orqest.assistants.budget import BUDGET_EXHAUSTED, BudgetExceeded, UsageLedger, run_limits
 from orqest.assistants.context import (
     CodeHandler,
@@ -199,6 +206,7 @@ class AssistantRuntime:
         self._store: AssistantStore | None = None
         self._scheduler: Scheduler | None = None
         self._views: ViewStore | None = None
+        self._artifacts: ArtifactStore | None = None
         self._handlers: dict[str, CodeHandler] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._warned_blockers: set[tuple[str, ...]] = set()
@@ -215,6 +223,7 @@ class AssistantRuntime:
         self._store = AssistantStore(self._db)
         self._scheduler = Scheduler(self._db, self._inbox, self._store)
         self._views = ViewStore(self._db)
+        self._artifacts = ArtifactStore(self._db, self._views)
         try:
             async with transaction(self._db):
                 dead = await self._inbox.fail_exhausted(self._max_attempts)
@@ -235,7 +244,7 @@ class AssistantRuntime:
 
     async def _close(self) -> None:
         db, self._db, self._inbox, self._store = self._db, None, None, None
-        self._scheduler, self._views = None, None
+        self._scheduler, self._views, self._artifacts = None, None, None
         self._handlers.clear()
         self._locks.clear()
         self._view_svc.clear()
@@ -592,6 +601,109 @@ class AssistantRuntime:
         assert self._views is not None
         return self._views
 
+    def _artifact_store(self) -> ArtifactStore:
+        self._conn()
+        assert self._artifacts is not None
+        return self._artifacts
+
+    async def _artifact_owner(self, artifact_id: str) -> str | None:
+        db, _, _ = self._conn()
+        async with transaction(db):
+            meta = await self._artifact_store().get(artifact_id)
+        return None if meta is None else meta.address
+
+    async def list_artifacts(self, *, status: set[str] | None = None) -> list[ArtifactMeta]:
+        """Artifacts of every assistant, newest-updated first.
+
+        Args:
+            status: Only artifacts with one of these statuses (``active``, ``pinned``,
+                ``dismissed``, ``expired``); all when ``None``.
+        """
+        db, _, _ = self._conn()
+        async with transaction(db):
+            return await self._artifact_store().list(status=status)
+
+    async def search_artifacts(self, query: str, *, limit: int = 20) -> list[ArtifactMeta]:
+        """Artifacts of any status whose title and intent contain every word of ``query``."""
+        db, _, _ = self._conn()
+        async with transaction(db):
+            return await self._artifact_store().search(query, limit=limit)
+
+    async def pin_artifact(self, artifact_id: str, pinned: bool) -> ArtifactMeta:
+        """Pin an artifact (it then never expires) or unpin it.
+
+        Raises:
+            UnknownArtifact: If there is no such artifact.
+            ValueError: If it is dismissed or expired.
+        """
+        db, _, _ = self._conn()
+        async with transaction(db):
+            meta, changed = await self._artifact_store().set_pinned(
+                artifact_id, pinned, self._clock()
+            )
+        if changed:
+            await self._emit_artifacts([ArtifactChange(event_type="ui.artifact.pin", meta=meta)])
+        return meta
+
+    async def artifact_action(
+        self, artifact_id: str, action: str, value: dict[str, Any], *, sender: str
+    ) -> str:
+        """Send a user action on an artifact to the assistant that owns it.
+
+        Refuses an action the artifact doesn't list in ``allowed_actions``, and any
+        action on an artifact that is dismissed or expired. Otherwise sends the owner
+        a ``ui.action`` message ``{artifact_id, action, value}``, so voice and touch
+        reach the same place.
+
+        ``sender`` is taken as given and is not checked against ``owner_senders``: a
+        voice or touch action counts as the owner's turn only if the application
+        passes a verified owner sender. Pass anything else and the assistant sees an
+        ordinary message.
+
+        Returns:
+            The new message id.
+
+        Raises:
+            UnknownArtifact: If there is no such artifact.
+            ValueError: If the action isn't allowed or the artifact is off screen.
+            UnknownRecipient: If the owning assistant is retired.
+        """
+        db, _, _ = self._conn()
+        async with transaction(db):
+            meta = await self._artifact_store().get(artifact_id)
+        if meta is None:
+            raise UnknownArtifact(artifact_id)
+        if meta.status in ("dismissed", "expired"):
+            raise ValueError(f"artifact {artifact_id!r} is {meta.status}")
+        if action not in meta.allowed_actions:
+            raise ValueError(f"action {action!r} is not allowed on artifact {artifact_id!r}")
+        payload = {"artifact_id": artifact_id, "action": action, "value": value}
+        return await self.send(sender, meta.address, "ui.action", payload)
+
+    async def _expire_artifacts(self, now: datetime) -> None:
+        """Mark due artifacts expired and emit each once; emission never raises."""
+        db, _, _ = self._conn()
+        async with transaction(db):
+            expired = await self._artifact_store().expire_due(now)
+        await self._emit_artifacts(
+            [ArtifactChange(event_type="ui.artifact.expire", meta=m) for m in expired]
+        )
+
+    async def _emit_artifacts(self, changes: list[ArtifactChange]) -> None:
+        """Emit ``ui.artifact.*`` events after a commit (best-effort; never raises)."""
+        for change in changes:
+            meta = change.meta
+            data = {"artifact_id": meta.artifact_id, "version": meta.version, "status": meta.status}
+            try:
+                await self._emit(change.event_type, meta.address, data)
+            except Exception as exc:
+                logger.warning(
+                    "{t} for {a} not emitted: {e}",
+                    t=change.event_type,
+                    a=meta.address,
+                    e=type(exc).__name__,
+                )
+
     async def schedule_once(self, address: str, at: datetime, reason: str) -> str:
         """Persist a one-shot wake for an assistant.
 
@@ -699,6 +811,7 @@ class AssistantRuntime:
         db, inbox, store = self._conn()
         async with transaction(db):
             await self._sched().fire_due(now)  # wakes fired now are processed now
+        await self._expire_artifacts(now)
         async with transaction(db):
             recipients = await inbox.pending_recipients(now)
             records = [await store.get_decodable(a) for a in recipients]
@@ -958,7 +1071,8 @@ class AssistantRuntime:
         except Exception as exc:
             await self._fail_bare(address, batch, exc)
             return 0
-        outbox, published = ctx.outbox, ctx.views
+        outbox, published, shown = ctx.outbox, ctx.views, ctx.artifacts
+        changes: list[ArtifactChange] = []
         try:
             async with transaction(db):
                 for recipient in sorted({m.recipient for m in outbox}):
@@ -972,16 +1086,18 @@ class AssistantRuntime:
                     await self._sched().add_once(address, wake, ctx.now)
                 for view in published:
                     await self._view_store().put(address, view)
+                changes = await self._artifact_store().apply(address, shown, ctx.now)
                 for msg in batch:
                     await inbox.complete(msg.id)
-        except UnknownRecipient as exc:
+        except (UnknownRecipient, ArtifactConflict) as exc:
             await self._fail_bare(address, batch, exc)
             return 0
         except Exception as exc:
             if self._keeper is None:
                 raise
             raise self._logged_and_bare(f"commit for {address!r} failed", exc) from None
-        await self._emit_views(address, published)
+        await self._emit_views(address, published + [c.spec for c in changes if c.spec])
+        await self._emit_artifacts(changes)
         return len(batch)
 
     async def _new_context(
@@ -999,6 +1115,7 @@ class AssistantRuntime:
             ui_registry=self._ui_registry,
             base_context=base_context,
             stored_views=stored_views,
+            artifact_owner=self._artifact_owner,
         )
 
     async def _emit_views(self, address: str, published: list[ViewSpec]) -> None:

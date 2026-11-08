@@ -1,5 +1,6 @@
 """Durable long-lived assistants with an inbox and scheduler."""
 
+from orqest.assistants.artifacts import ArtifactConflict, ArtifactMeta, UnknownArtifact
 from orqest.assistants.context import CodeHandler, StateValidationError, WakeContext, merge_patch
 from orqest.assistants.contracts import Contract, ContractRegistry, ContractViolation
 from orqest.assistants.live_views import ViewSnapshot
@@ -11,6 +12,8 @@ from orqest.assistants.store import AssistantRecord
 from orqest.assistants.views import ViewValidationError
 
 __all__ = [
+    "ArtifactConflict",
+    "ArtifactMeta",
     "AssistantRecord",
     "AssistantRuntime",
     "AssistantSpec",
@@ -21,6 +24,7 @@ __all__ = [
     "ContractViolation",
     "Message",
     "StateValidationError",
+    "UnknownArtifact",
     "UnknownRecipient",
     "ViewSnapshot",
     "ViewValidationError",
