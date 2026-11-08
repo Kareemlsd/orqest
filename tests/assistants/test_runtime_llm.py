@@ -17,7 +17,7 @@ from orqest.assistants import (
     Wake,
 )
 from orqest.assistants._db import transaction
-from orqest.assistants.llm import render_wake_prompt
+from orqest.assistants.llm import HOW_TO_ACT, REPLY_NOTE, SEND_NOTE, render_wake_prompt
 from orqest.assistants.store import AssistantRecord, AssistantStore
 from orqest.autonomy.factory import AgentFactory
 from orqest.autonomy.spec import AgentSpec
@@ -148,7 +148,7 @@ async def test_llm_assistant_updates_state_and_sends_contract_message(tmp_path):
         [req] = await rt.inbox.list(recipient="planner")
         assert (req.sender, req.type, req.payload) == ("swimming", "time_request", {"count": 3})
         assert {r.tool_name: r.content for r in script.returns}["planner__time_request"] == (
-            f"queued: {req.id}"
+            f"queued: {req.id} {SEND_NOTE}"
         )
     entries = await memory.list_recent(memory_type="episodic")
     await memory.close()
@@ -229,7 +229,7 @@ async def test_reply_and_schedule_wake_tools(tmp_path):
             {"a": 1},
             mid,
         )
-        assert contents[0] == f"queued: {reply.id}"
+        assert contents[0] == f"queued: {reply.id} {REPLY_NOTE}"
         assert contents[1] == "ERROR: unknown message id"
         assert not contents[2].startswith("ERROR")
         assert all(c.startswith("ERROR:") for c in contents[3:6])
@@ -498,12 +498,7 @@ async def test_render_wake_prompt_sections_in_order():
             "can_reply": False,
         }
     ]
-    assert prompt.rstrip().endswith(
-        "Use update_state to change your state, the contract tools to send requests, "
-        "reply_to_message to answer a message, schedule_wake for reminders. "
-        "Use describe_blocks and publish_view to design or update your screen. "
-        "Then return your output."
-    )
+    assert prompt.rstrip().endswith(f"## How to act\n{HOW_TO_ACT}")
     assert "## Relevant memories" not in render_wake_prompt(
         record, [msg], [], T0, known_addresses=known
     )
@@ -544,7 +539,7 @@ async def test_reply_cannot_bypass_allowed_contracts(tmp_path):
         blocked, allowed = (r.content for r in script.returns)
         assert blocked.startswith("ERROR:") and "allowed_contracts" in blocked
         [reply] = await rt.inbox.list(recipient="planner")
-        assert allowed == f"queued: {reply.id}"
+        assert allowed == f"queued: {reply.id} {REPLY_NOTE}"
         assert (reply.type, reply.payload, reply.reply_to) == ("time_request", {"count": 1}, mid)
 
 

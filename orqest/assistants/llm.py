@@ -11,6 +11,7 @@ as ``"ERROR: ..."`` strings so the model can correct itself.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
@@ -32,8 +33,28 @@ HOW_TO_ACT = (
     "Use update_state to change your state, the contract tools to send requests, "
     "reply_to_message to answer a message, schedule_wake for reminders. "
     "Use describe_blocks and publish_view to design or update your screen. "
-    "Then return your output."
+    "Contract tools and reply_to_message only queue messages: they are delivered after "
+    "this wake ends, and any reply arrives as a new message in a later wake. Never send "
+    "the same request twice or call a tool again to check on it. Batch independent calls "
+    "in one response, then return your output to end this wake."
 )
+
+SEND_NOTE = "(delivered after this wake ends; a reply arrives in a later wake — do not resend)"
+"""Appended to a contract tool's ``queued: <id>`` result."""
+
+REPLY_NOTE = "(delivered after this wake ends)"
+"""Appended to ``reply_to_message``'s ``queued: <id>`` result."""
+
+DUPLICATE_NOTE = "this wake — a reply arrives in a later wake; return your output now"
+"""Follows ``already queued: <id>`` when a run repeats an identical send."""
+
+UNCHANGED = (
+    "unchanged: your state already has these values — do not repeat it; "
+    "return your output when done"
+)
+"""``update_state``'s result for a patch that changes nothing."""
+
+_MISSING = object()
 
 MAX_TOOL_NAME_CHARS = 64
 """Longest tool name model providers accept."""
@@ -266,21 +287,36 @@ def build_runtime_tools(
     ``(sender, message_type)`` pair the assistant is allowed. A sender with no
     registered contracts accepts any message type, so any reply is allowed.
     ``schedule_wake`` accepts at most :data:`MAX_WAKES_PER_RUN` calls per run.
+
+    Sends are asynchronous: a contract tool or ``reply_to_message`` returns
+    ``queued: <id> (...)`` and the message is delivered after the run
+    commits, so a reply can only arrive in a later wake. A repeat of an
+    identical send in the same run (same target, message type and canonical
+    JSON payload; for a reply, same message id) is not queued again and
+    returns ``already queued: <id> ...``. ``update_state`` returns the
+    top-level keys it changed (``updated: a, b``), or :data:`UNCHANGED`.
     """
     by_id = {m.id: m for m in messages}
     spec = record.spec
     allowed = {(r.address, r.message_type) for r in spec.allowed_contracts} if spec else set()
     wake_calls = 0
+    sent = _SentThisRun()
 
-    def update_state(patch: dict[str, Any]) -> str:
-        """Merge-patch your state (RFC 7386: null deletes a key); returns the new state."""
+    # update_state and the sending tools are async so they run on the event loop,
+    # one at a time (sync tools run in worker threads): no check-then-act races.
+    async def update_state(patch: dict[str, Any]) -> str:
+        """Merge-patch your state (RFC 7386: null deletes a key); returns the changed keys."""
+        before = ctx.state
         try:
-            return json.dumps(ctx.update_state(patch))
+            after = ctx.update_state(patch)
         except ValueError as exc:  # StateValidationError
             return _error(exc)
+        keys = dict.fromkeys([*patch, *before, *after])
+        changed = [k for k in keys if before.get(k, _MISSING) != after.get(k, _MISSING)]
+        return f"updated: {', '.join(changed)}" if changed else UNCHANGED
 
-    def reply_to_message(message_id: str, message_type: str, payload: dict[str, Any]) -> str:
-        """Reply to one of the new messages by its id; returns the queued message id."""
+    async def reply_to_message(message_id: str, message_type: str, payload: dict[str, Any]) -> str:
+        """Reply to one of the new messages by its id; delivered after this wake ends."""
         msg = by_id.get(message_id)
         if msg is None:
             return "ERROR: unknown message id"
@@ -291,10 +327,12 @@ def build_runtime_tools(
                 f"ERROR: replying {message_type!r} to {msg.sender!r} is not in your"
                 " allowed_contracts"
             )
-        try:
-            return f"queued: {ctx.reply(msg, message_type, payload)}"
-        except (ValueError, TypeError) as exc:  # ContractViolation, bad address/payload
-            return _error(exc)
+        return sent.queue(
+            ("reply", message_id, message_type),
+            payload,
+            lambda: ctx.reply(msg, message_type, payload),
+            REPLY_NOTE,
+        )
 
     async def schedule_wake(at_iso: str, reason: str) -> str:
         """Schedule a one-off wake at a future ISO-8601 time with a UTC offset."""
@@ -363,18 +401,53 @@ def build_runtime_tools(
             raise LookupError(
                 f"allowed contract {ref.address}/{ref.message_type} is not registered"
             )
-        tools.append(_contract_tool(ctx, contract, known_addresses))
+        tools.append(_contract_tool(ctx, contract, known_addresses, sent))
     return tools
 
 
-def _contract_tool(ctx: WakeContext, contract: Contract, known: frozenset[str]) -> Tool:
-    def send(**payload: Any) -> str:
-        if contract.address not in known:
-            return _unreachable(contract.address)
+class _SentThisRun:
+    """The run's queued messages by (kind, target, type, canonical payload): sends once each.
+
+    A model that does not wait for a reply tends to resend; an identical
+    second send returns the first id instead of queueing a duplicate.
+    """
+
+    def __init__(self) -> None:
+        self._ids: dict[tuple[str, ...], str] = {}
+
+    def queue(
+        self,
+        target: tuple[str, str, str],
+        payload: Any,
+        enqueue: Callable[[], str],
+        note: str,
+    ) -> str:
         try:
-            return f"queued: {ctx.send(contract.address, contract.message_type, payload)}"
+            key = (*target, json.dumps(payload, sort_keys=True, separators=(",", ":")))
+        except (ValueError, TypeError) as exc:  # not JSON: enqueue would reject it too
+            return _error(exc)
+        if (queued := self._ids.get(key)) is not None:
+            return f"already queued: {queued} {DUPLICATE_NOTE}"
+        try:
+            message_id = enqueue()
         except (ValueError, TypeError) as exc:  # ContractViolation, bad address/payload
             return _error(exc)
+        self._ids[key] = message_id
+        return f"queued: {message_id} {note}"
+
+
+def _contract_tool(
+    ctx: WakeContext, contract: Contract, known: frozenset[str], sent: _SentThisRun
+) -> Tool:
+    async def send(**payload: Any) -> str:
+        if contract.address not in known:
+            return _unreachable(contract.address)
+        return sent.queue(
+            ("send", contract.address, contract.message_type),
+            payload,
+            lambda: ctx.send(contract.address, contract.message_type, payload),
+            SEND_NOTE,
+        )
 
     return Tool.from_schema(
         send,
