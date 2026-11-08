@@ -961,6 +961,8 @@
       
         
       
+        
+      
     
     
     
@@ -1021,6 +1023,34 @@
     
   
     Runtime Agent Design
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../assistants/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Long-Lived Assistants
   
 
     
@@ -1712,6 +1742,45 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#view-specs-and-bindings" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        View specs and bindings
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="View specs and bindings">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#diffing-two-states" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Diffing two states
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#renderer-contract" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Renderer contract
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#event-type-conventions" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1845,6 +1914,8 @@
   
     
     
+      
+        
       
         
       
@@ -2086,6 +2157,34 @@
     
   
     Autonomy
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/assistants/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Assistants
   
 
     
@@ -2646,6 +2745,45 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#view-specs-and-bindings" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        View specs and bindings
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="View specs and bindings">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#diffing-two-states" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Diffing two states
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#renderer-contract" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Renderer contract
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#event-type-conventions" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2866,6 +3004,11 @@
 <li><code>FormComponent</code> — typed <code>FormField</code> + submit event handle</li>
 <li><code>TakeoverDialogComponent</code> — confirm / input / choice (the agent asks the user a question)</li>
 <li><code>LayoutComponent</code>, <code>TextComponent</code>, <code>MarkdownComponent</code>, <code>ImageComponent</code>, <code>BadgeComponent</code>, <code>ButtonComponent</code>, <code>InputComponent</code></li>
+<li><code>StatTileComponent</code> — one headline number with label, unit and optional trend</li>
+<li><code>ChecklistComponent</code> — items with a checked flag</li>
+<li><code>TimelineComponent</code> — dated events in order</li>
+<li><code>MapComponent</code> — markers, an optional center and a zoom level</li>
+<li><code>MediaComponent</code> — image, video or audio by URL (<code>https://</code> only)</li>
 </ul>
 <h3 id="layer-2-declarative-grammars">Layer 2 — Declarative grammars<a class="headerlink" href="#layer-2-declarative-grammars" title="Permanent link">&para;</a></h3>
 <p>When you need richer visualization than Layer 1 covers — pass a spec the frontend already knows how to render:</p>
@@ -2928,6 +3071,83 @@
 </span><span id="__span-0-44"><a id="__codelineno-0-44" name="__codelineno-0-44" href="#__codelineno-0-44"></a>
 </span><span id="__span-0-45"><a id="__codelineno-0-45" name="__codelineno-0-45" href="#__codelineno-0-45"></a><span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">main</span><span class="p">())</span>
 </span></code></pre></div>
+<h2 id="view-specs-and-bindings">View specs and bindings<a class="headerlink" href="#view-specs-and-bindings" title="Permanent link">&para;</a></h2>
+<p>A <code>ViewSpec</code> is a serializable <em>screen</em>: a named, versioned tree of <code>ViewNode</code>s whose leaves name a registered <code>component_type</code>. An assistant (or any code) publishes the spec once; the data flows in separately through bindings, so the screen updates without the spec being rewritten.</p>
+<ul>
+<li><strong>Nodes.</strong> <code>id</code> (unique within the view, same grammar as addresses), <code>component_type</code>, literal <code>data</code>, <code>bindings</code>, <code>hints</code> and, for <code>layout</code> nodes only, <code>children</code>. The root must be a <code>layout</code>. A layout's <code>data</code> must not contain <code>children</code>, and a layout must not bind <code>children</code>. <code>ViewNode</code>, <code>Hints</code> and <code>ViewSpec</code> reject unknown keys, so a typo such as <code>props</code> for <code>data</code> is an error rather than silently dropped. A view holds at most 200 nodes (<code>MAX_VIEW_NODES</code>) nested at most 16 deep (<code>MAX_VIEW_DEPTH</code>, root = 1).</li>
+<li><strong>Bindings.</strong> <code>bindings={"value": "state.done"}</code> fills the top-level data field <code>value</code> from the context passed to <code>resolve_view</code>. The key must be a field of the block's data model (a misspelt key is a structural problem). A path is dot-separated: dict keys, and integers to index lists (<code>state.plan.today.drills.0.label</code>). <code>resolve_path</code> raises <code>BindingError</code> on a miss.</li>
+<li><strong>Hints.</strong> <code>Hints(importance="primary" | "secondary" | "glanceable", size="compact" | "wide", group=None)</code>. They are copied to each component's <code>metadata["hints"]</code> (the owning view's name goes in <code>metadata["view"]</code>). Assistants do not set colours, fonts or spacing; the frontend decides how to present hints.</li>
+<li><strong>Placeholders.</strong> <code>resolve_view</code> never raises. A node whose type is unknown, whose binding does not resolve, or whose data is invalid or not strict JSON (a bound <code>NaN</code> or infinity) renders as a <code>text</code> component whose <code>content</code> is <code>"Unavailable"</code>, and the reason is appended to <code>ResolvedView.problems</code>. Resolved trees and blocks are therefore always strict JSON. A degraded non-root layout becomes a placeholder too (its subtree is not rendered). A degraded <em>root</em> stays a layout holding one placeholder child with the reserved id <code>root_unavailable</code>, so <code>ResolvedView.tree</code> is always a layout.</li>
+<li><strong>Validation.</strong> <code>validate_view</code> reports only <em>structural</em> problems (unknown <code>component_type</code>, a binding key that is not a data field, invalid literal data, invalid data after bindings that did resolve). A binding that does not resolve is not a problem there, because it may resolve later; it still shows up in <code>ResolvedView.problems</code>, renders as a placeholder, and is listed by <code>unresolved_bindings(spec, registry, context)</code> (useful as a publish-time warning). Non-strict-JSON data is not structural either: it comes from the context, not the spec.</li>
+<li><strong>Result.</strong> <code>ResolvedView</code> carries <code>tree</code> (nested, ready to render), <code>blocks</code> (a flat map of node id to <code>component_type</code>, <code>data</code> without <code>children</code>, and <code>metadata</code>) and <code>problems</code>. <code>fallback_view(name)</code> builds a minimal view that shows <code>state</code> in a JSON viewer.</li>
+</ul>
+<h3 id="diffing-two-states">Diffing two states<a class="headerlink" href="#diffing-two-states" title="Permanent link">&para;</a></h3>
+<p><code>diff_view(old, new)</code> returns the <code>UIDeltaEvent</code>s that turn one resolution into the next:</p>
+<ul>
+<li>one <code>replace</code> (<code>path=&lt;key&gt;</code>) per changed or added top-level <code>data</code> key, and one <code>remove</code> per dropped key, ordered by block id then key. Values inside a field are not diffed: a changed list is sent whole.</li>
+<li><code>None</code> when a <strong>full re-init</strong> is required: the view name or version changed, the set of block ids changed, or any block changed <code>component_type</code> (for example a placeholder that became a real block). Send the whole tree again in that case.</li>
+<li><code>[]</code> when nothing changed. Metadata (hints) is not diffed.</li>
+</ul>
+<p><code>apply_deltas(blocks, deltas)</code> is the reference applier for exactly these ops; it returns a new block map. It raises <code>ValueError</code> for an unknown op, an unknown <code>component_id</code> or a <code>component_type</code> that differs from the block's. <code>diff_view</code> assumes both resolutions come from the same spec: it ignores child order and hints, so re-init whenever the spec changes.</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">orqest.ui</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
+</span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>    <span class="n">ViewNode</span><span class="p">,</span>
+</span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>    <span class="n">ViewSpec</span><span class="p">,</span>
+</span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a>    <span class="n">apply_deltas</span><span class="p">,</span>
+</span><span id="__span-1-5"><a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a>    <span class="n">default_registry</span><span class="p">,</span>
+</span><span id="__span-1-6"><a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a>    <span class="n">diff_view</span><span class="p">,</span>
+</span><span id="__span-1-7"><a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a>    <span class="n">resolve_view</span><span class="p">,</span>
+</span><span id="__span-1-8"><a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a><span class="p">)</span>
+</span><span id="__span-1-9"><a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a>
+</span><span id="__span-1-10"><a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a><span class="n">registry</span> <span class="o">=</span> <span class="n">default_registry</span><span class="p">()</span>
+</span><span id="__span-1-11"><a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a><span class="n">view</span> <span class="o">=</span> <span class="n">ViewSpec</span><span class="p">(</span>
+</span><span id="__span-1-12"><a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a>    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;today&quot;</span><span class="p">,</span>
+</span><span id="__span-1-13"><a id="__codelineno-1-13" name="__codelineno-1-13" href="#__codelineno-1-13"></a>    <span class="n">root</span><span class="o">=</span><span class="n">ViewNode</span><span class="p">(</span>
+</span><span id="__span-1-14"><a id="__codelineno-1-14" name="__codelineno-1-14" href="#__codelineno-1-14"></a>        <span class="nb">id</span><span class="o">=</span><span class="s2">&quot;root&quot;</span><span class="p">,</span>
+</span><span id="__span-1-15"><a id="__codelineno-1-15" name="__codelineno-1-15" href="#__codelineno-1-15"></a>        <span class="n">component_type</span><span class="o">=</span><span class="s2">&quot;layout&quot;</span><span class="p">,</span>
+</span><span id="__span-1-16"><a id="__codelineno-1-16" name="__codelineno-1-16" href="#__codelineno-1-16"></a>        <span class="n">children</span><span class="o">=</span><span class="p">[</span>
+</span><span id="__span-1-17"><a id="__codelineno-1-17" name="__codelineno-1-17" href="#__codelineno-1-17"></a>            <span class="n">ViewNode</span><span class="p">(</span>
+</span><span id="__span-1-18"><a id="__codelineno-1-18" name="__codelineno-1-18" href="#__codelineno-1-18"></a>                <span class="nb">id</span><span class="o">=</span><span class="s2">&quot;done&quot;</span><span class="p">,</span>
+</span><span id="__span-1-19"><a id="__codelineno-1-19" name="__codelineno-1-19" href="#__codelineno-1-19"></a>                <span class="n">component_type</span><span class="o">=</span><span class="s2">&quot;stat_tile&quot;</span><span class="p">,</span>
+</span><span id="__span-1-20"><a id="__codelineno-1-20" name="__codelineno-1-20" href="#__codelineno-1-20"></a>                <span class="n">data</span><span class="o">=</span><span class="p">{</span><span class="s2">&quot;label&quot;</span><span class="p">:</span> <span class="s2">&quot;Drills done&quot;</span><span class="p">},</span>
+</span><span id="__span-1-21"><a id="__codelineno-1-21" name="__codelineno-1-21" href="#__codelineno-1-21"></a>                <span class="n">bindings</span><span class="o">=</span><span class="p">{</span><span class="s2">&quot;value&quot;</span><span class="p">:</span> <span class="s2">&quot;state.done&quot;</span><span class="p">},</span>
+</span><span id="__span-1-22"><a id="__codelineno-1-22" name="__codelineno-1-22" href="#__codelineno-1-22"></a>            <span class="p">),</span>
+</span><span id="__span-1-23"><a id="__codelineno-1-23" name="__codelineno-1-23" href="#__codelineno-1-23"></a>            <span class="n">ViewNode</span><span class="p">(</span>
+</span><span id="__span-1-24"><a id="__codelineno-1-24" name="__codelineno-1-24" href="#__codelineno-1-24"></a>                <span class="nb">id</span><span class="o">=</span><span class="s2">&quot;missing&quot;</span><span class="p">,</span>
+</span><span id="__span-1-25"><a id="__codelineno-1-25" name="__codelineno-1-25" href="#__codelineno-1-25"></a>                <span class="n">component_type</span><span class="o">=</span><span class="s2">&quot;stat_tile&quot;</span><span class="p">,</span>
+</span><span id="__span-1-26"><a id="__codelineno-1-26" name="__codelineno-1-26" href="#__codelineno-1-26"></a>                <span class="n">data</span><span class="o">=</span><span class="p">{</span><span class="s2">&quot;label&quot;</span><span class="p">:</span> <span class="s2">&quot;Streak&quot;</span><span class="p">},</span>
+</span><span id="__span-1-27"><a id="__codelineno-1-27" name="__codelineno-1-27" href="#__codelineno-1-27"></a>                <span class="n">bindings</span><span class="o">=</span><span class="p">{</span><span class="s2">&quot;value&quot;</span><span class="p">:</span> <span class="s2">&quot;state.streak&quot;</span><span class="p">},</span>
+</span><span id="__span-1-28"><a id="__codelineno-1-28" name="__codelineno-1-28" href="#__codelineno-1-28"></a>            <span class="p">),</span>
+</span><span id="__span-1-29"><a id="__codelineno-1-29" name="__codelineno-1-29" href="#__codelineno-1-29"></a>        <span class="p">],</span>
+</span><span id="__span-1-30"><a id="__codelineno-1-30" name="__codelineno-1-30" href="#__codelineno-1-30"></a>    <span class="p">),</span>
+</span><span id="__span-1-31"><a id="__codelineno-1-31" name="__codelineno-1-31" href="#__codelineno-1-31"></a><span class="p">)</span>
+</span><span id="__span-1-32"><a id="__codelineno-1-32" name="__codelineno-1-32" href="#__codelineno-1-32"></a>
+</span><span id="__span-1-33"><a id="__codelineno-1-33" name="__codelineno-1-33" href="#__codelineno-1-33"></a><span class="n">before</span> <span class="o">=</span> <span class="n">resolve_view</span><span class="p">(</span><span class="n">view</span><span class="p">,</span> <span class="n">registry</span><span class="p">,</span> <span class="p">{</span><span class="s2">&quot;state&quot;</span><span class="p">:</span> <span class="p">{</span><span class="s2">&quot;done&quot;</span><span class="p">:</span> <span class="mi">2</span><span class="p">}})</span>
+</span><span id="__span-1-34"><a id="__codelineno-1-34" name="__codelineno-1-34" href="#__codelineno-1-34"></a><span class="n">after</span> <span class="o">=</span> <span class="n">resolve_view</span><span class="p">(</span><span class="n">view</span><span class="p">,</span> <span class="n">registry</span><span class="p">,</span> <span class="p">{</span><span class="s2">&quot;state&quot;</span><span class="p">:</span> <span class="p">{</span><span class="s2">&quot;done&quot;</span><span class="p">:</span> <span class="mi">3</span><span class="p">}})</span>
+</span><span id="__span-1-35"><a id="__codelineno-1-35" name="__codelineno-1-35" href="#__codelineno-1-35"></a>
+</span><span id="__span-1-36"><a id="__codelineno-1-36" name="__codelineno-1-36" href="#__codelineno-1-36"></a><span class="k">assert</span> <span class="n">before</span><span class="o">.</span><span class="n">blocks</span><span class="p">[</span><span class="s2">&quot;done&quot;</span><span class="p">][</span><span class="s2">&quot;data&quot;</span><span class="p">][</span><span class="s2">&quot;value&quot;</span><span class="p">]</span> <span class="o">==</span> <span class="mi">2</span>
+</span><span id="__span-1-37"><a id="__codelineno-1-37" name="__codelineno-1-37" href="#__codelineno-1-37"></a><span class="k">assert</span> <span class="n">before</span><span class="o">.</span><span class="n">blocks</span><span class="p">[</span><span class="s2">&quot;missing&quot;</span><span class="p">][</span><span class="s2">&quot;data&quot;</span><span class="p">][</span><span class="s2">&quot;content&quot;</span><span class="p">]</span> <span class="o">==</span> <span class="s2">&quot;Unavailable&quot;</span>
+</span><span id="__span-1-38"><a id="__codelineno-1-38" name="__codelineno-1-38" href="#__codelineno-1-38"></a><span class="k">assert</span> <span class="n">before</span><span class="o">.</span><span class="n">problems</span> <span class="o">==</span> <span class="p">[</span><span class="s2">&quot;binding &#39;state.streak&#39; did not resolve at node &#39;missing&#39;&quot;</span><span class="p">]</span>
+</span><span id="__span-1-39"><a id="__codelineno-1-39" name="__codelineno-1-39" href="#__codelineno-1-39"></a>
+</span><span id="__span-1-40"><a id="__codelineno-1-40" name="__codelineno-1-40" href="#__codelineno-1-40"></a><span class="n">deltas</span> <span class="o">=</span> <span class="n">diff_view</span><span class="p">(</span><span class="n">before</span><span class="p">,</span> <span class="n">after</span><span class="p">)</span>
+</span><span id="__span-1-41"><a id="__codelineno-1-41" name="__codelineno-1-41" href="#__codelineno-1-41"></a><span class="k">assert</span> <span class="p">[(</span><span class="n">d</span><span class="o">.</span><span class="n">component_id</span><span class="p">,</span> <span class="n">d</span><span class="o">.</span><span class="n">op</span><span class="p">,</span> <span class="n">d</span><span class="o">.</span><span class="n">path</span><span class="p">,</span> <span class="n">d</span><span class="o">.</span><span class="n">value</span><span class="p">)</span> <span class="k">for</span> <span class="n">d</span> <span class="ow">in</span> <span class="n">deltas</span><span class="p">]</span> <span class="o">==</span> <span class="p">[</span>
+</span><span id="__span-1-42"><a id="__codelineno-1-42" name="__codelineno-1-42" href="#__codelineno-1-42"></a>    <span class="p">(</span><span class="s2">&quot;done&quot;</span><span class="p">,</span> <span class="s2">&quot;replace&quot;</span><span class="p">,</span> <span class="s2">&quot;value&quot;</span><span class="p">,</span> <span class="mi">3</span><span class="p">)</span>
+</span><span id="__span-1-43"><a id="__codelineno-1-43" name="__codelineno-1-43" href="#__codelineno-1-43"></a><span class="p">]</span>
+</span><span id="__span-1-44"><a id="__codelineno-1-44" name="__codelineno-1-44" href="#__codelineno-1-44"></a><span class="k">assert</span> <span class="n">apply_deltas</span><span class="p">(</span><span class="n">before</span><span class="o">.</span><span class="n">blocks</span><span class="p">,</span> <span class="n">deltas</span><span class="p">)</span> <span class="o">==</span> <span class="n">after</span><span class="o">.</span><span class="n">blocks</span>
+</span></code></pre></div>
+<p>Views are events too: <code>ui.view.init</code> carries the full tree, <code>ui.view.delta</code> carries the deltas, and <code>ui.view.escape_hatch</code> flags a <code>sandboxed_html</code> node. When the views belong to a long-lived assistant, the runtime emits them for you; see <a href="../assistants/#screens">Long-Lived Assistants</a>.</p>
+<h3 id="renderer-contract">Renderer contract<a class="headerlink" href="#renderer-contract" title="Permanent link">&para;</a></h3>
+<p>What a frontend can rely on when it renders views from the event stream (as emitted by <code>orqest.assistants</code>):</p>
+<ul>
+<li><strong>Event shapes.</strong> <code>ui.view.init</code>: <code>{"address", "view", "version", "seq", "tree"}</code>, where <code>tree</code> is <code>ResolvedView.tree</code> (a <code>layout</code> component whose <code>data.children</code> nests the rest). <code>ui.view.delta</code>: <code>{"address", "view", "version", "seq", "deltas"}</code>, where <code>deltas</code> is a list of <code>UIDeltaEvent</code> dicts with <code>op</code> <code>"replace"</code> (<code>path</code> = a top-level data key, <code>value</code> = its new value) or <code>"remove"</code> (<code>path</code> = the key to drop). <code>ui.view.remove</code>: <code>{"address", "view", "seq"}</code>, sent when a view no longer exists (for example after a rollback): drop that view and its last <code>seq</code>. <code>ui.view.escape_hatch</code>: <code>{"address", "view", "node_id"}</code>.</li>
+<li><strong>Ordering with <code>seq</code>.</strong> <code>seq</code> counts events per <code>(address, view)</code>, grows by one per event and never goes back within a process. Seq restarts with the server process — reset your last seq on reconnect. An init starts a new base. Keep the last <code>seq</code> applied per view: drop an event whose <code>seq</code> is not larger (you already have it), let an init replace the tree, and apply a delta only when its <code>seq</code> is exactly last + 1. Any other delta (a gap) means you missed something: refetch the snapshot.</li>
+<li><strong>Reconnect: reconcile the view set.</strong> On every (re)connect, call <code>AssistantRuntime.list_views(address)</code> and drop any view you hold that it does not list, then snapshot the listed ones as below. <code>ui.view.remove</code> is only sent for views the current server process has emitted, so a view that disappeared before a restart, or while you were disconnected, sends no remove event.</li>
+<li><strong>Retire.</strong> On <code>assistant.lifecycle</code> with <code>data["action"] == "retire"</code> (the address is the event's <code>agent_name</code>), drop all of that assistant's views: a retired assistant gets no <code>ui.view.remove</code> events.</li>
+<li><strong>Subscribe, then snapshot.</strong> Subscribe to the stream first, then fetch the snapshot (<code>AssistantRuntime.render_view(address, name)</code> returns a <code>ViewSnapshot</code> with <code>resolved</code> and <code>seq</code>), then process buffered and new events with the rule above. A snapshot with <code>seq</code> 0 was never emitted; the next event for that view is an init. A snapshot may predate an event already delivered to you — keep that event and re-apply it by the seq rule.</li>
+<li><strong>Applying deltas.</strong> A delta targets the tree node whose <code>component_id</code> matches and replaces or removes one key of its <code>data</code>. It never touches a layout's <code>children</code>: structure changes always arrive as an init. A delta whose <code>component_id</code> is unknown, or whose <code>component_type</code> differs from that node's, means you are out of sync: refetch the snapshot (<code>apply_deltas</code> raising is the reference form of this signal).</li>
+<li><strong>Layout.</strong> Honour a layout's <code>direction</code> and <code>grid_columns</code> as intent. Ignore <code>gap</code> and <code>align</code>: the renderer owns spacing. Hints (<code>metadata["hints"]</code>) are presentation intent too.</li>
+<li><strong><code>version</code>.</strong> Informational (the spec's version); ordering comes from <code>seq</code>.</li>
+<li><strong>JSON.</strong> Trees and deltas are strict JSON (no <code>NaN</code> or infinity), so any standard parser reads them.</li>
+</ul>
 <h2 id="event-type-conventions">Event-type conventions<a class="headerlink" href="#event-type-conventions" title="Permanent link">&para;</a></h2>
 <p>The emitter maps to SSE event types via dedicated helpers. The frontend resolves a renderer by parsing the event type.</p>
 <table>
@@ -2959,94 +3179,94 @@
 <p>For <code>ChartComponent</code>: <code>ui.chart.init</code>, <code>ui.chart.delta</code>, <code>ui.chart.remove</code>.</p>
 <h2 id="componentregistry-per-workbench-no-module-singleton">ComponentRegistry — per-Workbench, no module singleton<a class="headerlink" href="#componentregistry-per-workbench-no-module-singleton" title="Permanent link">&para;</a></h2>
 <p>Each <code>Workbench</code> carries its own registry. This avoids the rigidity of module-level state and lets two consumers in the same process register different component sets.</p>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">orqest.ui</span><span class="w"> </span><span class="kn">import</span> <span class="n">ComponentRegistry</span><span class="p">,</span> <span class="n">default_registry</span><span class="p">,</span> <span class="n">UIComponentSpec</span>
-</span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">pydantic</span><span class="w"> </span><span class="kn">import</span> <span class="n">BaseModel</span>
-</span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Literal</span>
-</span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a>
-</span><span id="__span-1-5"><a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a>
-</span><span id="__span-1-6"><a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a><span class="c1"># Define a custom component for your domain</span>
-</span><span id="__span-1-7"><a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a><span class="k">class</span><span class="w"> </span><span class="nc">MoleculeViewerData</span><span class="p">(</span><span class="n">BaseModel</span><span class="p">):</span>
-</span><span id="__span-1-8"><a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a>    <span class="n">smiles</span><span class="p">:</span> <span class="nb">str</span>
-</span><span id="__span-1-9"><a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a>    <span class="n">color_by</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">&quot;element&quot;</span><span class="p">,</span> <span class="s2">&quot;charge&quot;</span><span class="p">]</span> <span class="o">=</span> <span class="s2">&quot;element&quot;</span>
-</span><span id="__span-1-10"><a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a>
-</span><span id="__span-1-11"><a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a>
-</span><span id="__span-1-12"><a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a><span class="k">class</span><span class="w"> </span><span class="nc">MoleculeViewerComponent</span><span class="p">(</span><span class="n">UIComponentSpec</span><span class="p">[</span><span class="n">MoleculeViewerData</span><span class="p">]):</span>
-</span><span id="__span-1-13"><a id="__codelineno-1-13" name="__codelineno-1-13" href="#__codelineno-1-13"></a>    <span class="n">component_type</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">&quot;molecule_viewer&quot;</span><span class="p">]</span> <span class="o">=</span> <span class="s2">&quot;molecule_viewer&quot;</span>
-</span><span id="__span-1-14"><a id="__codelineno-1-14" name="__codelineno-1-14" href="#__codelineno-1-14"></a>    <span class="n">data</span><span class="p">:</span> <span class="n">MoleculeViewerData</span>
-</span><span id="__span-1-15"><a id="__codelineno-1-15" name="__codelineno-1-15" href="#__codelineno-1-15"></a>
-</span><span id="__span-1-16"><a id="__codelineno-1-16" name="__codelineno-1-16" href="#__codelineno-1-16"></a>
-</span><span id="__span-1-17"><a id="__codelineno-1-17" name="__codelineno-1-17" href="#__codelineno-1-17"></a><span class="c1"># Build a registry that includes both first-party and your custom one</span>
-</span><span id="__span-1-18"><a id="__codelineno-1-18" name="__codelineno-1-18" href="#__codelineno-1-18"></a><span class="n">registry</span> <span class="o">=</span> <span class="n">default_registry</span><span class="p">()</span>  <span class="c1"># PlanComponent, ChartComponent, etc.</span>
-</span><span id="__span-1-19"><a id="__codelineno-1-19" name="__codelineno-1-19" href="#__codelineno-1-19"></a><span class="n">registry</span><span class="o">.</span><span class="n">register</span><span class="p">(</span><span class="n">MoleculeViewerComponent</span><span class="p">)</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">orqest.ui</span><span class="w"> </span><span class="kn">import</span> <span class="n">ComponentRegistry</span><span class="p">,</span> <span class="n">default_registry</span><span class="p">,</span> <span class="n">UIComponentSpec</span>
+</span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">pydantic</span><span class="w"> </span><span class="kn">import</span> <span class="n">BaseModel</span>
+</span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Literal</span>
+</span><span id="__span-2-4"><a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a>
+</span><span id="__span-2-5"><a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a>
+</span><span id="__span-2-6"><a id="__codelineno-2-6" name="__codelineno-2-6" href="#__codelineno-2-6"></a><span class="c1"># Define a custom component for your domain</span>
+</span><span id="__span-2-7"><a id="__codelineno-2-7" name="__codelineno-2-7" href="#__codelineno-2-7"></a><span class="k">class</span><span class="w"> </span><span class="nc">MoleculeViewerData</span><span class="p">(</span><span class="n">BaseModel</span><span class="p">):</span>
+</span><span id="__span-2-8"><a id="__codelineno-2-8" name="__codelineno-2-8" href="#__codelineno-2-8"></a>    <span class="n">smiles</span><span class="p">:</span> <span class="nb">str</span>
+</span><span id="__span-2-9"><a id="__codelineno-2-9" name="__codelineno-2-9" href="#__codelineno-2-9"></a>    <span class="n">color_by</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">&quot;element&quot;</span><span class="p">,</span> <span class="s2">&quot;charge&quot;</span><span class="p">]</span> <span class="o">=</span> <span class="s2">&quot;element&quot;</span>
+</span><span id="__span-2-10"><a id="__codelineno-2-10" name="__codelineno-2-10" href="#__codelineno-2-10"></a>
+</span><span id="__span-2-11"><a id="__codelineno-2-11" name="__codelineno-2-11" href="#__codelineno-2-11"></a>
+</span><span id="__span-2-12"><a id="__codelineno-2-12" name="__codelineno-2-12" href="#__codelineno-2-12"></a><span class="k">class</span><span class="w"> </span><span class="nc">MoleculeViewerComponent</span><span class="p">(</span><span class="n">UIComponentSpec</span><span class="p">[</span><span class="n">MoleculeViewerData</span><span class="p">]):</span>
+</span><span id="__span-2-13"><a id="__codelineno-2-13" name="__codelineno-2-13" href="#__codelineno-2-13"></a>    <span class="n">component_type</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">&quot;molecule_viewer&quot;</span><span class="p">]</span> <span class="o">=</span> <span class="s2">&quot;molecule_viewer&quot;</span>
+</span><span id="__span-2-14"><a id="__codelineno-2-14" name="__codelineno-2-14" href="#__codelineno-2-14"></a>    <span class="n">data</span><span class="p">:</span> <span class="n">MoleculeViewerData</span>
+</span><span id="__span-2-15"><a id="__codelineno-2-15" name="__codelineno-2-15" href="#__codelineno-2-15"></a>
+</span><span id="__span-2-16"><a id="__codelineno-2-16" name="__codelineno-2-16" href="#__codelineno-2-16"></a>
+</span><span id="__span-2-17"><a id="__codelineno-2-17" name="__codelineno-2-17" href="#__codelineno-2-17"></a><span class="c1"># Build a registry that includes both first-party and your custom one</span>
+</span><span id="__span-2-18"><a id="__codelineno-2-18" name="__codelineno-2-18" href="#__codelineno-2-18"></a><span class="n">registry</span> <span class="o">=</span> <span class="n">default_registry</span><span class="p">()</span>  <span class="c1"># PlanComponent, ChartComponent, etc.</span>
+</span><span id="__span-2-19"><a id="__codelineno-2-19" name="__codelineno-2-19" href="#__codelineno-2-19"></a><span class="n">registry</span><span class="o">.</span><span class="n">register</span><span class="p">(</span><span class="n">MoleculeViewerComponent</span><span class="p">)</span>
 </span></code></pre></div>
 <p><code>Workbench(ui_registry=registry, auto_register_first_party_ui=True)</code> injects it.</p>
 <h2 id="executionplan-dual-emission">ExecutionPlan dual emission<a class="headerlink" href="#executionplan-dual-emission" title="Permanent link">&para;</a></h2>
 <p><code>ExecutionPlan</code> opt-in flag-gates dual emission of legacy <code>plan.*</code> events alongside typed <code>ui.plan.*</code> events. Default off — existing emission-count assertions stay byte-identical.</p>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">orqest.plan</span><span class="w"> </span><span class="kn">import</span> <span class="n">ExecutionPlan</span>
-</span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>
-</span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="n">plan</span> <span class="o">=</span> <span class="n">ExecutionPlan</span><span class="p">(</span><span class="o">...</span><span class="p">)</span>
-</span><span id="__span-2-4"><a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a><span class="n">plan</span><span class="o">.</span><span class="n">enable_ui_events</span><span class="p">(</span><span class="n">component_id</span><span class="o">=</span><span class="s2">&quot;plan&quot;</span><span class="p">)</span>  <span class="c1"># opt-in dual emission</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">orqest.plan</span><span class="w"> </span><span class="kn">import</span> <span class="n">ExecutionPlan</span>
+</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>
+</span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a><span class="n">plan</span> <span class="o">=</span> <span class="n">ExecutionPlan</span><span class="p">(</span><span class="o">...</span><span class="p">)</span>
+</span><span id="__span-3-4"><a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a><span class="n">plan</span><span class="o">.</span><span class="n">enable_ui_events</span><span class="p">(</span><span class="n">component_id</span><span class="o">=</span><span class="s2">&quot;plan&quot;</span><span class="p">)</span>  <span class="c1"># opt-in dual emission</span>
 </span></code></pre></div>
 <h2 id="sse-sidecar-flushing-to-the-frontend">SSE sidecar — flushing to the frontend<a class="headerlink" href="#sse-sidecar-flushing-to-the-frontend" title="Permanent link">&para;</a></h2>
 <p><code>sse_sidecar(bus, ...)</code> is an async iterator yielding SSE-formatted strings. Plug into FastAPI / Starlette / aiohttp / etc. The frontend subscribes and resolves renderers by event type.</p>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">fastapi</span><span class="w"> </span><span class="kn">import</span> <span class="n">FastAPI</span>
-</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">sse_starlette</span><span class="w"> </span><span class="kn">import</span> <span class="n">EventSourceResponse</span>
-</span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">orqest.observability</span><span class="w"> </span><span class="kn">import</span> <span class="n">sse_sidecar</span>
-</span><span id="__span-3-4"><a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a>
-</span><span id="__span-3-5"><a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a><span class="n">app</span> <span class="o">=</span> <span class="n">FastAPI</span><span class="p">()</span>
-</span><span id="__span-3-6"><a id="__codelineno-3-6" name="__codelineno-3-6" href="#__codelineno-3-6"></a>
-</span><span id="__span-3-7"><a id="__codelineno-3-7" name="__codelineno-3-7" href="#__codelineno-3-7"></a>
-</span><span id="__span-3-8"><a id="__codelineno-3-8" name="__codelineno-3-8" href="#__codelineno-3-8"></a><span class="nd">@app</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">&quot;/sessions/</span><span class="si">{session_id}</span><span class="s2">/events&quot;</span><span class="p">)</span>
-</span><span id="__span-3-9"><a id="__codelineno-3-9" name="__codelineno-3-9" href="#__codelineno-3-9"></a><span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">events</span><span class="p">(</span><span class="n">session_id</span><span class="p">:</span> <span class="nb">str</span><span class="p">):</span>
-</span><span id="__span-3-10"><a id="__codelineno-3-10" name="__codelineno-3-10" href="#__codelineno-3-10"></a>    <span class="n">bus</span> <span class="o">=</span> <span class="n">get_bus_for</span><span class="p">(</span><span class="n">session_id</span><span class="p">)</span>
-</span><span id="__span-3-11"><a id="__codelineno-3-11" name="__codelineno-3-11" href="#__codelineno-3-11"></a>    <span class="k">return</span> <span class="n">EventSourceResponse</span><span class="p">(</span><span class="n">sse_sidecar</span><span class="p">(</span><span class="n">bus</span><span class="p">,</span> <span class="n">replay</span><span class="o">=</span><span class="p">(),</span> <span class="n">heartbeat_s</span><span class="o">=</span><span class="mf">15.0</span><span class="p">))</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">fastapi</span><span class="w"> </span><span class="kn">import</span> <span class="n">FastAPI</span>
+</span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">sse_starlette</span><span class="w"> </span><span class="kn">import</span> <span class="n">EventSourceResponse</span>
+</span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">orqest.observability</span><span class="w"> </span><span class="kn">import</span> <span class="n">sse_sidecar</span>
+</span><span id="__span-4-4"><a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a>
+</span><span id="__span-4-5"><a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a><span class="n">app</span> <span class="o">=</span> <span class="n">FastAPI</span><span class="p">()</span>
+</span><span id="__span-4-6"><a id="__codelineno-4-6" name="__codelineno-4-6" href="#__codelineno-4-6"></a>
+</span><span id="__span-4-7"><a id="__codelineno-4-7" name="__codelineno-4-7" href="#__codelineno-4-7"></a>
+</span><span id="__span-4-8"><a id="__codelineno-4-8" name="__codelineno-4-8" href="#__codelineno-4-8"></a><span class="nd">@app</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">&quot;/sessions/</span><span class="si">{session_id}</span><span class="s2">/events&quot;</span><span class="p">)</span>
+</span><span id="__span-4-9"><a id="__codelineno-4-9" name="__codelineno-4-9" href="#__codelineno-4-9"></a><span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">events</span><span class="p">(</span><span class="n">session_id</span><span class="p">:</span> <span class="nb">str</span><span class="p">):</span>
+</span><span id="__span-4-10"><a id="__codelineno-4-10" name="__codelineno-4-10" href="#__codelineno-4-10"></a>    <span class="n">bus</span> <span class="o">=</span> <span class="n">get_bus_for</span><span class="p">(</span><span class="n">session_id</span><span class="p">)</span>
+</span><span id="__span-4-11"><a id="__codelineno-4-11" name="__codelineno-4-11" href="#__codelineno-4-11"></a>    <span class="k">return</span> <span class="n">EventSourceResponse</span><span class="p">(</span><span class="n">sse_sidecar</span><span class="p">(</span><span class="n">bus</span><span class="p">,</span> <span class="n">replay</span><span class="o">=</span><span class="p">(),</span> <span class="n">heartbeat_s</span><span class="o">=</span><span class="mf">15.0</span><span class="p">))</span>
 </span></code></pre></div>
 <h2 id="custom-component-example-end-to-end">Custom component example — end to end<a class="headerlink" href="#custom-component-example-end-to-end" title="Permanent link">&para;</a></h2>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
-</span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Literal</span>
-</span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">pydantic</span><span class="w"> </span><span class="kn">import</span> <span class="n">BaseModel</span>
-</span><span id="__span-4-4"><a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a><span class="kn">from</span><span class="w"> </span><span class="nn">orqest.observability</span><span class="w"> </span><span class="kn">import</span> <span class="n">EventBus</span>
-</span><span id="__span-4-5"><a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a><span class="kn">from</span><span class="w"> </span><span class="nn">orqest.ui</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
-</span><span id="__span-4-6"><a id="__codelineno-4-6" name="__codelineno-4-6" href="#__codelineno-4-6"></a>    <span class="n">ComponentRegistry</span><span class="p">,</span>
-</span><span id="__span-4-7"><a id="__codelineno-4-7" name="__codelineno-4-7" href="#__codelineno-4-7"></a>    <span class="n">UIComponentSpec</span><span class="p">,</span>
-</span><span id="__span-4-8"><a id="__codelineno-4-8" name="__codelineno-4-8" href="#__codelineno-4-8"></a>    <span class="n">UIEmitter</span><span class="p">,</span>
-</span><span id="__span-4-9"><a id="__codelineno-4-9" name="__codelineno-4-9" href="#__codelineno-4-9"></a>    <span class="n">default_registry</span><span class="p">,</span>
-</span><span id="__span-4-10"><a id="__codelineno-4-10" name="__codelineno-4-10" href="#__codelineno-4-10"></a><span class="p">)</span>
-</span><span id="__span-4-11"><a id="__codelineno-4-11" name="__codelineno-4-11" href="#__codelineno-4-11"></a>
-</span><span id="__span-4-12"><a id="__codelineno-4-12" name="__codelineno-4-12" href="#__codelineno-4-12"></a>
-</span><span id="__span-4-13"><a id="__codelineno-4-13" name="__codelineno-4-13" href="#__codelineno-4-13"></a><span class="k">class</span><span class="w"> </span><span class="nc">RiskHeatmapData</span><span class="p">(</span><span class="n">BaseModel</span><span class="p">):</span>
-</span><span id="__span-4-14"><a id="__codelineno-4-14" name="__codelineno-4-14" href="#__codelineno-4-14"></a>    <span class="n">rows</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span>
-</span><span id="__span-4-15"><a id="__codelineno-4-15" name="__codelineno-4-15" href="#__codelineno-4-15"></a>    <span class="n">cols</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span>
-</span><span id="__span-4-16"><a id="__codelineno-4-16" name="__codelineno-4-16" href="#__codelineno-4-16"></a>    <span class="n">cells</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">list</span><span class="p">[</span><span class="nb">float</span><span class="p">]]</span>  <span class="c1"># 0 (low) → 1 (high)</span>
-</span><span id="__span-4-17"><a id="__codelineno-4-17" name="__codelineno-4-17" href="#__codelineno-4-17"></a>
-</span><span id="__span-4-18"><a id="__codelineno-4-18" name="__codelineno-4-18" href="#__codelineno-4-18"></a>
-</span><span id="__span-4-19"><a id="__codelineno-4-19" name="__codelineno-4-19" href="#__codelineno-4-19"></a><span class="k">class</span><span class="w"> </span><span class="nc">RiskHeatmapComponent</span><span class="p">(</span><span class="n">UIComponentSpec</span><span class="p">[</span><span class="n">RiskHeatmapData</span><span class="p">]):</span>
-</span><span id="__span-4-20"><a id="__codelineno-4-20" name="__codelineno-4-20" href="#__codelineno-4-20"></a>    <span class="n">component_type</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">&quot;risk_heatmap&quot;</span><span class="p">]</span> <span class="o">=</span> <span class="s2">&quot;risk_heatmap&quot;</span>
-</span><span id="__span-4-21"><a id="__codelineno-4-21" name="__codelineno-4-21" href="#__codelineno-4-21"></a>    <span class="n">data</span><span class="p">:</span> <span class="n">RiskHeatmapData</span>
-</span><span id="__span-4-22"><a id="__codelineno-4-22" name="__codelineno-4-22" href="#__codelineno-4-22"></a>
-</span><span id="__span-4-23"><a id="__codelineno-4-23" name="__codelineno-4-23" href="#__codelineno-4-23"></a>
-</span><span id="__span-4-24"><a id="__codelineno-4-24" name="__codelineno-4-24" href="#__codelineno-4-24"></a><span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">main</span><span class="p">():</span>
-</span><span id="__span-4-25"><a id="__codelineno-4-25" name="__codelineno-4-25" href="#__codelineno-4-25"></a>    <span class="n">registry</span> <span class="o">=</span> <span class="n">default_registry</span><span class="p">()</span>
-</span><span id="__span-4-26"><a id="__codelineno-4-26" name="__codelineno-4-26" href="#__codelineno-4-26"></a>    <span class="n">registry</span><span class="o">.</span><span class="n">register</span><span class="p">(</span><span class="n">RiskHeatmapComponent</span><span class="p">)</span>
-</span><span id="__span-4-27"><a id="__codelineno-4-27" name="__codelineno-4-27" href="#__codelineno-4-27"></a>
-</span><span id="__span-4-28"><a id="__codelineno-4-28" name="__codelineno-4-28" href="#__codelineno-4-28"></a>    <span class="n">bus</span> <span class="o">=</span> <span class="n">EventBus</span><span class="p">()</span>
-</span><span id="__span-4-29"><a id="__codelineno-4-29" name="__codelineno-4-29" href="#__codelineno-4-29"></a>    <span class="n">emitter</span> <span class="o">=</span> <span class="n">UIEmitter</span><span class="p">(</span><span class="n">bus</span><span class="p">)</span>
-</span><span id="__span-4-30"><a id="__codelineno-4-30" name="__codelineno-4-30" href="#__codelineno-4-30"></a>
-</span><span id="__span-4-31"><a id="__codelineno-4-31" name="__codelineno-4-31" href="#__codelineno-4-31"></a>    <span class="n">spec</span> <span class="o">=</span> <span class="n">RiskHeatmapComponent</span><span class="p">(</span>
-</span><span id="__span-4-32"><a id="__codelineno-4-32" name="__codelineno-4-32" href="#__codelineno-4-32"></a>        <span class="n">component_id</span><span class="o">=</span><span class="s2">&quot;q3-risk&quot;</span><span class="p">,</span>
-</span><span id="__span-4-33"><a id="__codelineno-4-33" name="__codelineno-4-33" href="#__codelineno-4-33"></a>        <span class="n">data</span><span class="o">=</span><span class="n">RiskHeatmapData</span><span class="p">(</span>
-</span><span id="__span-4-34"><a id="__codelineno-4-34" name="__codelineno-4-34" href="#__codelineno-4-34"></a>            <span class="n">rows</span><span class="o">=</span><span class="p">[</span><span class="s2">&quot;EU&quot;</span><span class="p">,</span> <span class="s2">&quot;US&quot;</span><span class="p">,</span> <span class="s2">&quot;APAC&quot;</span><span class="p">],</span>
-</span><span id="__span-4-35"><a id="__codelineno-4-35" name="__codelineno-4-35" href="#__codelineno-4-35"></a>            <span class="n">cols</span><span class="o">=</span><span class="p">[</span><span class="s2">&quot;liquidity&quot;</span><span class="p">,</span> <span class="s2">&quot;credit&quot;</span><span class="p">,</span> <span class="s2">&quot;operational&quot;</span><span class="p">],</span>
-</span><span id="__span-4-36"><a id="__codelineno-4-36" name="__codelineno-4-36" href="#__codelineno-4-36"></a>            <span class="n">cells</span><span class="o">=</span><span class="p">[[</span><span class="mf">0.2</span><span class="p">,</span> <span class="mf">0.4</span><span class="p">,</span> <span class="mf">0.1</span><span class="p">],</span> <span class="p">[</span><span class="mf">0.3</span><span class="p">,</span> <span class="mf">0.5</span><span class="p">,</span> <span class="mf">0.2</span><span class="p">],</span> <span class="p">[</span><span class="mf">0.7</span><span class="p">,</span> <span class="mf">0.6</span><span class="p">,</span> <span class="mf">0.3</span><span class="p">]],</span>
-</span><span id="__span-4-37"><a id="__codelineno-4-37" name="__codelineno-4-37" href="#__codelineno-4-37"></a>        <span class="p">),</span>
-</span><span id="__span-4-38"><a id="__codelineno-4-38" name="__codelineno-4-38" href="#__codelineno-4-38"></a>    <span class="p">)</span>
-</span><span id="__span-4-39"><a id="__codelineno-4-39" name="__codelineno-4-39" href="#__codelineno-4-39"></a>    <span class="n">emitter</span><span class="o">.</span><span class="n">init</span><span class="p">(</span><span class="n">spec</span><span class="p">)</span>
-</span><span id="__span-4-40"><a id="__codelineno-4-40" name="__codelineno-4-40" href="#__codelineno-4-40"></a>    <span class="c1"># Emits an &quot;ui.risk_heatmap.init&quot; event on the bus.</span>
-</span><span id="__span-4-41"><a id="__codelineno-4-41" name="__codelineno-4-41" href="#__codelineno-4-41"></a>    <span class="c1"># The frontend (which previously registered a renderer for &quot;risk_heatmap&quot;)</span>
-</span><span id="__span-4-42"><a id="__codelineno-4-42" name="__codelineno-4-42" href="#__codelineno-4-42"></a>    <span class="c1"># resolves and mounts it.</span>
-</span><span id="__span-4-43"><a id="__codelineno-4-43" name="__codelineno-4-43" href="#__codelineno-4-43"></a>
-</span><span id="__span-4-44"><a id="__codelineno-4-44" name="__codelineno-4-44" href="#__codelineno-4-44"></a>
-</span><span id="__span-4-45"><a id="__codelineno-4-45" name="__codelineno-4-45" href="#__codelineno-4-45"></a><span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">main</span><span class="p">())</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
+</span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Literal</span>
+</span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">pydantic</span><span class="w"> </span><span class="kn">import</span> <span class="n">BaseModel</span>
+</span><span id="__span-5-4"><a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a><span class="kn">from</span><span class="w"> </span><span class="nn">orqest.observability</span><span class="w"> </span><span class="kn">import</span> <span class="n">EventBus</span>
+</span><span id="__span-5-5"><a id="__codelineno-5-5" name="__codelineno-5-5" href="#__codelineno-5-5"></a><span class="kn">from</span><span class="w"> </span><span class="nn">orqest.ui</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
+</span><span id="__span-5-6"><a id="__codelineno-5-6" name="__codelineno-5-6" href="#__codelineno-5-6"></a>    <span class="n">ComponentRegistry</span><span class="p">,</span>
+</span><span id="__span-5-7"><a id="__codelineno-5-7" name="__codelineno-5-7" href="#__codelineno-5-7"></a>    <span class="n">UIComponentSpec</span><span class="p">,</span>
+</span><span id="__span-5-8"><a id="__codelineno-5-8" name="__codelineno-5-8" href="#__codelineno-5-8"></a>    <span class="n">UIEmitter</span><span class="p">,</span>
+</span><span id="__span-5-9"><a id="__codelineno-5-9" name="__codelineno-5-9" href="#__codelineno-5-9"></a>    <span class="n">default_registry</span><span class="p">,</span>
+</span><span id="__span-5-10"><a id="__codelineno-5-10" name="__codelineno-5-10" href="#__codelineno-5-10"></a><span class="p">)</span>
+</span><span id="__span-5-11"><a id="__codelineno-5-11" name="__codelineno-5-11" href="#__codelineno-5-11"></a>
+</span><span id="__span-5-12"><a id="__codelineno-5-12" name="__codelineno-5-12" href="#__codelineno-5-12"></a>
+</span><span id="__span-5-13"><a id="__codelineno-5-13" name="__codelineno-5-13" href="#__codelineno-5-13"></a><span class="k">class</span><span class="w"> </span><span class="nc">RiskHeatmapData</span><span class="p">(</span><span class="n">BaseModel</span><span class="p">):</span>
+</span><span id="__span-5-14"><a id="__codelineno-5-14" name="__codelineno-5-14" href="#__codelineno-5-14"></a>    <span class="n">rows</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span>
+</span><span id="__span-5-15"><a id="__codelineno-5-15" name="__codelineno-5-15" href="#__codelineno-5-15"></a>    <span class="n">cols</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span>
+</span><span id="__span-5-16"><a id="__codelineno-5-16" name="__codelineno-5-16" href="#__codelineno-5-16"></a>    <span class="n">cells</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">list</span><span class="p">[</span><span class="nb">float</span><span class="p">]]</span>  <span class="c1"># 0 (low) → 1 (high)</span>
+</span><span id="__span-5-17"><a id="__codelineno-5-17" name="__codelineno-5-17" href="#__codelineno-5-17"></a>
+</span><span id="__span-5-18"><a id="__codelineno-5-18" name="__codelineno-5-18" href="#__codelineno-5-18"></a>
+</span><span id="__span-5-19"><a id="__codelineno-5-19" name="__codelineno-5-19" href="#__codelineno-5-19"></a><span class="k">class</span><span class="w"> </span><span class="nc">RiskHeatmapComponent</span><span class="p">(</span><span class="n">UIComponentSpec</span><span class="p">[</span><span class="n">RiskHeatmapData</span><span class="p">]):</span>
+</span><span id="__span-5-20"><a id="__codelineno-5-20" name="__codelineno-5-20" href="#__codelineno-5-20"></a>    <span class="n">component_type</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">&quot;risk_heatmap&quot;</span><span class="p">]</span> <span class="o">=</span> <span class="s2">&quot;risk_heatmap&quot;</span>
+</span><span id="__span-5-21"><a id="__codelineno-5-21" name="__codelineno-5-21" href="#__codelineno-5-21"></a>    <span class="n">data</span><span class="p">:</span> <span class="n">RiskHeatmapData</span>
+</span><span id="__span-5-22"><a id="__codelineno-5-22" name="__codelineno-5-22" href="#__codelineno-5-22"></a>
+</span><span id="__span-5-23"><a id="__codelineno-5-23" name="__codelineno-5-23" href="#__codelineno-5-23"></a>
+</span><span id="__span-5-24"><a id="__codelineno-5-24" name="__codelineno-5-24" href="#__codelineno-5-24"></a><span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">main</span><span class="p">():</span>
+</span><span id="__span-5-25"><a id="__codelineno-5-25" name="__codelineno-5-25" href="#__codelineno-5-25"></a>    <span class="n">registry</span> <span class="o">=</span> <span class="n">default_registry</span><span class="p">()</span>
+</span><span id="__span-5-26"><a id="__codelineno-5-26" name="__codelineno-5-26" href="#__codelineno-5-26"></a>    <span class="n">registry</span><span class="o">.</span><span class="n">register</span><span class="p">(</span><span class="n">RiskHeatmapComponent</span><span class="p">)</span>
+</span><span id="__span-5-27"><a id="__codelineno-5-27" name="__codelineno-5-27" href="#__codelineno-5-27"></a>
+</span><span id="__span-5-28"><a id="__codelineno-5-28" name="__codelineno-5-28" href="#__codelineno-5-28"></a>    <span class="n">bus</span> <span class="o">=</span> <span class="n">EventBus</span><span class="p">()</span>
+</span><span id="__span-5-29"><a id="__codelineno-5-29" name="__codelineno-5-29" href="#__codelineno-5-29"></a>    <span class="n">emitter</span> <span class="o">=</span> <span class="n">UIEmitter</span><span class="p">(</span><span class="n">bus</span><span class="p">)</span>
+</span><span id="__span-5-30"><a id="__codelineno-5-30" name="__codelineno-5-30" href="#__codelineno-5-30"></a>
+</span><span id="__span-5-31"><a id="__codelineno-5-31" name="__codelineno-5-31" href="#__codelineno-5-31"></a>    <span class="n">spec</span> <span class="o">=</span> <span class="n">RiskHeatmapComponent</span><span class="p">(</span>
+</span><span id="__span-5-32"><a id="__codelineno-5-32" name="__codelineno-5-32" href="#__codelineno-5-32"></a>        <span class="n">component_id</span><span class="o">=</span><span class="s2">&quot;q3-risk&quot;</span><span class="p">,</span>
+</span><span id="__span-5-33"><a id="__codelineno-5-33" name="__codelineno-5-33" href="#__codelineno-5-33"></a>        <span class="n">data</span><span class="o">=</span><span class="n">RiskHeatmapData</span><span class="p">(</span>
+</span><span id="__span-5-34"><a id="__codelineno-5-34" name="__codelineno-5-34" href="#__codelineno-5-34"></a>            <span class="n">rows</span><span class="o">=</span><span class="p">[</span><span class="s2">&quot;EU&quot;</span><span class="p">,</span> <span class="s2">&quot;US&quot;</span><span class="p">,</span> <span class="s2">&quot;APAC&quot;</span><span class="p">],</span>
+</span><span id="__span-5-35"><a id="__codelineno-5-35" name="__codelineno-5-35" href="#__codelineno-5-35"></a>            <span class="n">cols</span><span class="o">=</span><span class="p">[</span><span class="s2">&quot;liquidity&quot;</span><span class="p">,</span> <span class="s2">&quot;credit&quot;</span><span class="p">,</span> <span class="s2">&quot;operational&quot;</span><span class="p">],</span>
+</span><span id="__span-5-36"><a id="__codelineno-5-36" name="__codelineno-5-36" href="#__codelineno-5-36"></a>            <span class="n">cells</span><span class="o">=</span><span class="p">[[</span><span class="mf">0.2</span><span class="p">,</span> <span class="mf">0.4</span><span class="p">,</span> <span class="mf">0.1</span><span class="p">],</span> <span class="p">[</span><span class="mf">0.3</span><span class="p">,</span> <span class="mf">0.5</span><span class="p">,</span> <span class="mf">0.2</span><span class="p">],</span> <span class="p">[</span><span class="mf">0.7</span><span class="p">,</span> <span class="mf">0.6</span><span class="p">,</span> <span class="mf">0.3</span><span class="p">]],</span>
+</span><span id="__span-5-37"><a id="__codelineno-5-37" name="__codelineno-5-37" href="#__codelineno-5-37"></a>        <span class="p">),</span>
+</span><span id="__span-5-38"><a id="__codelineno-5-38" name="__codelineno-5-38" href="#__codelineno-5-38"></a>    <span class="p">)</span>
+</span><span id="__span-5-39"><a id="__codelineno-5-39" name="__codelineno-5-39" href="#__codelineno-5-39"></a>    <span class="n">emitter</span><span class="o">.</span><span class="n">init</span><span class="p">(</span><span class="n">spec</span><span class="p">)</span>
+</span><span id="__span-5-40"><a id="__codelineno-5-40" name="__codelineno-5-40" href="#__codelineno-5-40"></a>    <span class="c1"># Emits an &quot;ui.risk_heatmap.init&quot; event on the bus.</span>
+</span><span id="__span-5-41"><a id="__codelineno-5-41" name="__codelineno-5-41" href="#__codelineno-5-41"></a>    <span class="c1"># The frontend (which previously registered a renderer for &quot;risk_heatmap&quot;)</span>
+</span><span id="__span-5-42"><a id="__codelineno-5-42" name="__codelineno-5-42" href="#__codelineno-5-42"></a>    <span class="c1"># resolves and mounts it.</span>
+</span><span id="__span-5-43"><a id="__codelineno-5-43" name="__codelineno-5-43" href="#__codelineno-5-43"></a>
+</span><span id="__span-5-44"><a id="__codelineno-5-44" name="__codelineno-5-44" href="#__codelineno-5-44"></a>
+</span><span id="__span-5-45"><a id="__codelineno-5-45" name="__codelineno-5-45" href="#__codelineno-5-45"></a><span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">main</span><span class="p">())</span>
 </span></code></pre></div>
 <h2 id="best-practices">Best practices<a class="headerlink" href="#best-practices" title="Permanent link">&para;</a></h2>
 <ul>
@@ -3105,7 +3325,7 @@
     <span class="md-icon" title="Last update">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-timeago" title="May 23, 2026 10:34:06 UTC"><span class="timeago" datetime="2026-05-23T10:34:06+00:00" locale="en"></span></span><span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-iso_date" title="May 23, 2026 10:34:06 UTC">2026-05-23</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-timeago" title="November 8, 2026 00:39:34 UTC"><span class="timeago" datetime="2026-11-08T00:39:34+00:00" locale="en"></span></span><span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-iso_date" title="November 8, 2026 00:39:34 UTC">2026-11-08</span>
   </span>
 
     
