@@ -203,3 +203,26 @@ def test_how_to_act_asks_to_finish_in_a_few_requests():
         "Each wake has a limited number of model requests; aim to finish in two or three."
         in HOW_TO_ACT
     )
+
+
+@pytest.mark.asyncio
+async def test_calls_batched_with_the_output_still_run(tmp_path):
+    """A response may hold a wake's calls and its output: nothing of it may be lost silently."""
+    batched = [
+        ("update_state", {"patch": {"sessions_done": 1}}),
+        ("planner__time_request", SEND),
+        ("final_result", {"summary": "done"}),
+    ]
+    steps = Steps([batched])
+    async with _runtime(tmp_path, steps, UsageLimits(request_limit=4)) as rt:
+        await _with_planner(rt)
+        await rt.create("swim", _spec())
+        await rt.send("ui", "swim", "ping", {})
+        await rt.tick()
+        record = await rt.get("swim")
+        assert record.state["sessions_done"] == 1
+        sent = await rt.inbox.list(recipient="planner")
+        assert [(m.sender, m.type) for m in sent] == [("swim", "time_request")]
+        message = (await rt.inbox.list(recipient="swim"))[0]
+        assert message.status == "done"
+    assert set(steps.returns) == {1}  # one model request: the batch ended the wake

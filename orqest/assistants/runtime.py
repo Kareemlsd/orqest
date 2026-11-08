@@ -1271,6 +1271,9 @@ class AssistantRuntime:
             )
             for tool in tools:
                 agent.add_tool(tool)
+            # A model may batch its calls with its output in one response. pydantic-ai's default
+            # ("early") would answer those calls "not executed", and the work would be lost.
+            agent.agent.end_strategy = "exhaustive"
             async with transaction(self._conn()[0]):
                 shown = await self._artifact_store().list(
                     status={"active", "pinned"}, address=address, limit=MAX_PROMPT_ARTIFACTS

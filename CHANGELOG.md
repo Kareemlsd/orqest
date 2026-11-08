@@ -65,6 +65,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Documentation site polish landed in [#6](https://github.com/Kareemlsd/orqest/pull/6): rewrote `docs/index.md` for v0.8.0; replaced `docs/changelog.md` with an `mkdocs-include-markdown-plugin` include directive that pulls the root `CHANGELOG.md`; added `docs/concepts/reasoning.md` and `docs/concepts/skills.md`; added `navigation.tabs`, social icons, `git-revision-date-localized`, and several markdown extensions to `mkdocs.yml`.
 
+### Fixed
+
+- **A wake's calls survive being batched with its output.** An LLM assistant's response may now hold tool calls and the output tool together. pydantic-ai's default end strategy answered those calls "not executed", so the message was marked done with its work lost; wakes now run with `end_strategy="exhaustive"`.
+
 ## [0.8.0] - 2026-05-23
 
 ### Added
