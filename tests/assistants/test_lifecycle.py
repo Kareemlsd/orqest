@@ -202,6 +202,18 @@ async def test_rollback_creates_new_version_with_old_content(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_failed_create_emits_no_lifecycle_event(tmp_path):
+    bus = EventBus()
+    seen = []
+    bus.subscribe("assistant.lifecycle", seen.append)
+    async with _rt(tmp_path, bus=bus) as rt:
+        await rt.create("coach", _spec())
+        with pytest.raises(ValueError):
+            await rt.create("coach", _spec())  # address taken
+    assert [e.data["action"] for e in seen] == ["create"]
+
+
+@pytest.mark.asyncio
 async def test_lifecycle_events_emitted(tmp_path):
     bus = EventBus()
     seen = []
@@ -214,6 +226,7 @@ async def test_lifecycle_events_emitted(tmp_path):
         await rt.rollback("coach", 1)
         await rt.retire("coach")
     assert [(e.agent_name, e.data["action"], e.data["version"]) for e in seen] == [
+        ("coach", "create", 1),
         ("coach", "pause", 1),
         ("coach", "resume", 1),
         ("coach", "redesign", 2),

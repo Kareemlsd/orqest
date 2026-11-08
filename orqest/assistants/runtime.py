@@ -305,7 +305,8 @@ class AssistantRuntime:
         """Create an llm assistant from a spec.
 
         Inserts the record (state = ``spec.initial_state``), snapshots the spec
-        version and installs the spec's wakes, all in one transaction.
+        version and installs the spec's wakes, all in one transaction, then
+        emits ``assistant.lifecycle`` with ``action="create"``.
 
         Returns:
             The created record.
@@ -338,6 +339,7 @@ class AssistantRuntime:
             await store.insert(record)  # ValueError if the address exists
             await store.save_version(address, spec.version, spec, state)
             await self._sched().sync_spec_wakes(address, spec.schedule, self._clock())
+        await self._emit_lifecycle(address, "create", spec.version)
         return record
 
     async def _active_record(self, store: AssistantStore, address: str) -> AssistantRecord:

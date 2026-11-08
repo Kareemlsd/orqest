@@ -65,7 +65,7 @@ Each run recalls episodic memory (when a `MemoryStore` is configured): stored en
 
 ## Lifecycle
 
-`pause()`, `resume()`, `retire()`, `redesign()` and `rollback()` take the same per-address lock as message runs, so they serialise with an in-flight run: a retire waits for the current run's commit or failure. Retiring fails the assistant's pending messages.
+`pause()`, `resume()`, `retire()`, `redesign()` and `rollback()` take the same per-address lock as message runs, so they serialise with an in-flight run: a retire waits for the current run's commit or failure. Retiring fails the assistant's pending messages. Each of these, and `create()`, emits `assistant.lifecycle` `{action, version}` on the bus after it commits (`action` is `create`, `pause`, `resume`, `retire`, `redesign` or `rollback`).
 
 Called from inside a handler, a lifecycle call on **another** address waits for that address's current run to finish. Two runs that target each other this way wait on each other until `run_timeout_s` fails one of them, so avoid that pattern. A lifecycle call on the handler's **own** address raises `RuntimeError` immediately, because it would wait for itself.
 
