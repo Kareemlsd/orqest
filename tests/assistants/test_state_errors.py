@@ -44,3 +44,10 @@ def test_up_to_three_errors_are_reported():
     lines = str(info.value).split("; ")
     assert len(lines) == 3
     assert all(line.startswith("at state.plan.weeks.") for line in lines)
+
+
+def test_long_messages_are_truncated():
+    with pytest.raises(StateValidationError) as info:
+        validate_state({"goal": "x" * 5000}, {"properties": {"goal": {"type": "number"}}})
+    assert len(str(info.value)) <= len("at state.goal: ") + 300
+    assert str(info.value).endswith("…")
