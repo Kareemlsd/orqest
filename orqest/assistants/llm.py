@@ -382,3 +382,16 @@ def _contract_tool(ctx: WakeContext, contract: Contract, known: frozenset[str]) 
         description=contract.description,
         json_schema=contract.payload_schema,
     )
+
+
+def usage_event_data(address: str, messages: int, model: str, usage: Any) -> dict[str, Any]:
+    """Data for the ``assistant.run.completed`` event."""
+    return {
+        "address": address,
+        "messages": messages,
+        "model": model,
+        "input_tokens": usage.input_tokens,
+        "output_tokens": usage.output_tokens,
+        "requests": usage.requests,
+        "tool_calls": usage.tool_calls,
+    }

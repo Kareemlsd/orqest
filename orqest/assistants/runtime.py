@@ -14,8 +14,8 @@ from typing import TYPE_CHECKING, Any, Self
 from jsonschema import Draft202012Validator
 from loguru import logger
 from pydantic import BaseModel
+from pydantic_ai.usage import RunUsage, UsageLimits
 
-from orqest.agents.state import GlobalState
 from orqest.assistants._db import open_db, transaction
 from orqest.assistants.context import (
     CodeHandler,
@@ -33,6 +33,7 @@ from orqest.assistants.llm import (
     recall_memories,
     remember_run,
     render_wake_prompt,
+    usage_event_data,
 )
 from orqest.assistants.messages import Message
 from orqest.assistants.schedule import Wake
@@ -152,6 +153,8 @@ class AssistantRuntime:
         view_context: Callable[[AssistantRecord], Awaitable[dict[str, Any]]] | None = None,
         view_context_timeout_s: float | None = 5.0,
         default_views: tuple[str, ...] = (),
+        model_for: Callable[[AssistantRecord, list[Message]], Model | None] | None = None,
+        usage_limits: UsageLimits | None = UsageLimits(request_limit=20, tool_calls_limit=40),
     ) -> None:
         if run_timeout_s is not None and run_timeout_s <= 0:
             raise ValueError("run_timeout_s must be positive or None")
@@ -164,6 +167,8 @@ class AssistantRuntime:
         self._bus = bus
         self._clock = clock
         self._model = model
+        self._model_for = model_for
+        self._usage_limits = usage_limits
         self._max_attempts = max_attempts
         self._backoff_base_s = backoff_base_s
         self._run_timeout_s = run_timeout_s
@@ -738,12 +743,14 @@ class AssistantRuntime:
         """
         factory, spec, address = self._factory, record.spec, record.address
         outputs: list[BaseModel] = []
+        usages: list[tuple[str, RunUsage]] = []
 
         async def run(ctx: WakeContext) -> None:
             if factory is None or spec is None:  # excluded by _runnable; fail, never wedge
                 raise RuntimeError(f"llm assistant {address!r} needs a factory and a spec")
             memories = await recall_memories(self._memory, address, batch)
-            agent = factory.spawn(spec.agent, model=self._model)
+            model = (self._model_for(record, batch) if self._model_for else None) or self._model
+            agent = factory.spawn(spec.agent, model=model)
             if agent.tools or agent.toolsets:  # spec §8: no capability beyond contracts
                 raise RuntimeError(f"factory gave {address!r} tools outside allowed_contracts")
             tools = build_runtime_tools(
@@ -757,14 +764,21 @@ class AssistantRuntime:
             for tool in tools:
                 agent.add_tool(tool)
             prompt = render_wake_prompt(record, batch, memories, ctx.now, known_addresses=known)
-            state = GlobalState()
-            state.add_message("user", prompt)
-            outputs.append(await agent.run(state))
+            result = await agent.agent.run(prompt, usage_limits=self._usage_limits)
+            outputs.append(result.output)
+            used = model or spec.agent.model
+            usages.append((getattr(used, "model_name", str(used)), result.usage()))
 
         completed = await self._execute(record, batch, run)
         if completed:
             await remember_run(self._memory, address, batch, outputs[0])
+            data = usage_event_data(address, len(batch), *usages[0])
+            await self._emit("assistant.run.completed", address, data)
+            await self._record_usage(address, usages[0][1])
         return completed
+
+    async def _record_usage(self, address: str, usage: RunUsage) -> None:
+        """Hook for the budget ledger (best-effort; no-op until it is wired)."""
 
     async def _execute(
         self,
