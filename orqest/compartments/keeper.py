@@ -769,7 +769,7 @@ class Keeper:
 
     # Checks
 
-    async def leak_check(self, assistant: str, text: str) -> list[str]:
+    async def leak_check(self, assistant: str, text: str, *, match_keys: bool = True) -> list[str]:
         """Labels whose stored strings appear in ``text``.
 
         Looks only in compartments ``assistant`` can read, at string values and
@@ -779,6 +779,14 @@ class Keeper:
         numbers. A short common value also hits inside a longer word, so ``active``
         refuses ``inactive``. A hit is audited against its record. A corrupt record
         raises rather than passing the text.
+
+        Args:
+            assistant: Whose compartments to look in.
+            text: The text to check.
+            match_keys: Whether a record's dict keys count as stored strings. Leave
+                this on for anything crossing to someone else. Off suits a text full
+                of structural words, where a record's ``status`` key would refuse
+                every ``status`` field; a key alone then goes unmatched.
 
         Raises:
             CompartmentDenied: If ``assistant`` is malformed, so that an empty list
@@ -799,7 +807,7 @@ class Keeper:
                     continue
                 attempt = _Attempt(assistant, "leak_check", row["compartment"], row["record_id"])
                 record = await self._open(db, attempt, row)
-                if any(s in normalized for s in _matchable_strings(record.value, keys=True)):
+                if any(s in normalized for s in _matchable_strings(record.value, keys=match_keys)):
                     labels.add(record.pointer.label)
                     await self._audit(
                         db, attempt, allowed=False, reason="text holds a stored value"

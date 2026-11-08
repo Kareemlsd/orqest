@@ -781,6 +781,16 @@ async def test_leak_check_fails_closed_on_a_corrupt_record(keeper: Keeper, db_pa
     assert pointer.record_id in str(caught.value)
 
 
+@pytest.mark.asyncio
+async def test_leak_check_can_leave_record_keys_out(keeper: Keeper) -> None:
+    await keeper.grant("a", "c", "read_write", approved_by="owner")
+    await keeper.write("a", "c", "note", {"status": "active", "nested": {"children": ["Annabel"]}})
+    assert await keeper.leak_check("a", "status children") == ["note"]
+    assert await keeper.leak_check("a", "status children", match_keys=False) == []
+    assert await keeper.leak_check("a", "with annabel", match_keys=False) == ["note"]
+    assert await keeper.leak_check("a", "is active", match_keys=False) == ["note"]
+
+
 # Audit
 
 

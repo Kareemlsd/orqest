@@ -78,19 +78,6 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
-def _logged_and_bare(what: str, exc: Exception) -> Exception:
-    """Log ``exc`` as text and return it without the frames behind it, ready to re-raise.
-
-    A database failure while recording a run leaves the runtime through the
-    application's own error handling, and a logger there with loguru's default
-    ``diagnose=True`` would print the values on each traceback line: tool arguments,
-    state. So the frames stop here and the full traceback goes to the log as text.
-    Raise the result ``from None``, which also leaves out the run's own failure.
-    """
-    log_crash(what, exc)
-    return exc.with_traceback(None)
-
-
 class AssistantRuntime:
     """Runs durable assistants over one SQLite database.
 
@@ -691,7 +678,13 @@ class AssistantRuntime:
         db, inbox, _ = self._conn()
         async with transaction(db):
             await inbox.recover()
-        await supervise(self._due_runnable, self._run_recipient, self._clock, poll_interval_s)
+        await supervise(
+            self._due_runnable,
+            self._run_recipient,
+            self._clock,
+            poll_interval_s,
+            redact=self._keeper is not None,
+        )
 
     async def _due_runnable(self, now: datetime) -> list[str]:
         """Fire due wakes, then list the runnable recipients that have due messages.
@@ -752,9 +745,18 @@ class AssistantRuntime:
         try:
             async with self._lock_for(address):
                 if address in self._handlers:
-                    return await self._run_code(address, now)
-                claim = await self._claim_llm(address, now)
-                return 0 if claim is None else await self._process_llm(*claim)
+                    work = self._run_code(address, now)
+                else:
+                    claim = await self._claim_llm(address, now)
+                    if claim is None:
+                        return 0
+                    work = self._process_llm(*claim)
+                try:
+                    return await work
+                except Exception as exc:
+                    # _execute has logged it. The frames between there and here name the
+                    # batch and the record, which a logger with diagnose=True would print.
+                    raise exc.with_traceback(None) from None
         finally:
             _CURRENT_RUN.reset(token)
 
@@ -920,7 +922,7 @@ class AssistantRuntime:
 
         A database failure while committing or recording a failure propagates
         (see :meth:`tick`), logged as text and without its traceback, because a run's
-        frames hold tool arguments and state (see :func:`_logged_and_bare`).
+        frames hold tool arguments and state (see :meth:`_logged_and_bare`).
 
         Returns:
             ``len(batch)`` if committed, else ``0`` (every message failed).
@@ -967,7 +969,7 @@ class AssistantRuntime:
             await self._fail_bare(address, batch, exc)
             return 0
         except Exception as exc:
-            raise _logged_and_bare(f"commit for {address!r} failed", exc) from None
+            raise self._logged_and_bare(f"commit for {address!r} failed", exc) from None
         await self._emit_views(address, published)
         return len(batch)
 
@@ -1055,13 +1057,26 @@ class AssistantRuntime:
                 await self._active_record(store, address)
             await self._emit_views(address, [])
 
+    def _logged_and_bare(self, what: str, exc: Exception) -> Exception:
+        """Log ``exc`` and return it with nothing behind it, ready to re-raise ``from None``.
+
+        A database failure while recording a run leaves the runtime through the
+        application's own error handling, and a logger there with loguru's default
+        ``diagnose=True`` would print the values on each traceback line: tool arguments,
+        state. So its frames and chain, which hold the run's own failure, stop here. They
+        go to the log as text, redacted when there is a keeper (see :func:`log_crash`).
+        """
+        log_crash(what, exc, redact=self._keeper is not None)
+        exc.__context__ = exc.__cause__ = None
+        return exc.with_traceback(None)
+
     async def _fail_bare(self, address: str, batch: list[Message], exc: BaseException) -> None:
-        """:meth:`_fail`, but a failure to record it leaves as in :func:`_logged_and_bare`."""
+        """:meth:`_fail`, but a failure to record it leaves as in :meth:`_logged_and_bare`."""
         try:
             await self._fail(address, batch, exc)
         except Exception as fail_exc:
             what = f"recording the failure of {address!r} failed"
-            raise _logged_and_bare(what, fail_exc) from None
+            raise self._logged_and_bare(what, fail_exc) from None
 
     async def _fail(self, address: str, batch: list[Message], exc: BaseException) -> None:
         """Record ``exc`` against every message of the batch (retry or dead-letter).

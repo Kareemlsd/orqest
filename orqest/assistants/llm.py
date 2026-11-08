@@ -33,7 +33,7 @@ from orqest.assistants.views import ViewValidationError
 from orqest.compartments import CompartmentCorrupt, CompartmentDenied, Grant, Keeper, Record
 from orqest.memory.store import MemoryEntry, MemoryFilter, MemoryStore
 from orqest.ui.registry import ComponentRegistry
-from orqest.ui.view import MAX_VIEW_DEPTH, MAX_VIEW_NODES, Hints, ViewNode, ViewSpec
+from orqest.ui.view import MAX_VIEW_DEPTH, MAX_VIEW_NODES, Hints, ViewNode, ViewSpec, iter_nodes
 
 HOW_TO_ACT = (
     "Use update_state to change your state, the contract tools to send requests, "
@@ -119,7 +119,9 @@ COMPARTMENT_WRITE_NOTE = (
 
 LEAK_REFUSED = (
     "ERROR: this would reveal stored private information ({labels}); "
-    "say what changed, not the private detail"
+    "say what changed, not the private detail. This was not accepted: do not retry it "
+    "unchanged. Leave the value out or refer to the record by its label; if the match "
+    "may be an ordinary word, rephrase."
 )
 """A send, state change, view or label refused by the leak check."""
 
@@ -239,11 +241,11 @@ async def recall_memories(
     return list(found.values())[:5]
 
 
-def outgoing_text(payload: Any) -> str:
+def outgoing_text(payload: Any, *, keys: bool = True) -> str:
     """Everything ``payload`` says, as one text for :meth:`Keeper.leak_check`.
 
-    Every decoded string, dict key and ``str()`` of any other value but ``None``,
-    one per line, in document order. Not the payload's JSON: ``json.dumps`` escapes
+    Every decoded string, dict key (unless ``keys`` is off) and ``str()`` of any other
+    value but ``None``, one per line, in document order. Not the payload's JSON: ``json.dumps`` escapes
     non-ASCII, quotes and newlines, so a real value would not match. A newline
     normalizes to a space, so a value split on whitespace across neighbouring list
     items still matches.
@@ -253,12 +255,59 @@ def outgoing_text(payload: Any) -> str:
     while stack:
         item = stack.pop()
         if isinstance(item, dict):
-            stack.extend(reversed([part for pair in item.items() for part in pair]))
+            parts = [part for pair in item.items() for part in pair] if keys else item.values()
+            stack.extend(reversed(list(parts)))
         elif isinstance(item, list | tuple):
             stack.extend(reversed(item))
         elif item is not None:
             pieces.append(str(item))
     return "\n".join(pieces)
+
+
+def _string_leaves(value: Any) -> set[str]:
+    """Every string value in ``value``, nested ones included; dict keys are not leaves."""
+    found: set[str] = set()
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            found.add(item)
+        elif isinstance(item, dict):
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return found
+
+
+def _news_in_patch(patch: Any, held: set[str], *, merging: bool = True) -> Any:
+    """What a merge patch adds: without removals, or strings ``held`` already says exactly.
+
+    A key set to ``None`` is a removal only while merging, through nested dicts. A
+    list replaces what it patches whole, so a ``None`` inside one is stored like
+    anything else, and its key with it.
+    """
+    if isinstance(patch, dict):
+        return {
+            key: _news_in_patch(value, held, merging=merging)
+            for key, value in patch.items()
+            if value is not None or not merging
+        }
+    if isinstance(patch, list):
+        return [_news_in_patch(item, held, merging=False) for item in patch]
+    return None if isinstance(patch, str) and patch in held else patch
+
+
+def _view_text(spec: ViewSpec) -> str:
+    """A view's own words: name, version and the values typed into its nodes.
+
+    Not its vocabulary (block types, hint levels) or dict keys, which would make a
+    record holding such a word refuse every view.
+    """
+    parts: list[Any] = [spec.name, spec.version]
+    for node in iter_nodes(spec.root):
+        parts += [node.id, node.hints.group, *node.bindings.values()]
+        parts.append(outgoing_text(node.data, keys=False))
+    return outgoing_text(parts)
 
 
 def has_read_grant(grants: Sequence[Grant]) -> bool:
@@ -526,7 +575,7 @@ def build_runtime_tools(
     @nudging
     async def update_state(run: RunContext[Any], patch: dict[str, Any]) -> str:
         """Merge-patch your state (RFC 7386: null deletes a key); returns the changed keys."""
-        if (refused := await leaks.refusal(patch)) is not None:
+        if (refused := await leaks.state_refusal(patch, ctx.state)) is not None:
             return refused
         before = ctx.state
         try:
@@ -592,12 +641,13 @@ def build_runtime_tools(
         run: RunContext[Any], name: str, root: dict[str, Any], version: int = 1
     ) -> str:
         """Publish (replace) your screen named ``name``; root is a view tree. See describe_blocks."""
-        if (refused := await leaks.refusal([name, root])) is not None:
-            return refused
         try:
-            warnings = ctx.publish_view(
-                ViewSpec(name=name, root=ViewNode.model_validate(root), version=version)
-            )
+            # Validated first: the check reads the view's fields, and a view that
+            # fails here is kept nowhere.
+            spec = ViewSpec(name=name, root=ViewNode.model_validate(root), version=version)
+            if (refused := await leaks.view_refusal(spec)) is not None:
+                return refused
+            warnings = ctx.publish_view(spec)
         except ViewValidationError as exc:
             return "ERROR: " + "; ".join(exc.problems)
         except ValidationError as exc:
@@ -695,11 +745,35 @@ class _LeakGuard:
         self._address = address
 
     async def refusal(self, outgoing: Any) -> str | None:
-        """The tool result refusing ``outgoing``, or ``None`` if it may go."""
+        """The tool result refusing a send or label, or ``None`` if it may go.
+
+        Crosses to someone else, so a record's keys count as well as its values.
+        """
         if self._keeper is None:
             return None
+        return await self._check(self._keeper, outgoing_text(outgoing), match_keys=True)
+
+    async def state_refusal(self, patch: dict[str, Any], state: dict[str, Any]) -> str | None:
+        """The tool result refusing a state patch, or ``None`` if it may apply.
+
+        Stays with this assistant unless a view binds it, so a record's keys don't count,
+        and neither does a removal or a string ``state`` holds exactly: that says nothing
+        new, and lists are replaced whole, so it would block every later change to one.
+        """
+        if self._keeper is None:
+            return None
+        news = _news_in_patch(patch, _string_leaves(state))
+        return await self._check(self._keeper, outgoing_text(news), match_keys=False)
+
+    async def view_refusal(self, spec: ViewSpec) -> str | None:
+        """The tool result refusing a view, or ``None`` if it may be published."""
+        if self._keeper is None:
+            return None
+        return await self._check(self._keeper, _view_text(spec), match_keys=False)
+
+    async def _check(self, keeper: Keeper, text: str, *, match_keys: bool) -> str | None:
         try:
-            labels = await self._keeper.leak_check(self._address, outgoing_text(outgoing))
+            labels = await keeper.leak_check(self._address, text, match_keys=match_keys)
         except (CompartmentCorrupt, CompartmentDenied):
             logger.warning("{a}: refused, the leak check failed", a=self._address)
             return LEAK_UNCHECKED

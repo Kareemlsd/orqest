@@ -6,6 +6,7 @@ import asyncio
 import json
 import sqlite3
 import tempfile
+import traceback
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -37,7 +38,7 @@ from orqest.assistants.llm import (
     outgoing_text,
 )
 from orqest.assistants.store import AssistantRecord
-from orqest.assistants.workers import _cancel_and_wait, _reap
+from orqest.assistants.workers import _cancel_and_wait, _reap, log_crash
 from orqest.autonomy.factory import AgentFactory
 from orqest.autonomy.spec import AgentSpec
 from orqest.compartments import CompartmentDenied, Keeper, Pointer
@@ -55,7 +56,9 @@ WRITING = {"compartment_write", "compartment_delete"}
 MISSING_ID = "f" * 32
 LEAK = (
     "ERROR: this would reveal stored private information ({}); "
-    "say what changed, not the private detail"
+    "say what changed, not the private detail. This was not accepted: do not retry it "
+    "unchanged. Leave the value out or refer to the record by its label; if the match "
+    "may be an ordinary word, rephrase."
 )
 
 
@@ -1229,7 +1232,7 @@ async def test_a_denied_check_refuses_and_fails_closed(tmp_path, monkeypatch):
     async with world(tmp_path, script) as (rt, keeper):
         await stored(keeper)
 
-        async def denied(*_: Any) -> list[str]:
+        async def denied(*_: Any, **__: Any) -> list[str]:
             raise CompartmentDenied("malformed name")
 
         monkeypatch.setattr(keeper, "leak_check", denied)
@@ -1314,7 +1317,7 @@ async def test_no_value_in_logs_when_a_run_fails_and_recording_it_fails(
     assert SECRET not in text
     assert "recording the failure of 'a' failed" in text  # the traceback did get logged
     assert "disk I/O error" in text
-    assert exc.__suppress_context__
+    assert exc.__context__ is None and exc.__cause__ is None
 
 
 @pytest.mark.asyncio
@@ -1338,12 +1341,12 @@ async def test_no_value_in_logs_when_a_commit_fails(tmp_path, monkeypatch, defau
 @pytest.mark.asyncio
 async def test_no_value_in_logs_when_workers_also_crash(default_sink):
     async def crash(secret: str) -> int:
-        raise ValueError(len(secret))
+        raise ValueError(secret)
 
     tasks = [asyncio.create_task(crash(SECRET)) for _ in range(2)]
     await asyncio.wait(tasks)
     with pytest.raises(ValueError):
-        _reap([("first", tasks[0]), ("second", tasks[1])])
+        _reap([("first", tasks[0]), ("second", tasks[1])], redact=True)
     text = "".join(default_sink)
     assert "worker 'second' also crashed" in text
     assert "ValueError" in text
@@ -1356,16 +1359,465 @@ async def test_no_value_in_logs_when_a_worker_fails_while_stopping(default_sink)
         try:
             await asyncio.sleep(30)
         except asyncio.CancelledError:
-            raise ValueError(len(secret)) from None
+            raise ValueError(secret) from None
         return 0
 
     task = asyncio.create_task(stubborn(SECRET))
     await asyncio.sleep(0)
-    await _cancel_and_wait({"slow": task})
+    await _cancel_and_wait({"slow": task}, redact=True)
     text = "".join(default_sink)
     assert "worker 'slow' failed while stopping" in text
     assert "ValueError" in text
     assert SECRET not in text
+
+
+def _chained() -> Exception:
+    cause = ValueError(f"input_value={SECRET!r}")  # a cause, and not the context
+    try:
+        raise KeyError(SECRET) from cause
+    except KeyError:
+        try:
+            raise sqlite3.OperationalError("disk I/O error")
+        except sqlite3.OperationalError as outer:
+            return outer
+
+
+def test_a_redacted_crash_log_has_frames_and_types_for_the_whole_chain(default_sink):
+    log_crash("it broke", _chained(), redact=True)
+    text = "".join(default_sink)
+    assert SECRET not in text
+    for name in ("it broke", "OperationalError: disk I/O error", "KeyError", "ValueError"):
+        assert name in text
+    assert "test_compartment_tools.py" in text and "in _chained" in text
+
+
+@pytest.mark.parametrize(
+    ("exc", "kept"),
+    [
+        (sqlite3.IntegrityError("constraint failed"), True),
+        (OSError("no space left"), True),
+        (TimeoutError("run exceeded"), True),
+        (RuntimeError(SECRET), False),
+        (ValueError(SECRET), False),
+    ],
+)
+def test_a_redacted_crash_log_keeps_only_database_and_os_text(default_sink, exc, kept):
+    log_crash("it broke", exc, redact=True)
+    text = "".join(default_sink)
+    assert type(exc).__name__ in text
+    assert (str(exc) in text) is kept
+
+
+def test_a_crash_log_without_a_keeper_keeps_its_full_text(default_sink):
+    log_crash("it broke", _chained())
+    text = "".join(default_sink)
+    assert SECRET in text
+    assert "disk I/O error" in text
+
+
+@pytest.mark.asyncio
+async def test_no_value_in_our_log_when_retries_run_out_and_recording_fails(
+    tmp_path, monkeypatch, default_sink
+):
+    bad = [("compartment_write", {"compartment": "c", "label": "n", "value": SECRET})]
+    script = Scripted([[("compartment_read", {"compartment": "c"})], *[bad] * 6])
+    async with world(tmp_path, script) as (rt, keeper):
+        await stored(keeper)
+
+        async def disk_full(*_: Any, **__: Any) -> None:
+            raise sqlite3.OperationalError("disk I/O error")
+
+        monkeypatch.setattr(rt, "_fail", disk_full)
+        await rt.send("friend", "a", "nudge", {})
+        with pytest.raises(sqlite3.OperationalError):
+            await rt.tick()
+    text = "".join(default_sink)
+    assert "recording the failure of 'a' failed" in text
+    assert "UnexpectedModelBehavior" in text  # the run's own failure, by type
+    assert SECRET not in text
+
+
+@pytest.mark.asyncio
+async def test_a_provider_echo_stays_out_of_our_log(tmp_path, monkeypatch, default_sink):
+    async def provider_echo() -> None:
+        raise RuntimeError(f"bad request: {SECRET}")
+
+    script = Scripted(before={1: provider_echo})
+    async with world(tmp_path, script) as (rt, keeper):
+        await stored(keeper)
+
+        async def disk_full(*_: Any, **__: Any) -> None:
+            raise sqlite3.OperationalError("disk I/O error")
+
+        monkeypatch.setattr(rt, "_fail", disk_full)
+        await _crash_tick(rt)
+    assert SECRET not in "".join(default_sink)
+
+
+@pytest.mark.asyncio
+async def test_a_runtime_without_a_keeper_logs_the_full_chain(tmp_path, monkeypatch, default_sink):
+    async def provider_error() -> None:
+        raise RuntimeError("the provider's own words")
+
+    script = Scripted(before={1: provider_error})
+    rt = AssistantRuntime(
+        tmp_path / "r.db", factory=AgentFactory(), model=FunctionModel(script.respond)
+    )
+    async with rt:
+        await rt.create("a", _spec().model_copy(update={"allowed_contracts": []}))
+
+        async def disk_full(*_: Any, **__: Any) -> None:
+            raise sqlite3.OperationalError("disk I/O error")
+
+        monkeypatch.setattr(rt, "_fail", disk_full)
+        await rt.send("friend", "a", "nudge", {})
+        with pytest.raises(sqlite3.OperationalError):
+            await rt.tick()
+    assert "the provider's own words" in "".join(default_sink)
+
+
+@pytest.mark.asyncio
+async def test_run_forever_redacts_its_worker_logs_with_a_keeper(
+    tmp_path, monkeypatch, default_sink
+):
+    script = Scripted()
+    async with world(tmp_path, script) as (rt, _):
+        await rt.create("other", _spec())
+
+        async def crash(*_: Any) -> int:
+            raise ValueError(SECRET)
+
+        monkeypatch.setattr(rt, "_run_recipient", crash)
+        await rt.send("friend", "a", "nudge", {})
+        await rt.send("friend", "other", "note", {})
+        with pytest.raises(ValueError):
+            await asyncio.wait_for(rt.run_forever(poll_interval_s=0.01), 10)
+    text = "".join(default_sink)
+    assert "also crashed" in text
+    assert SECRET not in text
+
+
+@pytest.mark.asyncio
+async def test_an_inbound_payload_stays_out_of_an_applications_traceback(
+    tmp_path, monkeypatch, default_sink
+):
+    # Short, because loguru cuts a variable's repr at 128 characters.
+    script = Scripted()
+    async with world(tmp_path, script) as (rt, keeper):
+        await keeper.grant("a", "c", "read_write", approved_by="owner")
+        _, _, store = rt._conn()
+
+        async def disk_full(*_: Any, **__: Any) -> None:
+            raise sqlite3.OperationalError("database or disk is full")
+
+        monkeypatch.setattr(store, "set_state", disk_full)
+        await rt.send("owner", "a", "nudge", {"n": "4417889012"})
+        with pytest.raises(sqlite3.OperationalError) as caught:
+            await rt.tick()
+        logger.opt(exception=caught.value).critical("run loop died")
+    frames = [f.name for f in traceback.extract_tb(caught.value.__traceback__)]
+    assert "_process_llm" not in frames and "_execute" not in frames
+    assert "4417889012" not in "".join(default_sink)
+
+
+@pytest.mark.asyncio
+async def test_a_code_assistants_payload_stays_out_of_an_applications_traceback(
+    tmp_path, monkeypatch, default_sink
+):
+    script = Scripted()
+    async with world(tmp_path, script) as (rt, _):
+        _, _, store = rt._conn()
+
+        async def disk_full(*_: Any, **__: Any) -> None:
+            raise sqlite3.OperationalError("database or disk is full")
+
+        monkeypatch.setattr(store, "set_state", disk_full)
+        await rt.send("owner", "planner", "note", {"n": "4417889012"})
+        with pytest.raises(sqlite3.OperationalError) as caught:
+            await rt.tick()
+        logger.opt(exception=caught.value).critical("run loop died")
+    assert "4417889012" not in "".join(default_sink)
+
+
+@pytest.mark.asyncio
+async def test_a_stray_cancel_that_cannot_be_recorded_is_logged_and_bare(
+    tmp_path, monkeypatch, default_sink
+):
+    async def stray_cancel() -> None:
+        raise asyncio.CancelledError
+
+    script = Scripted(before={1: stray_cancel})
+    async with world(tmp_path, script) as (rt, keeper):
+        await stored(keeper)
+
+        async def disk_full(*_: Any, **__: Any) -> None:
+            raise sqlite3.OperationalError("disk I/O error")
+
+        monkeypatch.setattr(rt, "_fail", disk_full)
+        await _crash_tick(rt)
+    assert "recording the failure of 'a' failed" in "".join(default_sink)
+
+
+@pytest.mark.asyncio
+async def test_a_gone_recipient_that_cannot_be_recorded_is_logged_and_bare(
+    tmp_path, monkeypatch, default_sink
+):
+    script = Scripted([[("other__note", {"text": "hi"})]])
+    async with world(tmp_path, script) as (rt, keeper):
+        await stored(keeper)
+        await rt.create("other", _spec())
+
+        async def retire() -> None:
+            await rt.retire("other")
+
+        async def disk_full(*_: Any, **__: Any) -> None:
+            raise sqlite3.OperationalError("disk I/O error")
+
+        script.before[2] = retire
+        monkeypatch.setattr(rt, "_fail", disk_full)
+        await rt.send("friend", "a", "nudge", {})
+        with pytest.raises(sqlite3.OperationalError):
+            await rt.tick()
+    assert "recording the failure of 'a' failed" in "".join(default_sink)
+
+
+# Refusals must not block an assistant for good
+
+
+def _node(**fields: Any) -> dict[str, Any]:
+    child = {"id": "t", "component_type": "markdown", "data": {"content": "fine"}, **fields}
+    return {"id": "root", "component_type": "layout", "children": [child]}
+
+
+@pytest.mark.asyncio
+async def test_a_record_key_does_not_refuse_a_layout_view(tmp_path):
+    script = Scripted([[("publish_view", {"name": "page", "root": _root("fine")})]])
+    async with world(tmp_path, script) as (rt, keeper):
+        await stored(keeper, {"children": ["Ann", "Bo"]})
+        await wake(rt)
+        assert await rt.list_views("a") == ["page"]
+
+
+@pytest.mark.asyncio
+async def test_a_record_key_does_not_refuse_a_state_key(tmp_path):
+    script = Scripted([[("update_state", {"patch": {"status": "ok"}})]])
+    async with world(tmp_path, script) as (rt, keeper):
+        await stored(keeper, {"status": "x"})
+        await wake(rt)
+        assert (await rt.get("a")).state == {"status": "ok"}
+
+
+@pytest.mark.parametrize("root", [_node(id="status"), _node(data={"content": "status report"})])
+@pytest.mark.asyncio
+async def test_a_record_key_does_not_refuse_a_views_text(tmp_path, root):
+    script = Scripted([[("publish_view", {"name": "page", "root": root})]])
+    async with world(tmp_path, script) as (rt, keeper):
+        await stored(keeper, {"status": "x"})
+        await wake(rt)
+        assert await rt.list_views("a") == ["page"]
+
+
+@pytest.mark.asyncio
+async def test_a_dict_key_in_a_views_data_is_not_text(tmp_path):
+    """Pinned because the docs say so: a value used as such a key is not matched."""
+    child = {"id": "t", "component_type": "json_viewer", "data": {"data": {SECRET: 1}}}
+    root = {"id": "root", "component_type": "layout", "children": [child]}
+    script = Scripted([[("publish_view", {"name": "page", "root": root})]])
+    async with world(tmp_path, script) as (rt, keeper):
+        await stored(keeper)
+        await wake(rt)
+        assert await rt.list_views("a") == ["page"], script.results("publish_view")
+
+
+@pytest.mark.asyncio
+async def test_a_value_already_held_in_state_may_be_sent_back(tmp_path):
+    initial = {"events": [{"status": "active"}], "plan": {"s": "active", "n": 1}}
+    script = Scripted(
+        [
+            [("update_state", {"patch": {"events": [{"status": "active"}, {"status": "new"}]}})],
+            [("update_state", {"patch": {"plan": {"s": "active", "n": 3}}})],
+            [("update_state", {"patch": {"mood": "inactive"}})],
+            [("update_state", {"patch": {"mood": "calm"}})],
+        ]
+    )
+    async with world(tmp_path, script) as (rt, keeper):
+        await rt.create("b", _spec().model_copy(update={"initial_state": initial}))
+        await keeper.grant("b", "c", "read_write", approved_by="owner")
+        await keeper.write("b", "c", "membership", {"state": "active"})
+        await rt.send("friend", "b", "nudge", {})
+        assert await rt.tick() == 1
+        state = (await rt.get("b")).state
+    assert script.results("update_state") == [
+        "updated: events",
+        "updated: plan",
+        LEAK.format("membership"),  # new text around it: the model can rephrase
+        "updated: mood",
+    ]
+    assert state == {
+        "events": [{"status": "active"}, {"status": "new"}],
+        "plan": {"s": "active", "n": 3},
+        "mood": "calm",
+    }
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"n": f"{SECRET} again"},  # a held string inside a new one
+        {SECRET: 2},  # a key is not a leaf, even if state has it
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_value_new_to_state_is_refused_even_if_state_holds_it(tmp_path, patch):
+    initial = {"held": SECRET, SECRET: 1}
+    script = Scripted([[("update_state", {"patch": patch})]])
+    async with world(tmp_path, script) as (rt, keeper):
+        await rt.create("b", _spec().model_copy(update={"initial_state": initial}))
+        await keeper.grant("b", "c", "read_write", approved_by="owner")
+        await keeper.write("b", "c", "note", {"t": SECRET})
+        await rt.send("friend", "b", "nudge", {})
+        assert await rt.tick() == 1
+        assert (await rt.get("b")).state == initial
+    assert script.results("update_state") == [LEAK.format("note")]
+
+
+@pytest.mark.asyncio
+async def test_a_string_held_exactly_may_move_within_state(tmp_path):
+    script = Scripted([[("update_state", {"patch": {"moved": SECRET}})]])
+    async with world(tmp_path, script) as (rt, keeper):
+        initial = {"held": SECRET}
+        await rt.create("b", _spec().model_copy(update={"initial_state": initial}))
+        await keeper.grant("b", "c", "read_write", approved_by="owner")
+        await keeper.write("b", "c", "note", {"t": SECRET})
+        await rt.send("friend", "b", "nudge", {})
+        assert await rt.tick() == 1
+    assert script.results("update_state") == ["updated: moved"]  # nothing new disclosed
+
+
+@pytest.mark.parametrize(
+    ("patch", "after"),
+    [
+        ({SECRET: None}, {"held": SECRET, "deep": {SECRET: 1}}),
+        ({"held": None}, {SECRET: 1, "deep": {SECRET: 1}}),
+        ({"deep": {SECRET: None}}, {SECRET: 1, "held": SECRET, "deep": {}}),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_removal_always_works(tmp_path, patch, after):
+    initial = {SECRET: 1, "held": SECRET, "deep": {SECRET: 1}}
+    script = Scripted([[("update_state", {"patch": patch})]])
+    async with world(tmp_path, script) as (rt, keeper):
+        await rt.create("b", _spec().model_copy(update={"initial_state": initial}))
+        await keeper.grant("b", "c", "read_write", approved_by="owner")
+        await keeper.write("b", "c", "note", {"t": SECRET})
+        await rt.send("friend", "b", "nudge", {})
+        assert await rt.tick() == 1
+        assert (await rt.get("b")).state == after
+
+
+@pytest.mark.asyncio
+async def test_a_null_inside_a_list_is_not_a_removal(tmp_path):
+    # Merge patch replaces a list whole, so this key would be stored.
+    script = Scripted([[("update_state", {"patch": {"l": [{SECRET: None}]}})]])
+    async with world(tmp_path, script) as (rt, keeper):
+        await stored(keeper)
+        await wake(rt)
+        assert (await rt.get("a")).state == {}
+    assert script.results("update_state") == [LEAK.format("note")]
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        {"name": "page", "root": _node(data={"content": SECRET})},
+        {"name": "page", "root": _node(id="unique-secret-123")},
+        {"name": "page", "root": _node(hints={"group": SECRET})},
+    ],
+    ids=["data", "id", "group"],
+)
+@pytest.mark.asyncio
+async def test_a_stored_value_in_a_nodes_values_is_refused(tmp_path, call):
+    script = Scripted([[("publish_view", call)]])
+    async with world(tmp_path, script) as (rt, keeper):
+        await stored(keeper)
+        await wake(rt)
+        assert await rt.list_views("a") == []
+    assert script.results("publish_view") == [LEAK.format("note")]
+
+
+@pytest.mark.asyncio
+async def test_a_stored_value_in_a_binding_path_is_refused(tmp_path):
+    root = _node(data={}, bindings={"content": "state.secret_word_77"})
+    script = Scripted([[("publish_view", {"name": "page", "root": root})]])
+    async with world(tmp_path, script) as (rt, keeper):
+        await stored(keeper, {"text": "secret_word_77"})
+        await wake(rt)
+        assert await rt.list_views("a") == []
+    assert script.results("publish_view") == [LEAK.format("note")]
+
+
+@pytest.mark.asyncio
+async def test_a_views_version_is_checked(tmp_path):
+    call = {"name": "page", "root": _root("fine"), "version": 4417889012}
+    script = Scripted([[("publish_view", call)]])
+    async with world(tmp_path, script) as (rt, keeper):
+        await stored(keeper, {"account": "4417889012"})
+        await wake(rt)
+        assert await rt.list_views("a") == []
+    assert script.results("publish_view") == [LEAK.format("note")]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"kind": "checklist"},  # a block type
+        {"size": "compact"},  # a hint
+        {"look": "primary"},  # a hint
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_views_vocabulary_is_not_text(tmp_path, value):
+    root = _root("fine")
+    root["children"][0]["hints"] = {"importance": "primary", "size": "compact"}
+    script = Scripted([[("publish_view", {"name": "page", "root": root})]])
+    async with world(tmp_path, script) as (rt, keeper):
+        await stored(keeper, value)
+        await wake(rt)
+        assert await rt.list_views("a") == ["page"]
+
+
+@pytest.mark.asyncio
+async def test_a_view_gets_no_exception_for_what_state_holds(tmp_path):
+    script = Scripted([[("publish_view", {"name": "page", "root": _root(SECRET)})]])
+    async with world(tmp_path, script) as (rt, keeper):
+        initial = {"held": SECRET}
+        await rt.create("b", _spec().model_copy(update={"initial_state": initial}))
+        await keeper.grant("b", "c", "read_write", approved_by="owner")
+        await keeper.write("b", "c", "note", {"t": SECRET})
+        await rt.send("friend", "b", "nudge", {})
+        assert await rt.tick() == 1
+        assert await rt.list_views("b") == []
+    assert script.results("publish_view") == [LEAK.format("note")]
+
+
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("planner__note", {"text": "status"}),
+        ("compartment_write", {"compartment": "c", "label": "status", "value": {"x": "y"}}),
+    ],
+)
+@pytest.mark.asyncio
+async def test_sends_and_labels_still_match_record_keys(tmp_path, tool, args):
+    script = Scripted([[(tool, args)]])
+    async with world(tmp_path, script) as (rt, keeper):
+        await stored(keeper, {"status": "x"})
+        await wake(rt)
+    assert script.results(tool) == [LEAK.format("note")]
+
+
+def test_outgoing_text_can_leave_dict_keys_out():
+    assert outgoing_text({"k": "v", "n": {"m": ["w", 1]}}, keys=False) == "v\nw\n1"
 
 
 # Prompts, owner addresses, redelivery

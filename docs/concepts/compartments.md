@@ -111,7 +111,7 @@ A ticket works once, for `ticket_ttl_s` seconds (default 300). `redeem` refuses 
 
 ## Leak check
 
-`leak_check(assistant, text)` returns the labels whose stored strings appear in `text`, looking only in compartments the assistant can read. It checks string values and dict keys, nested ones included. Both sides are normalized first (`NFKC`, casefold, runs of whitespace collapsed), so case, line wrapping, spacing and Unicode form do not hide a match. Strings under six characters after normalizing are skipped. A hit is audited against its record, with `allowed=False`.
+`leak_check(assistant, text, match_keys=True)` returns the labels whose stored strings appear in `text`, looking only in compartments the assistant can read. It checks string values and dict keys, nested ones included; `match_keys=False` leaves the keys out. Both sides are normalized first (`NFKC`, casefold, runs of whitespace collapsed), so case, line wrapping, spacing and Unicode form do not hide a match. Strings under six characters after normalizing are skipped. A hit is audited against its record, with `allowed=False`.
 
 **It compares whole stored strings, and that has two costs:**
 
@@ -213,12 +213,14 @@ A wrongly typed tool argument goes back to the model through pydantic-ai's retri
 
 **What is checked.** For an assistant with a read grant, these tools run `leak_check` first, and a hit means nothing changes:
 
-- `reply_to_message` and contract tools, on the payload and a reply's message type;
-- `update_state`, on the patch;
-- `publish_view`, on the view's name and tree, because a value in a view, or in state a view binds to, reaches the owner's screen with no fresh confirmation, which is what a [release](#release) exists to require;
-- `compartment_write`, on the label, because `pointers()` shows a label without any grant.
+- `reply_to_message` and contract tools, on the payload and a reply's message type, against stored values and record keys, because a send crosses to another assistant;
+- `compartment_write`, on the label, the same way, because `pointers()` shows a label without any grant;
+- `update_state`, on the patch's keys and values, against stored values only. A key set to `null` is skipped, because a removal must always work, and so is any string the state already holds exactly, because that says nothing new and lists are replaced whole;
+- `publish_view`, against stored values only, on the view's name, version and the values typed into its nodes: ids, `data` values, binding paths and the hint group. Block types, hint levels and dict keys aren't text. There is no exception for what state holds, because a value in a view reaches the owner's screen with no fresh confirmation, which is what a [release](#release) exists to require.
 
-The check sees every decoded string, dict key and `str()` of every number and bool, in document order, joined into one text. This is not the JSON, which escapes non-ASCII, quotes and newlines, so that real values would miss. On a hit the tool returns `ERROR: this would reveal stored private information (<labels>); say what changed, not the private detail`. If the check can't run because a record can't be decrypted, the tool refuses too, and any other keeper failure fails the run, so nothing is kept. `remember_run` applies the same check to the run's output and message types, and skips storing them with a warning that names the assistant only. A short common stored value can refuse an innocent state change or view, as it can a send; the model sees why and can rephrase.
+The check sees every decoded string and `str()` of every number and bool, in document order, joined into one text. This is not the JSON, which escapes non-ASCII, quotes and newlines, so that real values would miss. On a hit the tool returns `ERROR: this would reveal stored private information (<labels>); say what changed, not the private detail. This was not accepted: do not retry it unchanged. Leave the value out or refer to the record by its label; if the match may be an ordinary word, rephrase.` If the check can't run because a record can't be decrypted, the tool refuses too, and any other keeper failure fails the run, so nothing is kept. `remember_run` applies the send's check to the run's output and message types, and skips storing them with a warning that names the assistant only.
+
+**What the state and view rules leave.** A stored key such as `{"diabetes": true}` isn't matched in state or views, though it is in sends and labels. A value used as a dict key inside a view's `data` isn't matched. A string state already holds can be repeated or moved within state. And a short common stored value can still refuse new text: a stored `active` refuses a new `inactive`. The model can rephrase that, unless a `state_schema` requires that exact value, and then the field can't be newly set until the record changes. The same goes for a state key equal to a stored value: patches to it are refused, though removing it works.
 
 **What this guarantees is the literal stored value, as a string of six characters or more.** Numbers and shorter strings are not matched, so a stored `{"account": 4417889012}` passes in a sentence: store it as a string to have it matched. Everything in [Leak check](#leak-check) still applies: a paraphrase, a fragment of a longer value, an encoding or a translation gets through. In addition, the check does not cover:
 
@@ -253,7 +255,7 @@ Logs name records and actors. Values, labels and ticket ids stay out of logs and
 
 Some of this is yours to set up, because a tool that captures variables sees your own code's too:
 
-- Set loguru's `diagnose=False` on your sinks in production. It is on by default and prints the variables on each traceback line, and Orqest can't control your sinks. Orqest's own crash logs in the assistant runtime carry a traceback as text, with no values. When a database failure leaves `tick()` or `run_forever()`, the exception has lost the run's frames, but the frames above still name the assistant's record and batch, so a handler of yours that logs it with `exception=` and `diagnose=True` prints those.
+- Set loguru's `diagnose=False` on your sinks in production. It is on by default and prints the variables on each traceback line, and Orqest can't control your sinks. With a keeper, Orqest's own crash logs in the assistant runtime carry only frames (file, line, function) and exception type names for the whole chain, with message text only for `sqlite3.Error` and `OSError`, because a message can hold a value: pydantic's `input_value=...`, or a provider's echo. Without a keeper they carry the full text. When a database failure leaves `tick()` or `run_forever()`, the exception has lost its chain and the frames that name a run's arguments, state and batch, but anything your own handler holds is still yours to keep out of a log.
 - Turn off local-variable capture in Sentry (`include_local_variables=False`) and do not use `traceback`'s `capture_locals=True`, since either can record a `value` passed to `write` or a record you are holding.
 - Do not log a validation error's `errors()` or `json()`. The models keep input out of the error's text only; those two still contain it.
 
