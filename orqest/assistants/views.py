@@ -49,6 +49,10 @@ class ViewStore:
             (address, spec.name, spec.model_dump_json(), to_iso(datetime.now(UTC))),
         )
 
+    async def delete(self, address: str, name: str) -> None:
+        """Remove ``address``'s view named ``name`` (a no-op if absent)."""
+        await self._db.execute("DELETE FROM views WHERE address=? AND name=?", (address, name))
+
     async def get(self, address: str, name: str) -> ViewSpec | None:
         """Fetch one view, or ``None`` if absent or undecodable."""
         cur = await self._db.execute(
@@ -68,13 +72,18 @@ class ViewStore:
         return [v for v in views if v is not None]
 
     async def snapshot(self, address: str, version: int) -> None:
-        """Copy all of ``address``'s current views under ``version`` (replacing its rows)."""
+        """Copy ``address``'s current views under ``version`` (replacing its rows).
+
+        Artifact views (``art-*``) are not copied: artifacts have their own lifecycle,
+        and a rollback must not undo or resurrect them.
+        """
         await self._db.execute(
             "DELETE FROM view_versions WHERE address=? AND version=?", (address, version)
         )
         await self._db.execute(
             "INSERT INTO view_versions (address, version, name, spec_json)"
-            " SELECT address, ?, name, spec_json FROM views WHERE address=?",
+            " SELECT address, ?, name, spec_json FROM views"
+            " WHERE address=? AND substr(name, 1, 4) != 'art-'",
             (version, address),
         )
 
@@ -93,8 +102,12 @@ class ViewStore:
         specs = [v for v in decoded if v is not None]
         if not specs:
             return False
-        await self._db.execute("DELETE FROM views WHERE address=?", (address,))
+        await self._db.execute(
+            "DELETE FROM views WHERE address=? AND substr(name, 1, 4) != 'art-'", (address,)
+        )
         for spec in specs:
+            if spec.name.startswith("art-"):
+                continue
             await self.put(address, spec)
         return True
 

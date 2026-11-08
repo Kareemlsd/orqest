@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import json
 from collections.abc import Awaitable, Callable, Iterable
-from datetime import datetime, timedelta
+from datetime import datetime
 from itertools import islice
 from typing import Any, Protocol
 
@@ -157,9 +157,9 @@ class WakeContext:
         stored_views: The assistant's views as stored before this wake. Only
             the LLM ``update_state`` tool reads them (to report views a
             patch breaks); the runtime passes them for llm assistants.
-        artifact_owner: Async lookup of the address that owns an artifact id (or
-            ``None``), which the LLM artifact tools use to refuse early. The
-            commit checks again.
+        artifact_status: Async lookup of the status of this assistant's artifact
+            ``id`` (or ``None`` if it has none), which the LLM artifact tools use to
+            refuse early. The commit checks again.
     """
 
     def __init__(
@@ -174,7 +174,7 @@ class WakeContext:
         ui_registry: ComponentRegistry | None = None,
         base_context: dict[str, Any] | None = None,
         stored_views: list[ViewSpec] | None = None,
-        artifact_owner: Callable[[str], Awaitable[str | None]] | None = None,
+        artifact_status: Callable[[str], Awaitable[str | None]] | None = None,
     ) -> None:
         self.address = address
         self.now = now
@@ -189,7 +189,7 @@ class WakeContext:
         self._views: dict[str, ViewSpec] = {}
         self._stored_views = {v.name: v for v in stored_views or []}
         self._artifacts: dict[str, ArtifactShow | None] = {}
-        self._artifact_owner = artifact_owner
+        self._artifact_status = artifact_status
 
     @property
     def outbox(self) -> list[Message]:
@@ -352,7 +352,6 @@ class WakeContext:
             source_refs=source_refs,
             approval_requirements=approval_requirements,
         )
-        expires_at = None
         if expires_in_s is not None:
             if (
                 isinstance(expires_in_s, bool)
@@ -360,7 +359,6 @@ class WakeContext:
                 or not 0 < expires_in_s <= MAX_EXPIRY_S
             ):
                 raise ValueError(f"expires_in_s must be between 0 and {MAX_EXPIRY_S} seconds")
-            expires_at = self.now + timedelta(seconds=expires_in_s)
         spec = ViewSpec(name=view_name_for(artifact_id), root=root)
         try:
             spec = ViewSpec.model_validate_json(spec.model_dump_json())
@@ -368,28 +366,33 @@ class WakeContext:
             raise TypeError(f"artifact {artifact_id!r} is not JSON-serialisable: {exc}") from exc
         warnings = self._check_view(spec)
         self._artifacts[artifact_id] = ArtifactShow(
-            root=spec.root, freshness=self.now, expires_at=expires_at, **fields
+            root=spec.root, freshness=self.now, expires_in_s=expires_in_s, **fields
         )
         return warnings
 
     def dismiss_artifact(self, artifact_id: str) -> None:
         """Buffer the dismissal of an artifact (a no-op at commit if it isn't on screen).
 
-        Dismissing an id shown earlier in the same wake drops that show.
+        Dismissing an id shown earlier in the same wake drops that show. A pinned
+        artifact can't be dismissed by the assistant: the commit leaves it as it is.
         """
         check_artifact_id(artifact_id)
         self._artifacts[artifact_id] = None
 
-    async def artifact_owner(self, artifact_id: str) -> str | None:
-        """The address that owns ``artifact_id``, or ``None`` (always, without a lookup)."""
-        if self._artifact_owner is None:
+    async def artifact_status(self, artifact_id: str) -> str | None:
+        """The status of this assistant's artifact ``artifact_id``, or ``None`` (no such one)."""
+        if self._artifact_status is None:
             return None
-        return await self._artifact_owner(artifact_id)
+        return await self._artifact_status(artifact_id)
+
+    def has_stored_view(self, name: str) -> bool:
+        """Whether a view named ``name`` was stored before this wake."""
+        return name in self._stored_views
 
     def _view_breaks(self, before: dict[str, Any], changed: Iterable[str]) -> list[str]:
         """Problems a state change from ``before`` to the working state adds to views.
 
-        Checks the stored views and those published in this wake (which
+        Checks the stored views and those published or shown as artifacts in this wake (which
         replace stored ones of the same name), skipping any view with no
         binding into ``state`` or one of the ``changed`` top-level keys. Each
         checked view is resolved against the base context with ``"state"``
@@ -401,6 +404,12 @@ class WakeContext:
         """
         changed = set(changed)
         views = {**self._stored_views, **self._views}
+        for artifact_id, shown in self._artifacts.items():
+            name = view_name_for(artifact_id)
+            if shown is None:
+                views.pop(name, None)
+            else:
+                views[name] = ViewSpec(name=name, root=shown.root)
         breaks: list[str] = []
         for name in sorted(views):
             spec = views[name]

@@ -23,7 +23,6 @@ EXPECTED = [
     "ViewSnapshot",
     "ViewValidationError",
     "merge_patch",
-    "ArtifactConflict",
     "ArtifactMeta",
     "UnknownArtifact",
 ]

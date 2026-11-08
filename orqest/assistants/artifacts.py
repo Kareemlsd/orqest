@@ -1,25 +1,32 @@
 """Artifact lifecycle over views: show, update, pin, dismiss and expire generated screens.
 
 An artifact is an ordinary view named ``art-<artifact_id>`` plus a row of
-lifecycle metadata in the assistants database. The row is written in the same
-transaction as the wake that showed it, so a failed wake shows nothing. The view
-keeps rendering after the artifact is dismissed or expired; only its status
-changes.
+lifecycle metadata in the assistants database, keyed by ``(address, artifact_id)``
+like views. The row is written in the same transaction as the wake that showed it,
+so a failed wake shows nothing.
+
+An artifact is live (its view is stored and emitted like any other) or frozen: when it
+is dismissed or expires, or its assistant retires, its tree is resolved once and kept
+as a snapshot and its view is removed. A frozen artifact costs a live assistant
+nothing, and renders from its snapshot.
 """
 
 from __future__ import annotations
 
 import json
-from datetime import datetime
+import unicodedata
+from datetime import datetime, timedelta
 from typing import Any, Literal
 
 import aiosqlite
-from pydantic import BaseModel, Field
+from loguru import logger
+from pydantic import BaseModel, Field, ValidationError
 
 from orqest.assistants._db import from_iso, to_iso
 from orqest.assistants.views import ViewStore
 from orqest.sandbox._identifiers import check_identifier
-from orqest.ui.view import ViewNode, ViewSpec
+from orqest.ui.registry import ComponentRegistry
+from orqest.ui.view import ResolvedView, ViewNode, ViewSpec, fallback_view, resolve_view
 
 ARTIFACT_VIEW_PREFIX = "art-"
 """Views with this prefix belong to artifacts; ``publish_view`` refuses the names."""
@@ -27,6 +34,7 @@ ARTIFACT_VIEW_PREFIX = "art-"
 MAX_ARTIFACT_ID_CHARS = 64 - len(ARTIFACT_VIEW_PREFIX)
 """Longest id: the view name ``art-<id>`` must itself be a valid identifier."""
 
+MAX_PROMPT_ARTIFACTS = 20
 MAX_TEXT_CHARS = 500
 MAX_LIST_ITEMS = 20
 MAX_ITEM_CHARS = 200
@@ -39,8 +47,8 @@ class UnknownArtifact(LookupError):
     """No artifact has this id."""
 
 
-class ArtifactConflict(ValueError):
-    """An artifact id belongs to another assistant, or collides with one of its views."""
+class ArtifactViewCollision(ValueError):
+    """An artifact id names a view of the assistant that is not an artifact's."""
 
 
 class ArtifactMeta(BaseModel):
@@ -59,6 +67,7 @@ class ArtifactMeta(BaseModel):
     freshness: datetime | None = None
     expires_at: datetime | None = None
     status: ArtifactStatus
+    frozen: bool = False
     search_text: str
     created_at: datetime
     updated_at: datetime
@@ -76,7 +85,7 @@ class ArtifactShow(BaseModel):
     approval_requirements: list[str] = Field(default_factory=list)
     source_refs: list[str] = Field(default_factory=list)
     freshness: datetime
-    expires_at: datetime | None = None
+    expires_in_s: float | None = None
 
 
 class ArtifactChange(BaseModel):
@@ -99,9 +108,19 @@ def check_artifact_id(artifact_id: str) -> None:
         raise ValueError(f"artifact id is longer than {MAX_ARTIFACT_ID_CHARS} characters")
 
 
+def _encodes(value: str) -> bool:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _text(value: Any, what: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{what} must be a non-empty string")
+    if not _encodes(value):
+        raise ValueError(f"{what} is not valid text")
     if len(value) > MAX_TEXT_CHARS:
         raise ValueError(f"{what} is longer than {MAX_TEXT_CHARS} characters")
     return value
@@ -113,7 +132,12 @@ def _strings(values: Any, what: str) -> list[str]:
     if not isinstance(values, list | tuple) or len(values) > MAX_LIST_ITEMS:
         raise ValueError(f"{what} must be a list of at most {MAX_LIST_ITEMS} strings")
     for item in values:
-        if not isinstance(item, str) or not item or len(item) > MAX_ITEM_CHARS:
+        if (
+            not isinstance(item, str)
+            or not item
+            or len(item) > MAX_ITEM_CHARS
+            or not _encodes(item)
+        ):
             raise ValueError(
                 f"{what} items must be non-empty strings of at most {MAX_ITEM_CHARS} characters"
             )
@@ -147,7 +171,7 @@ def checked_fields(
     }
 
 
-def leak_text(spec: ViewSpec, shown: dict[str, Any]) -> list[Any]:
+def leak_text(shown: dict[str, Any]) -> list[Any]:
     """The words a ``show_artifact`` puts on the owner's screen besides its tree."""
     return [
         shown["title"],
@@ -158,11 +182,21 @@ def leak_text(spec: ViewSpec, shown: dict[str, Any]) -> list[Any]:
     ]
 
 
+MAX_SEARCH_TERMS = 20
+MAX_SEARCH_CHARS = 1000
+MAX_SEARCH_LIMIT = 100
+
 _COLUMNS = (
     "artifact_id, address, view_name, intent, title, version, source_refs_json,"
     " allowed_actions_json, approval_requirements_json, a11y_label, freshness,"
     " expires_at, status, search_text, created_at, updated_at"
 )
+_SELECT = f"SELECT {_COLUMNS}, snapshot IS NOT NULL AS frozen FROM artifacts"
+
+
+def normalized(text: str) -> str:
+    """``text`` as stored and searched: NFKC then case-folded (SQLite ``LIKE`` folds only ASCII)."""
+    return unicodedata.normalize("NFKC", text).casefold()
 
 
 def _meta(row: aiosqlite.Row) -> ArtifactMeta:
@@ -180,6 +214,7 @@ def _meta(row: aiosqlite.Row) -> ArtifactMeta:
         freshness=from_iso(row["freshness"]) if row["freshness"] else None,
         expires_at=from_iso(row["expires_at"]) if row["expires_at"] else None,
         status=row["status"],
+        frozen=bool(row["frozen"]),
         search_text=row["search_text"],
         created_at=from_iso(row["created_at"]),
         updated_at=from_iso(row["updated_at"]),
@@ -194,79 +229,153 @@ class ArtifactStore:
     """Artifact rows over the ``artifacts`` table.
 
     No method commits; callers wrap calls in :func:`orqest.assistants._db.transaction`.
+    A row that fails to decode is skipped and logged once.
 
     Args:
         db: Connection from :func:`orqest.assistants._db.open_db`.
-        views: Where the artifacts' trees live.
+        views: Where live artifacts' trees live.
+        registry: Components a frozen tree is resolved against.
     """
 
-    def __init__(self, db: aiosqlite.Connection, views: ViewStore) -> None:
+    def __init__(
+        self, db: aiosqlite.Connection, views: ViewStore, registry: ComponentRegistry
+    ) -> None:
         self._db = db
         self._views = views
+        self._registry = registry
+        self._reported_corrupt: set[tuple[str, str]] = set()
 
-    async def get(self, artifact_id: str) -> ArtifactMeta | None:
+    def _decode(self, row: aiosqlite.Row) -> ArtifactMeta | None:
+        try:
+            return _meta(row)
+        except (ValueError, TypeError, KeyError, ValidationError) as exc:
+            key = (row["address"], row["artifact_id"])
+            if key not in self._reported_corrupt:
+                self._reported_corrupt.add(key)
+                logger.error(
+                    "artifact {i!r} of {a!r} could not be decoded; skipped: {e}",
+                    i=key[1],
+                    a=key[0],
+                    e=type(exc).__name__,
+                )
+            return None
+
+    async def _fetch(self, sql: str, args: Any = ()) -> list[ArtifactMeta]:
+        cur = await self._db.execute(sql, args)
+        metas = [self._decode(r) for r in await cur.fetchall()]
+        return [m for m in metas if m is not None]
+
+    async def get(self, address: str, artifact_id: str) -> ArtifactMeta | None:
         """One artifact, or ``None``."""
+        found = await self._fetch(
+            _SELECT + " WHERE address=? AND artifact_id=?", (address, artifact_id)
+        )
+        return found[0] if found else None
+
+    async def snapshot(self, address: str, artifact_id: str) -> ResolvedView | None:
+        """A frozen artifact's resolved tree, or ``None`` (live, unknown or undecodable)."""
         cur = await self._db.execute(
-            f"SELECT {_COLUMNS} FROM artifacts WHERE artifact_id=?", (artifact_id,)
+            "SELECT snapshot FROM artifacts WHERE address=? AND artifact_id=?",
+            (address, artifact_id),
         )
         row = await cur.fetchone()
-        return None if row is None else _meta(row)
+        if row is None or row["snapshot"] is None:
+            return None
+        try:
+            return ResolvedView.model_validate_json(row["snapshot"])
+        except ValueError:
+            logger.error(
+                "snapshot of artifact {i!r} of {a!r} is undecodable", i=artifact_id, a=address
+            )
+            return None
 
-    async def list(self, *, status: set[str] | None = None) -> list[ArtifactMeta]:
-        """Artifacts newest-updated first, optionally only those with a status in ``status``."""
-        sql, args = f"SELECT {_COLUMNS} FROM artifacts", []
+    async def list(
+        self,
+        *,
+        status: set[str] | None = None,
+        address: str | None = None,
+        limit: int | None = None,
+    ) -> list[ArtifactMeta]:
+        """Artifacts newest-updated first, optionally filtered by status set and address."""
+        where, args = [], []
         if status is not None:
             if not status:
                 return []
-            sql += f" WHERE status IN ({','.join('?' * len(status))})"
-            args = sorted(status)
-        cur = await self._db.execute(sql + " ORDER BY updated_at DESC, artifact_id", args)
-        return [_meta(r) for r in await cur.fetchall()]
+            where.append(f"status IN ({','.join('?' * len(status))})")
+            args += sorted(status)
+        if address is not None:
+            where.append("address=?")
+            args.append(address)
+        sql = _SELECT + (" WHERE " + " AND ".join(where) if where else "")
+        sql += " ORDER BY updated_at DESC, address, artifact_id"
+        if limit is not None:
+            sql += " LIMIT ?"
+            args.append(limit)
+        return await self._fetch(sql, args)
 
     async def search(self, query: str, *, limit: int = 20) -> list[ArtifactMeta]:
-        """Artifacts whose title and intent contain every word of ``query`` (any status)."""
-        terms = query.split()
-        if not terms or limit <= 0:
+        """Artifacts whose title and intent contain every word of ``query`` (any status).
+
+        Words are matched after NFKC and case folding; only the first
+        :data:`MAX_SEARCH_TERMS` words of the first :data:`MAX_SEARCH_CHARS` characters
+        count, and ``limit`` is clamped to 1..:data:`MAX_SEARCH_LIMIT`.
+        """
+        if not _encodes(query):
             return []
+        terms = normalized(query[:MAX_SEARCH_CHARS]).split()[:MAX_SEARCH_TERMS]
+        if not terms:
+            return []
+        limit = max(1, min(limit, MAX_SEARCH_LIMIT))
         where = " AND ".join("search_text LIKE ? ESCAPE '\\'" for _ in terms)
-        cur = await self._db.execute(
-            f"SELECT {_COLUMNS} FROM artifacts WHERE {where}"
-            " ORDER BY updated_at DESC, artifact_id LIMIT ?",
+        return await self._fetch(
+            _SELECT + f" WHERE {where} ORDER BY updated_at DESC, address, artifact_id LIMIT ?",
             [*(_like(t) for t in terms), limit],
         )
-        return [_meta(r) for r in await cur.fetchall()]
 
     async def apply(
-        self, address: str, ops: dict[str, ArtifactShow | None], now: datetime
+        self,
+        address: str,
+        ops: dict[str, ArtifactShow | None],
+        now: datetime,
+        context: dict[str, Any],
     ) -> list[ArtifactChange]:
         """Commit a wake's buffered shows (``ArtifactShow``) and dismissals (``None``).
 
+        A dismissal freezes the artifact against ``context`` and does nothing to a
+        pinned or already frozen one. A show makes it live and active again (a pinned
+        one stays pinned); its deadline is ``expires_in_s`` from ``now``, or the one it
+        has if it is live and the show gives none.
+
         Raises:
-            ArtifactConflict: If an id belongs to another assistant, or names a view
-                of ``address`` that is not an artifact's.
+            ArtifactViewCollision: If an id with no row names a view of ``address``.
         """
         changes: list[ArtifactChange] = []
         for artifact_id, op in ops.items():
-            row = await self.get(artifact_id)
-            if row is not None and row.address != address:
-                raise ArtifactConflict(f"artifact id {artifact_id!r} belongs to another assistant")
+            row = await self.get(address, artifact_id)
             if op is None:
-                if row is not None and row.status in ("active", "pinned"):
-                    await self._set_status(artifact_id, "dismissed", now)
+                if row is not None and row.status == "active":
+                    await self.freeze(row, "dismissed", now, context)
                     changes.append(
                         ArtifactChange(
                             event_type="ui.artifact.dismiss",
-                            meta=row.model_copy(update={"status": "dismissed", "updated_at": now}),
+                            meta=row.model_copy(
+                                update={"status": "dismissed", "frozen": True, "updated_at": now}
+                            ),
                         )
                     )
                 continue
             name = view_name_for(artifact_id)
             if row is None and await self._views.get(address, name) is not None:
-                raise ArtifactConflict(f"artifact id {artifact_id!r} collides with a view")
+                raise ArtifactViewCollision(f"artifact id {artifact_id!r} names an existing view")
             version = 1 if row is None else row.version + 1
             status: ArtifactStatus = (
                 "pinned" if row is not None and row.status == "pinned" else "active"
             )
+            if op.expires_in_s is not None:
+                expires_at = now + timedelta(seconds=op.expires_in_s)
+            else:
+                live = row is not None and not row.frozen and row.status in ("active", "pinned")
+                expires_at = row.expires_at if live and row is not None else None
             spec = ViewSpec(name=name, root=op.root, version=version)
             await self._views.put(address, spec)
             meta = ArtifactMeta(
@@ -281,9 +390,9 @@ class ArtifactStore:
                 approval_requirements=op.approval_requirements,
                 a11y_label=op.a11y_label,
                 freshness=op.freshness,
-                expires_at=op.expires_at,
+                expires_at=expires_at,
                 status=status,
-                search_text=f"{op.title} {op.intent}",
+                search_text=normalized(f"{op.title} {op.intent}"),
                 created_at=row.created_at if row is not None else now,
                 updated_at=now,
             )
@@ -298,56 +407,115 @@ class ArtifactStore:
             )
         return changes
 
+    async def freeze(
+        self, row: ArtifactMeta, status: ArtifactStatus, now: datetime, context: dict[str, Any]
+    ) -> None:
+        """Resolve ``row``'s tree against ``context``, keep it as the snapshot and remove the view.
+
+        Sets ``status``. Does nothing to the snapshot of an already frozen artifact.
+        """
+        if not row.frozen:
+            spec = await self._views.get(row.address, row.view_name)
+            resolved = resolve_view(spec or fallback_view(row.view_name), self._registry, context)
+            await self._db.execute(
+                "UPDATE artifacts SET snapshot=? WHERE address=? AND artifact_id=?",
+                (resolved.model_dump_json(), row.address, row.artifact_id),
+            )
+            await self._views.delete(row.address, row.view_name)
+        await self._set_status(row.address, row.artifact_id, status, now)
+
+    async def freeze_all(
+        self, address: str, now: datetime, context: dict[str, Any]
+    ) -> list[ArtifactChange]:
+        """Freeze every live artifact of ``address`` (a retiring assistant's).
+
+        An active one is dismissed; a pinned one stays pinned. Returns the dismissals.
+        """
+        changes = []
+        for row in await self.list(address=address, status={"active", "pinned"}):
+            if row.frozen:
+                continue
+            target: ArtifactStatus = "pinned" if row.status == "pinned" else "dismissed"
+            await self.freeze(row, target, now, context)
+            if target == "dismissed":
+                meta = row.model_copy(
+                    update={"status": "dismissed", "frozen": True, "updated_at": now}
+                )
+                changes.append(ArtifactChange(event_type="ui.artifact.dismiss", meta=meta))
+        return changes
+
     async def set_pinned(
-        self, artifact_id: str, pinned: bool, now: datetime
+        self, address: str, artifact_id: str, pinned: bool, now: datetime
     ) -> tuple[ArtifactMeta, bool]:
         """Pin or unpin; returns the artifact and whether it changed.
 
+        Any artifact can be pinned, a frozen one keeping its snapshot. Unpinning one that
+        isn't pinned does nothing. Unpinning a pinned one returns a frozen one to
+        ``dismissed`` and a live one to ``active``, where its old deadline applies again.
+
         Raises:
             UnknownArtifact: If there is no such artifact.
-            ValueError: If it is dismissed or expired.
         """
-        row = await self.get(artifact_id)
+        row = await self.get(address, artifact_id)
         if row is None:
             raise UnknownArtifact(artifact_id)
-        if row.status in ("dismissed", "expired"):
-            raise ValueError(f"artifact {artifact_id!r} is {row.status}; it can't be pinned")
-        target: ArtifactStatus = "pinned" if pinned else "active"
+        if pinned:
+            target: ArtifactStatus = "pinned"
+        elif row.status == "pinned":
+            target = "dismissed" if row.frozen else "active"
+        else:
+            return row, False
         if row.status == target:
             return row, False
-        await self._set_status(artifact_id, target, now)
+        await self._set_status(address, artifact_id, target, now)
         return row.model_copy(update={"status": target, "updated_at": now}), True
 
-    async def expire_due(self, now: datetime) -> list[ArtifactMeta]:
-        """Mark active artifacts whose time has come ``expired``; return them (once each)."""
-        cur = await self._db.execute(
-            f"SELECT {_COLUMNS} FROM artifacts"
-            " WHERE status='active' AND expires_at IS NOT NULL AND expires_at<=?"
-            " ORDER BY expires_at, artifact_id",
+    async def due(self, now: datetime) -> list[ArtifactMeta]:
+        """Active artifacts whose deadline has come, oldest deadline first."""
+        return await self._fetch(
+            _SELECT + " WHERE status='active' AND expires_at IS NOT NULL AND expires_at<=?"
+            " ORDER BY expires_at, address, artifact_id",
             (to_iso(now),),
         )
-        rows = [_meta(r) for r in await cur.fetchall()]
-        for row in rows:
-            await self._set_status(row.artifact_id, "expired", now)
-        return [r.model_copy(update={"status": "expired", "updated_at": now}) for r in rows]
 
-    async def _set_status(self, artifact_id: str, status: ArtifactStatus, now: datetime) -> None:
+    async def expire(
+        self, address: str, artifact_id: str, now: datetime, context: dict[str, Any]
+    ) -> ArtifactMeta | None:
+        """Freeze and expire one artifact if it is still due; ``None`` if not (so once only)."""
+        row = await self.get(address, artifact_id)
+        if row is None or row.status != "active" or row.expires_at is None or row.expires_at > now:
+            return None
+        await self.freeze(row, "expired", now, context)
+        return row.model_copy(update={"status": "expired", "frozen": True, "updated_at": now})
+
+    async def delete(self, address: str, artifact_id: str) -> bool:
+        """Remove the row, its snapshot and its view; whether there was a row."""
+        cur = await self._db.execute(
+            "DELETE FROM artifacts WHERE address=? AND artifact_id=?", (address, artifact_id)
+        )
+        await self._views.delete(address, view_name_for(artifact_id))
+        return cur.rowcount > 0
+
+    async def _set_status(
+        self, address: str, artifact_id: str, status: ArtifactStatus, now: datetime
+    ) -> None:
         await self._db.execute(
-            "UPDATE artifacts SET status=?, updated_at=? WHERE artifact_id=?",
-            (status, to_iso(now), artifact_id),
+            "UPDATE artifacts SET status=?, updated_at=? WHERE address=? AND artifact_id=?",
+            (status, to_iso(now), address, artifact_id),
         )
 
     async def _upsert(self, m: ArtifactMeta) -> None:
         await self._db.execute(
             f"INSERT INTO artifacts ({_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
-            " ON CONFLICT(artifact_id) DO UPDATE SET"
+            " ON CONFLICT(address, artifact_id) DO UPDATE SET"
             " intent=excluded.intent, title=excluded.title, version=excluded.version,"
             " source_refs_json=excluded.source_refs_json,"
             " allowed_actions_json=excluded.allowed_actions_json,"
             " approval_requirements_json=excluded.approval_requirements_json,"
             " a11y_label=excluded.a11y_label, freshness=excluded.freshness,"
             " expires_at=excluded.expires_at, status=excluded.status,"
-            " search_text=excluded.search_text, updated_at=excluded.updated_at",
+            " search_text=excluded.search_text, updated_at=excluded.updated_at,"
+            " snapshot=NULL",
             (
                 m.artifact_id,
                 m.address,

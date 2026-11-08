@@ -1,12 +1,18 @@
 """Artifact lifecycle over views: show, update, pin, dismiss, expire, act."""
 
+import asyncio
+import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
 import pytest_asyncio
+from loguru import logger
 
 from orqest.assistants import (
     AssistantRuntime,
+    Contract,
+    ContractRegistry,
+    ContractViolation,
     UnknownArtifact,
     ViewValidationError,
 )
@@ -36,6 +42,18 @@ def tree(text: str = "hello") -> ViewNode:
 
 def root(text: str = "hello") -> dict:
     return tree(text).model_dump(mode="json")
+
+
+def tree_text(snapshot) -> str:
+    return json.dumps(snapshot.resolved.tree)
+
+
+def bare_ctx():
+    from orqest.assistants.context import WakeContext
+
+    return WakeContext(
+        address="coach", now=T0, state={}, state_schema=None, contracts=ContractRegistry()
+    )
 
 
 class Clock:
@@ -78,11 +96,30 @@ class Shower:
             self.actions.append(m.payload)
 
 
+class Fixed:
+    """Shows an artifact whose text is its own, never in a message."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    async def handle(self, m, ctx):
+        if m.type == "show":
+            ctx.show_artifact(
+                "plan", intent=self.text, title=self.text, a11y_label="a", root=tree(self.text)
+            )
+        else:
+            ctx.dismiss_artifact("plan")
+
+
 class Env:
     def __init__(self, rt: AssistantRuntime, clock: Clock, bus: EventBus, shower: Shower):
         self.rt, self.clock, self.bus, self.shower = rt, clock, bus, shower
         self.events: list[tuple[str, dict]] = []
         bus.subscribe_all(lambda e: self.events.append((e.event_type, e.data)))
+
+    async def dismiss(self, id="plan", address="coach") -> None:
+        await self.rt.send("app", address, "dismiss", {"id": id})
+        await self.rt.tick()
 
     async def show(self, id="plan", address="coach", **payload) -> None:
         await self.rt.send("app", address, "show", {"id": id, **payload})
@@ -113,13 +150,13 @@ async def test_show_creates_active_artifact_and_emits(env):
     assert (meta.status, meta.version, meta.title) == ("active", 1, "Plan")
     assert meta.expires_at == T0 + timedelta(seconds=60) and meta.freshness == T0
     assert meta.allowed_actions == ["done"] and meta.source_refs == ["s1"]
-    assert meta.search_text == "Plan show the plan"
+    assert meta.search_text == "plan show the plan"
     assert env.kinds() == ["ui.artifact.show"]
     assert [d for t, d in env.events if t == "ui.artifact.show"] == [
         {"artifact_id": "plan", "version": 1, "status": "active"}
     ]
     assert await env.rt.list_views("coach") == ["art-plan"]
-    assert await env.rt.render_view("coach", "art-plan")
+    assert "hello" in tree_text(await env.rt.render_view("coach", "art-plan"))
 
 
 async def test_show_same_id_updates_and_bumps_version(env):
@@ -143,14 +180,17 @@ async def test_same_id_twice_in_one_wake_last_wins_one_bump(env):
 
 
 async def test_dismiss_keeps_it_searchable_but_not_active(env):
-    await env.show(title="Evening swim")
+    await env.show(title="Evening review")
     await env.rt.send("app", "coach", "dismiss", {"id": "plan"})
     await env.rt.tick()
     assert await env.rt.list_artifacts(status={"active", "pinned"}) == []
     [found] = await env.rt.search_artifacts("evening")
     assert found.status == "dismissed" and found.version == 1
     assert env.kinds() == ["ui.artifact.show", "ui.artifact.dismiss"]
-    assert await env.rt.render_view("coach", "art-plan")  # still renders from its snapshot
+    snap = await env.rt.render_view("coach", "art-plan")  # from its snapshot
+    assert "hello" in tree_text(snap)
+    assert await env.rt.list_views("coach") == []
+    assert await env.rt._view_store().get("coach", "art-plan") is None
 
 
 async def test_dismissing_twice_or_unknown_emits_nothing(env):
@@ -183,7 +223,17 @@ async def test_expiry_marks_it_expired_and_emits_once(env):
     assert meta.status == "expired"
     assert env.kinds() == ["ui.artifact.show", "ui.artifact.expire"]
     assert await env.rt.search_artifacts("plan")
-    assert await env.rt.render_view("coach", "art-plan")
+    assert "hello" in tree_text(await env.rt.render_view("coach", "art-plan"))
+    assert await env.rt.list_views("coach") == []
+
+
+async def test_expiry_removes_the_live_view(env):
+    seen = []
+    env.bus.subscribe_all(lambda e: seen.append((e.event_type, e.data.get("view"))))
+    await env.show(expires_in_s=60)
+    env.clock.advance(seconds=61)
+    await env.rt.tick()
+    assert ("ui.view.remove", "art-plan") in seen
 
 
 async def test_expired_shown_again_is_active_with_a_fresh_deadline(env):
@@ -218,7 +268,7 @@ async def test_expiry_in_run_forever(tmp_path):
 
 async def test_pinned_never_expires(env):
     await env.show(expires_in_s=60)
-    pinned = await env.rt.pin_artifact("plan", True)
+    pinned = await env.rt.pin_artifact("coach", "plan", True)
     assert pinned.status == "pinned"
     env.clock.advance(days=30)
     await env.rt.tick()
@@ -229,7 +279,7 @@ async def test_pinned_never_expires(env):
 
 async def test_pinned_artifact_updated_stays_pinned(env):
     await env.show()
-    await env.rt.pin_artifact("plan", True)
+    await env.rt.pin_artifact("coach", "plan", True)
     await env.show(text="newer")
     [meta] = await env.rt.list_artifacts()
     assert (meta.status, meta.version) == ("pinned", 2)
@@ -238,20 +288,66 @@ async def test_pinned_artifact_updated_stays_pinned(env):
 
 async def test_pin_is_idempotent_and_unpin_returns_to_active(env):
     await env.show()
-    await env.rt.pin_artifact("plan", True)
-    await env.rt.pin_artifact("plan", True)
-    assert (await env.rt.pin_artifact("plan", False)).status == "active"
+    await env.rt.pin_artifact("coach", "plan", True)
+    await env.rt.pin_artifact("coach", "plan", True)
+    assert (await env.rt.pin_artifact("coach", "plan", False)).status == "active"
     assert env.kinds() == ["ui.artifact.show", "ui.artifact.pin", "ui.artifact.pin"]
 
 
-async def test_pin_unknown_or_dismissed_is_refused(env):
-    with pytest.raises(UnknownArtifact):
-        await env.rt.pin_artifact("nope", True)
+async def test_unpin_of_an_unpinned_artifact_is_a_no_op(env):
     await env.show()
-    await env.rt.send("app", "coach", "dismiss", {"id": "plan"})
+    meta = await env.rt.pin_artifact("coach", "plan", False)
+    assert meta.status == "active"
+    assert env.kinds() == ["ui.artifact.show"]
+
+
+async def test_pin_unknown_raises(env):
+    with pytest.raises(UnknownArtifact):
+        await env.rt.pin_artifact("coach", "nope", True)
+
+
+async def test_pin_a_dismissed_screen_keeps_its_snapshot(env):
+    await env.show()
+    await env.dismiss()
+    pinned = await env.rt.pin_artifact("coach", "plan", True)
+    assert (pinned.status, pinned.frozen) == ("pinned", True)
+    assert "ui.artifact.pin" in env.kinds()
+    assert "hello" in tree_text(await env.rt.render_view("coach", "art-plan"))
+    assert await env.rt.list_views("coach") == []
+    assert (await env.rt.pin_artifact("coach", "plan", False)).status == "dismissed"
+
+
+async def test_pin_an_expired_screen_works_with_no_live_assistant(env):
+    await env.show(expires_in_s=1)
+    env.clock.advance(seconds=5)
     await env.rt.tick()
-    with pytest.raises(ValueError, match="dismissed"):
-        await env.rt.pin_artifact("plan", True)
+    await env.rt.retire("coach")
+    assert (await env.rt.pin_artifact("coach", "plan", True)).status == "pinned"
+    env.clock.advance(days=5)
+    await env.rt.tick()
+    assert (await env.rt.list_artifacts())[0].status == "pinned"
+
+
+async def test_unpinning_a_live_one_brings_its_old_deadline_back(env):
+    await env.show(expires_in_s=60)
+    await env.rt.pin_artifact("coach", "plan", True)
+    env.clock.advance(days=1)
+    await env.rt.tick()
+    assert (await env.rt.list_artifacts())[0].status == "pinned"
+    assert (await env.rt.pin_artifact("coach", "plan", False)).status == "active"
+    await env.rt.tick()  # its deadline passed long ago
+    assert (await env.rt.list_artifacts())[0].status == "expired"
+    assert env.kinds().count("ui.artifact.expire") == 1
+
+
+async def test_a_model_cannot_dismiss_a_pinned_artifact(env):
+    await env.show()
+    await env.rt.pin_artifact("coach", "plan", True)
+    await env.dismiss()
+    [meta] = await env.rt.list_artifacts()
+    assert (meta.status, meta.frozen) == ("pinned", False)
+    assert "ui.artifact.dismiss" not in env.kinds()
+    assert await env.rt.list_views("coach") == ["art-plan"]
 
 
 async def test_expired_stays_expired_after_a_restart(tmp_path):
@@ -289,23 +385,23 @@ async def test_expiry_emission_failure_never_breaks_a_tick(env):
 async def test_action_not_allowed_is_refused(env):
     await env.show(allowed_actions=["done"])
     with pytest.raises(ValueError, match="not allowed"):
-        await env.rt.artifact_action("plan", "delete", {}, sender="app")
+        await env.rt.artifact_action("coach", "plan", "delete", {}, sender="app")
     assert await env.rt.inbox.list(recipient="coach", status="pending") == []
 
 
 async def test_action_unknown_or_off_screen_is_refused(env):
     with pytest.raises(UnknownArtifact):
-        await env.rt.artifact_action("nope", "done", {}, sender="app")
+        await env.rt.artifact_action("coach", "nope", "done", {}, sender="app")
     await env.show(allowed_actions=["done"], expires_in_s=1)
     env.clock.advance(seconds=2)
     await env.rt.tick()
     with pytest.raises(ValueError, match="expired"):
-        await env.rt.artifact_action("plan", "done", {}, sender="app")
+        await env.rt.artifact_action("coach", "plan", "done", {}, sender="app")
 
 
 async def test_allowed_action_reaches_the_assistant(env):
     await env.show(allowed_actions=["done"])
-    mid = await env.rt.artifact_action("plan", "done", {"n": 1}, sender="app")
+    mid = await env.rt.artifact_action("coach", "plan", "done", {"n": 1}, sender="app")
     message = await env.rt.inbox.get(mid)
     assert (message.sender, message.recipient, message.type) == ("app", "coach", "ui.action")
     await env.rt.tick()
@@ -348,9 +444,9 @@ async def test_bad_ids_are_refused(env, bad):
 
 
 async def test_search_matches_title_and_intent(env):
-    await env.show("a", title="Evening swim", intent="plan the drills")
+    await env.show("a", title="Evening review", intent="plan the drills")
     await env.show("b", title="Groceries", intent="weekly list")
-    assert [m.artifact_id for m in await env.rt.search_artifacts("swim")] == ["a"]
+    assert [m.artifact_id for m in await env.rt.search_artifacts("review")] == ["a"]
     assert [m.artifact_id for m in await env.rt.search_artifacts("DRILLS plan")] == ["a"]
     assert [m.artifact_id for m in await env.rt.search_artifacts("weekly")] == ["b"]
     assert await env.rt.search_artifacts("100%") == []
@@ -358,14 +454,22 @@ async def test_search_matches_title_and_intent(env):
     assert len(await env.rt.search_artifacts("e", limit=1)) == 1
 
 
-async def test_second_address_cannot_take_an_artifact_id(env):
-    await env.show("plan", address="coach")
-    await env.show("plan", address="other")  # that wake's commit is refused
-    [meta] = await env.rt.list_artifacts()
-    assert (meta.address, meta.version) == ("coach", 1)
-    assert await env.rt.list_views("other") == []
-    [msg] = await env.rt.inbox.list(recipient="other")
-    assert msg.status != "done"
+async def test_two_addresses_can_use_the_same_id(env):
+    await env.show("plan", address="coach", text="one")
+    await env.show("plan", address="other", text="two")
+    metas = {m.address: m for m in await env.rt.list_artifacts()}
+    assert {a: m.version for a, m in metas.items()} == {"coach": 1, "other": 1}
+    assert "one" in tree_text(await env.rt.render_view("coach", "art-plan"))
+    assert "two" in tree_text(await env.rt.render_view("other", "art-plan"))
+    await env.rt.pin_artifact("other", "plan", True)
+    assert {m.address: m.status for m in await env.rt.list_artifacts()} == {
+        "coach": "active",
+        "other": "pinned",
+    }
+    await env.rt.retire("coach")
+    await env.show("plan", address="other", text="three")  # unaffected by the other's retirement
+    versions = {m.address: m.version for m in await env.rt.list_artifacts()}
+    assert versions == {"coach": 1, "other": 2}
 
 
 async def test_publish_view_cannot_write_artifact_views(env):
@@ -416,8 +520,8 @@ async def test_llm_show_and_dismiss_artifact(tmp_path):
         ]
     )
     async with _runtime(tmp_path, script) as rt:
-        await rt.create("swimming", _spec(allowed_contracts=[]))
-        await rt.send("t", "swimming", "nudge", {})
+        await rt.create("helper", _spec(allowed_contracts=[]))
+        await rt.send("t", "helper", "nudge", {})
         await rt.tick()
         assert await rt.list_artifacts() == []  # a dismissal after the show drops it
     assert {r.tool_name: r.content for r in script.returns} == {
@@ -437,8 +541,8 @@ async def test_llm_show_artifact_result_and_refusals(tmp_path):
         ]
     )
     async with _runtime(tmp_path, script) as rt:
-        await rt.create("swimming", _spec(allowed_contracts=[]))
-        await rt.send("t", "swimming", "nudge", {})
+        await rt.create("helper", _spec(allowed_contracts=[]))
+        await rt.send("t", "helper", "nudge", {})
         await rt.tick()
         assert [m.artifact_id for m in await rt.list_artifacts()] == ["plan"]
     results = [r.content for r in script.returns]
@@ -447,20 +551,17 @@ async def test_llm_show_artifact_result_and_refusals(tmp_path):
     assert "no such artifact" in results[4]
 
 
-async def test_llm_cannot_use_another_assistants_artifact_id(tmp_path):
+async def test_llm_can_use_an_id_another_assistant_has(tmp_path):
     script = Script([("show_artifact", SHOW)])
     async with _runtime(tmp_path, script) as rt:
         await rt.register_code("coach", Shower())
         await rt.send("app", "coach", "show", {"id": "plan"})
         await rt.tick()
-        await rt.create("swimming", _spec(allowed_contracts=[]))
-        await rt.send("t", "swimming", "nudge", {})
+        await rt.create("helper", _spec(allowed_contracts=[]))
+        await rt.send("t", "helper", "nudge", {})
         await rt.tick()
-        [meta] = await rt.list_artifacts()
-        assert meta.address == "coach"
-    assert [r.content for r in script.returns] == [
-        "ERROR: that artifact id is taken; choose another"
-    ]
+        assert sorted(m.address for m in await rt.list_artifacts()) == ["coach", "helper"]
+    assert [r.content for r in script.returns] == ["shown: plan"]
 
 
 # Leak guard
@@ -525,3 +626,427 @@ async def test_no_grant_sees_no_change(tmp_path):
         await wake(rt)
         [meta] = await rt.list_artifacts()
         assert meta.title == SECRET
+
+
+# Emission cannot stop the runtime
+
+
+async def test_a_hung_subscriber_cannot_stall_expiry(tmp_path):
+    clock, bus = Clock(), EventBus()
+    hang = asyncio.Event()
+
+    async def stuck(event):
+        await hang.wait()
+
+    async with AssistantRuntime(tmp_path / "r.db", clock=clock, bus=bus, run_timeout_s=0.2) as rt:
+        await rt.register_code("coach", Shower())
+        await rt.send("app", "coach", "show", {"id": "plan", "expires_in_s": 1})
+        await rt.tick()
+        bus.subscribe("ui.artifact.expire", stuck)
+        clock.advance(seconds=2)
+        await asyncio.wait_for(rt.tick(), 3)
+        assert (await rt.list_artifacts())[0].status == "expired"
+        hang.set()
+
+
+@pytest.mark.parametrize("event", ["ui.artifact.expire", "ui.artifact.pin", "ui.artifact.delete"])
+async def test_a_cancelled_subscriber_does_not_end_the_loop(tmp_path, event):
+    clock, bus = Clock(), EventBus()
+
+    async def cancelled(e):
+        raise asyncio.CancelledError()
+
+    async with AssistantRuntime(tmp_path / "r.db", clock=clock, bus=bus) as rt:
+        await rt.register_code("coach", Shower())
+        await rt.send("app", "coach", "show", {"id": "plan", "expires_in_s": 1})
+        await rt.tick()
+        bus.subscribe(event, cancelled)
+        if event == "ui.artifact.expire":
+            clock.advance(seconds=2)
+            task = asyncio.create_task(rt.run_forever(0.01))
+            await asyncio.sleep(0.3)
+            assert not task.done()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            assert (await rt.list_artifacts())[0].status == "expired"
+        elif event == "ui.artifact.pin":
+            await rt.pin_artifact("coach", "plan", True)
+        else:
+            await rt.delete_artifact("coach", "plan")
+            assert await rt.list_artifacts() == []
+
+
+# Text, deadlines, search
+
+
+async def test_unencodable_text_is_refused_when_buffered(env):
+    ctx = bare_ctx()
+    for field in ("title", "intent", "a11y_label"):
+        fields = {"intent": "i", "title": "t", "a11y_label": "a", field: "bad \ud800"}
+        with pytest.raises(ValueError, match="not valid text"):
+            ctx.show_artifact("plan", root=tree(), **fields)
+    with pytest.raises(ValueError):
+        ctx.show_artifact(
+            "plan", intent="i", title="t", a11y_label="a", root=tree(), source_refs=["\ud800"]
+        )
+    assert ctx.artifacts == {}
+
+
+async def test_reshow_without_a_deadline_keeps_the_existing_one(env):
+    await env.show(expires_in_s=60)
+    await env.show(text="again")
+    [meta] = await env.rt.list_artifacts()
+    assert meta.expires_at == T0 + timedelta(seconds=60)
+    env.clock.advance(seconds=30)
+    await env.show(text="again", expires_in_s=600)
+    [meta] = await env.rt.list_artifacts()
+    assert meta.expires_at == env.clock.now + timedelta(seconds=600)
+
+
+async def test_reshow_after_expiry_does_not_inherit_the_dead_deadline(env):
+    await env.show(expires_in_s=1)
+    env.clock.advance(seconds=5)
+    await env.rt.tick()
+    await env.show()
+    env.clock.advance(seconds=5)
+    await env.rt.tick()
+    [meta] = await env.rt.list_artifacts()
+    assert (meta.status, meta.expires_at) == ("active", None)
+
+
+async def test_the_deadline_counts_from_commit_not_from_wake_start(tmp_path):
+    clock = Clock()
+
+    class Slow:
+        async def handle(self, m, ctx):
+            clock.advance(seconds=120)  # a long run
+            ctx.show_artifact(
+                "plan", intent="i", title="t", a11y_label="a", root=tree(), expires_in_s=60
+            )
+
+    async with AssistantRuntime(tmp_path / "r.db", clock=clock) as rt:
+        await rt.register_code("coach", Slow())
+        await rt.send("app", "coach", "go", {})
+        await rt.tick()
+        [meta] = await rt.list_artifacts()
+        assert (meta.status, meta.expires_at) == ("active", clock.now + timedelta(seconds=60))
+
+
+async def test_search_ignores_case_in_any_script(env):
+    await env.show("a", title="Één plan", intent="x")
+    await env.show("b", title="STRASSE", intent="x")
+    assert [m.artifact_id for m in await env.rt.search_artifacts("één")] == ["a"]
+    assert [m.artifact_id for m in await env.rt.search_artifacts("ÉÉN")] == ["a"]
+    assert [m.artifact_id for m in await env.rt.search_artifacts("straße")] == ["b"]
+
+
+async def test_search_escapes_like_wildcards(env):
+    for i, title in enumerate(["a_b", "axb", "100%", "1000", "back\\slash", "backXslash"]):
+        await env.show(f"t{i}", title=title, intent="x")
+
+    async def titles(q):
+        return sorted(m.title for m in await env.rt.search_artifacts(q))
+
+    assert await titles("a_b") == ["a_b"]
+    assert await titles("100%") == ["100%"]
+    assert await titles("%") == ["100%"]
+    assert await titles("_") == ["a_b"]
+    assert await titles("back\\slash") == ["back\\slash"]
+    assert await titles("\\") == ["back\\slash"]
+
+
+async def test_search_is_bounded(env):
+    await env.show("a", title="word", intent="x")
+    assert await env.rt.search_artifacts("\ud800") == []
+    many = "word " + "zzz " * 30  # the terms past the 20th are ignored, the rest must all match
+    assert await env.rt.search_artifacts(many) == []
+    assert len(await env.rt.search_artifacts("word " * 40)) == 1
+    assert len(await env.rt.search_artifacts("word", limit=0)) == 1  # clamped up to 1
+    assert len(await env.rt.search_artifacts("word", limit=10**9)) == 1
+    assert len(await env.rt.search_artifacts("x" * 5000)) == 0
+    assert len(await env.rt.search_artifacts("word" + " " * 2000 + "nothere")) == 1  # cut at 1000
+
+
+async def test_action_value_must_be_a_dict(env):
+    await env.show(allowed_actions=["done"])
+    with pytest.raises(TypeError):
+        await env.rt.artifact_action("coach", "plan", "done", ["x"], sender="app")
+
+
+async def test_action_respects_the_assistants_contracts(tmp_path):
+    contracts = ContractRegistry()
+    contracts.register(
+        Contract(
+            address="coach", message_type="show", payload_schema={"type": "object"}, description="d"
+        )
+    )
+    async with AssistantRuntime(tmp_path / "r.db", clock=Clock(), contracts=contracts) as rt:
+        await rt.register_code("coach", Shower())
+        await rt.send("app", "coach", "show", {"id": "plan", "allowed_actions": ["done"]})
+        await rt.tick()
+        with pytest.raises(ContractViolation):
+            await rt.artifact_action("coach", "plan", "done", {}, sender="app")
+
+
+async def test_a_corrupt_row_is_skipped_and_logged_once(env):
+    await env.show("good")
+    await env.show("bad", expires_in_s=1)
+    await env.rt._db.execute("UPDATE artifacts SET source_refs_json='{' WHERE artifact_id='bad'")
+    lines = []
+    sink = logger.add(lambda m: lines.append(str(m)), level="ERROR")
+    try:
+        env.clock.advance(seconds=5)
+        for _ in range(3):
+            await env.rt.tick()
+            assert [m.artifact_id for m in await env.rt.list_artifacts()] == ["good"]
+    finally:
+        logger.remove(sink)
+    assert len([ln for ln in lines if "could not be decoded" in ln]) == 1
+
+
+# Frozen trees
+
+
+async def test_artifact_view_is_emitted_live_then_removed_on_dismissal(env):
+    views = []
+    env.bus.subscribe_all(lambda e: views.append((e.event_type, e.data.get("view"))))
+    await env.show()
+    assert ("ui.view.init", "art-plan") in views
+    views.clear()
+    await env.dismiss()
+    assert ("ui.view.remove", "art-plan") in views
+    views.clear()
+    await env.show("other-one")
+    assert all(v != "art-plan" for _, v in views)
+
+
+async def test_a_frozen_artifact_costs_a_commit_nothing(env):
+    for i in range(5):
+        await env.show(f"t{i}")
+        await env.dismiss(f"t{i}")
+    assert await env.rt.list_views("coach") == []
+    cur = await env.rt._db.execute("SELECT COUNT(*) FROM views")
+    assert (await cur.fetchone())[0] == 0
+    cur = await env.rt._db.execute("SELECT COUNT(*) FROM artifacts WHERE snapshot IS NOT NULL")
+    assert (await cur.fetchone())[0] == 5
+
+
+async def test_reshow_of_a_frozen_artifact_goes_live_again(env):
+    await env.show(text="old")
+    await env.dismiss()
+    await env.show(text="new")
+    assert await env.rt.list_views("coach") == ["art-plan"]
+    cur = await env.rt._db.execute("SELECT snapshot FROM artifacts")
+    assert (await cur.fetchone())[0] is None
+    assert "new" in tree_text(await env.rt.render_view("coach", "art-plan"))
+
+
+async def test_snapshot_is_resolved_against_state_when_frozen(tmp_path):
+    clock = Clock()
+
+    class Bound:
+        async def handle(self, m, ctx):
+            if m.type == "show":
+                ctx.update_state({"items": [{"id": "a", "label": "from state", "checked": False}]})
+                node = ViewNode(
+                    id="l", component_type="checklist", bindings={"items": "state.items"}
+                )
+                ctx.show_artifact(
+                    "plan",
+                    intent="i",
+                    title="t",
+                    a11y_label="a",
+                    root=ViewNode(id="root", component_type="layout", children=[node]),
+                )
+            elif m.type == "dismiss":
+                ctx.update_state(
+                    {"items": [{"id": "a", "label": "changed later", "checked": False}]}
+                )
+                ctx.dismiss_artifact("plan")
+
+    async with AssistantRuntime(tmp_path / "r.db", clock=clock) as rt:
+        await rt.register_code("coach", Bound(), initial_state={}, state_schema={"type": "object"})
+        await rt.send("app", "coach", "show", {})
+        await rt.tick()
+        await rt.send("app", "coach", "dismiss", {})
+        await rt.tick()
+        text = tree_text(await rt.render_view("coach", "art-plan"))
+        assert "changed later" in text  # as of the moment it was frozen
+        await rt.send("app", "coach", "noop", {})
+        await rt.tick()
+        assert "changed later" in tree_text(await rt.render_view("coach", "art-plan"))
+
+
+# Retire and delete
+
+
+async def test_retire_freezes_artifacts_and_keeps_them_renderable(env):
+    await env.show("a")
+    await env.show("b")
+    await env.rt.pin_artifact("coach", "b", True)
+    await env.show("c", address="other")
+    await env.rt.retire("coach")
+    by_id = {m.artifact_id: m for m in await env.rt.list_artifacts() if m.address == "coach"}
+    assert (by_id["a"].status, by_id["a"].frozen) == ("dismissed", True)
+    assert (by_id["b"].status, by_id["b"].frozen) == ("pinned", True)
+    assert [m.status for m in await env.rt.list_artifacts() if m.address == "other"] == ["active"]
+    assert [d for t, d in env.events if t == "ui.artifact.dismiss"] == [
+        {"artifact_id": "a", "version": 1, "status": "dismissed"}
+    ]
+    assert "hello" in tree_text(await env.rt.render_view("coach", "art-a"))
+    assert "hello" in tree_text(await env.rt.render_view("coach", "art-b"))
+    assert [m.artifact_id for m in await env.rt.search_artifacts("plan") if m.address == "coach"]
+    with pytest.raises(ValueError, match="no longer on screen"):
+        await env.rt.artifact_action("coach", "b", "done", {}, sender="app")
+    cur = await env.rt._db.execute("SELECT COUNT(*) FROM views WHERE address='coach'")
+    assert (await cur.fetchone())[0] == 0
+
+
+async def test_delete_removes_the_text_for_real(tmp_path):
+    secret = "ZEBRAQUARTZ-4417"
+    clock, bus = Clock(), EventBus()
+    seen = []
+    bus.subscribe("ui.artifact.delete", lambda e: seen.append((e.agent_name, e.data)))
+    path = tmp_path / "r.db"
+    async with AssistantRuntime(path, clock=clock, bus=bus) as rt:
+        await rt.register_code("coach", Shower())
+        await rt.register_code("sec", Fixed(secret))
+        await rt.send("app", "sec", "show", {})
+        await rt.tick()
+        await rt.send("app", "sec", "dismiss", {})
+        await rt.tick()
+        await rt.send("app", "coach", "show", {"id": "keep", "title": "other"})
+        await rt.tick()
+        with pytest.raises(UnknownArtifact):
+            await rt.delete_artifact("sec", "nope")
+        await rt.delete_artifact("sec", "plan")
+        assert [m.artifact_id for m in await rt.list_artifacts()] == ["keep"]
+        assert await rt.search_artifacts(secret) == []
+        raw = b"".join(f.read_bytes() for f in tmp_path.glob("r.db*"))
+    assert secret.encode() not in raw
+    assert seen == [("sec", {"artifact_id": "plan", "version": 1, "status": "dismissed"})]
+
+
+async def test_delete_of_a_live_artifact_removes_its_view(env):
+    await env.show()
+    await env.rt.delete_artifact("coach", "plan")
+    assert await env.rt.list_views("coach") == []
+
+
+# Rollback leaves artifacts alone
+
+
+async def test_rollback_leaves_artifacts_alone(tmp_path):
+    script = Script([("show_artifact", SHOW)])
+    async with _runtime(tmp_path, script) as rt:
+        await rt.create("helper", _spec(allowed_contracts=[]))
+        await rt.redesign("helper", _spec(allowed_contracts=[], version=2))
+        await rt.send("t", "helper", "nudge", {})
+        await rt.tick()  # artifact created after v1
+        await rt.rollback("helper", 1)
+        assert await rt.list_views("helper") == ["art-plan"]
+        assert [m.status for m in await rt.list_artifacts()] == ["active"]
+
+        script.calls = [("show_artifact", {**SHOW, "root": root("updated")})]
+        await rt.send("t", "helper", "nudge", {})
+        await rt.tick()  # updated after the target version
+        await rt.rollback("helper", 1)
+        [meta] = await rt.list_artifacts()
+        assert meta.version == 2
+        assert "updated" in tree_text(await rt.render_view("helper", "art-plan"))
+        cur = await rt._db.execute("SELECT name FROM view_versions WHERE name LIKE 'art-%'")
+        assert await cur.fetchall() == []
+
+
+# What the model sees and does
+
+
+async def test_prompt_lists_the_assistants_artifacts(tmp_path):
+    script = Script([("show_artifact", {**SHOW, "title": "Evening\nplan"})])
+    async with _runtime(tmp_path, script) as rt:
+        await rt.create("helper", _spec(allowed_contracts=[]))
+        await rt.send("t", "helper", "nudge", {})
+        await rt.tick()
+        assert "## Your artifacts" not in script.prompts[0]
+        script.calls = []
+        await rt.send("t", "helper", "nudge", {})
+        await rt.tick()
+        prompt = script.prompts[0]
+        assert "## Your artifacts\n- plan: Evening plan" in prompt
+        assert "show_artifact" in prompt.split("## Your artifacts")[1]
+        await rt.pin_artifact("helper", "plan", True)
+        await rt.send("t", "helper", "nudge", {})
+        await rt.tick()
+        assert "- plan: Evening plan (pinned)" in script.prompts[0]
+
+
+async def test_prompt_artifact_list_is_bounded(env):
+    from orqest.assistants.artifacts import MAX_PROMPT_ARTIFACTS
+    from orqest.assistants.llm import render_wake_prompt
+
+    for i in range(MAX_PROMPT_ARTIFACTS + 5):
+        await env.show(f"t{i}", title=f"title {i}")
+    metas = await env.rt._artifact_store().list(address="coach")
+    assert len(metas) == MAX_PROMPT_ARTIFACTS + 5
+    record = await env.rt.get("coach")
+    prompt = render_wake_prompt(
+        record,
+        [],
+        [],
+        T0,
+        known_addresses=frozenset(),
+        contracts=ContractRegistry(),
+        artifacts=metas,
+    )
+    assert prompt.count("\n- t") == MAX_PROMPT_ARTIFACTS
+
+
+async def test_model_cannot_dismiss_a_pinned_artifact(tmp_path):
+    script = Script([("show_artifact", SHOW)])
+    async with _runtime(tmp_path, script) as rt:
+        await rt.create("helper", _spec(allowed_contracts=[]))
+        await rt.send("t", "helper", "nudge", {})
+        await rt.tick()
+        await rt.pin_artifact("helper", "plan", True)
+        script.calls = [("dismiss_artifact", {"artifact_id": "plan"})]
+        await rt.send("t", "helper", "nudge", {})
+        await rt.tick()
+        assert "pinned" in script.returns[-1].content and "unpin" in script.returns[-1].content
+        assert (await rt.list_artifacts())[0].status == "pinned"
+
+
+async def test_show_refuses_an_id_that_names_a_legacy_view(tmp_path):
+    from orqest.assistants._db import transaction
+    from orqest.ui.view import ViewSpec
+
+    script = Script([("show_artifact", SHOW)])
+    async with _runtime(tmp_path, script) as rt:
+        await rt.create("helper", _spec(allowed_contracts=[]))
+        async with transaction(rt._db):
+            await rt._view_store().put("helper", ViewSpec(name="art-plan", root=tree()))
+        await rt.send("t", "helper", "nudge", {})
+        assert await rt.tick() == 1  # the run completes: the tool refused early
+        assert "names one of your views" in script.returns[-1].content
+        assert await rt.list_artifacts() == []
+
+
+async def test_update_state_checks_artifacts_shown_in_the_same_wake(tmp_path):
+    bound = {
+        "id": "root",
+        "component_type": "layout",
+        "children": [
+            {"id": "l", "component_type": "checklist", "bindings": {"items": "state.items"}}
+        ],
+    }
+    good = [{"id": "a", "label": "x", "checked": False}]
+    script = Scripted(
+        [
+            [("update_state", {"patch": {"items": good}})],
+            [("show_artifact", {**SHOW, "root": bound})],
+            [("update_state", {"patch": {"items": "not a list"}})],
+        ]
+    )
+    async with world(tmp_path, script) as (rt, keeper):
+        await wake(rt)
+    last = script.results("update_state")[-1]
+    assert "view problems: art-plan/l" in last

@@ -25,6 +25,8 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 from pydantic_ai import RunContext, Tool
 
 from orqest.assistants.artifacts import (
+    MAX_PROMPT_ARTIFACTS,
+    ArtifactMeta,
     check_artifact_id,
     checked_fields,
     leak_text,
@@ -141,6 +143,18 @@ NO_OWNER_TURN = "ERROR: a release needs a message from the owner in this wake â€
 """``compartment_prepare_release`` on a wake with no owner message."""
 
 
+ARTIFACT_NOTE = (
+    "These screens are on the owner's display now. show_artifact with the same id updates"
+    " one; dismiss_artifact takes one off. A pinned one stays until the owner unpins it."
+)
+
+
+def _one_line(text: str, limit: int = 80) -> str:
+    """``text`` on one line, cut to ``limit`` characters."""
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 1] + "â€¦"
+
+
 def render_wake_prompt(
     record: AssistantRecord,
     messages: list[Message],
@@ -150,6 +164,7 @@ def render_wake_prompt(
     known_addresses: frozenset[str],
     contracts: ContractRegistry,
     grants: Sequence[Grant] = (),
+    artifacts: Sequence[ArtifactMeta] = (),
 ) -> str:
     """Render the user prompt for one wake of an LLM assistant.
 
@@ -162,11 +177,12 @@ def render_wake_prompt(
         known_addresses: Addresses that can receive messages.
         contracts: Registry deciding which senders accept only contracted types.
         grants: The assistant's compartment grants.
+        artifacts: Its active or pinned artifacts, newest first; at most 20 are shown.
 
     Returns:
         Markdown with ``## Now``, ``## Your state``, ``## New messages``,
-        ``## Relevant memories`` (if any), ``## Your compartments`` (if any grant)
-        and ``## How to act``, in that order.
+        ``## Relevant memories`` (if any), ``## Your compartments`` (if any grant),
+        ``## Your artifacts`` (if any) and ``## How to act``, in that order.
         Each message carries ``reply_with``: ``[]`` if its sender cannot
         receive messages; the sorted message types this assistant may send
         to a sender with registered contracts (possibly ``[]``); otherwise
@@ -208,6 +224,13 @@ def render_wake_prompt(
         if _has_write_grant(grants):
             notes.append(COMPARTMENT_WRITE_NOTE)
         sections.append(f"## Your compartments\n{lines}\n{' '.join(notes)}")
+    if artifacts:
+        lines = "\n".join(
+            f"- {a.artifact_id}: {_one_line(a.title)}"
+            + (" (pinned)" if a.status == "pinned" else "")
+            for a in artifacts[:MAX_PROMPT_ARTIFACTS]
+        )
+        sections.append(f"## Your artifacts\n{lines}\n{ARTIFACT_NOTE}")
     sections.append(f"## How to act\n{HOW_TO_ACT}")
     return "\n\n".join(sections)
 
@@ -685,9 +708,11 @@ def build_runtime_tools(
     ) -> str:
         """Show (or update, same id) a generated screen on the owner's display; root is a view tree."""
         try:
-            owner = await ctx.artifact_owner(artifact_id)
-            if owner is not None and owner != record.address:
-                return "ERROR: that artifact id is taken; choose another"
+            check_artifact_id(artifact_id)
+            if await ctx.artifact_status(artifact_id) is None and ctx.has_stored_view(
+                view_name_for(artifact_id)
+            ):
+                return "ERROR: that id names one of your views; choose another artifact_id"
             tree = ViewNode.model_validate(root)
             fields = checked_fields(
                 artifact_id=artifact_id,
@@ -699,7 +724,7 @@ def build_runtime_tools(
                 approval_requirements=None,
             )
             spec = ViewSpec(name=view_name_for(artifact_id), root=tree)
-            if (refused := await leaks.artifact_refusal(spec, leak_text(spec, fields))) is not None:
+            if (refused := await leaks.artifact_refusal(spec, leak_text(fields))) is not None:
                 return refused
             warnings = ctx.show_artifact(
                 artifact_id,
@@ -726,9 +751,14 @@ def build_runtime_tools(
         """Take one of your artifacts off the owner's display; it stays searchable."""
         try:
             check_artifact_id(artifact_id)
-            owner = await ctx.artifact_owner(artifact_id)
-            if owner != record.address and artifact_id not in ctx.artifacts:
+            status = await ctx.artifact_status(artifact_id)
+            if status is None and artifact_id not in ctx.artifacts:
                 return "ERROR: you have no such artifact"
+            if status == "pinned":
+                return (
+                    "ERROR: that artifact is pinned; only the owner can unpin it,"
+                    " so it stays on the display"
+                )
             ctx.dismiss_artifact(artifact_id)
         except ValueError as exc:
             return _error(exc)

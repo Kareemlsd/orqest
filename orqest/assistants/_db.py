@@ -70,7 +70,7 @@ CREATE TABLE IF NOT EXISTS view_versions (
     PRIMARY KEY(address, version, name)
 );
 CREATE TABLE IF NOT EXISTS artifacts (
-    artifact_id TEXT PRIMARY KEY,
+    artifact_id TEXT NOT NULL,
     address TEXT NOT NULL,
     view_name TEXT NOT NULL,
     intent TEXT NOT NULL,
@@ -85,7 +85,9 @@ CREATE TABLE IF NOT EXISTS artifacts (
     status TEXT NOT NULL CHECK(status IN ('active','pinned','dismissed','expired')),
     search_text TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    snapshot TEXT,
+    PRIMARY KEY(address, artifact_id)
 );
 CREATE INDEX IF NOT EXISTS idx_artifacts_status_expires
     ON artifacts(status, expires_at);
