@@ -113,6 +113,37 @@ A single unit of stored knowledge:
 | `access_count` | `int` | `0` | Number of times recalled |
 | `reliability_score` | `float` | `1.0` | Self-healing reliability (0-1) |
 
+## Corrigible memory
+
+Entries carry a `provenance` (`user_stated`, `inferred`, `observed`, `verified`; default `inferred`), a `superseded_by` link and `last_verified_at`. An inference never overwrites something the user stated, a correction keeps the old version in a chain, and forgetting removes the whole chain.
+
+```python
+import asyncio
+from orqest.memory import LocalMemoryStore, MemoryEntry, ProvenanceConflict
+
+
+async def main() -> None:
+    store = LocalMemoryStore("/tmp/corrigible-demo.db")
+    stated = await store.store(MemoryEntry(content="prefers tea", provenance="user_stated"))
+    try:
+        await store.supersede(stated, MemoryEntry(content="prefers coffee"))  # inferred
+    except ProvenanceConflict:
+        print("an inference cannot overwrite a stated fact")
+    fixed = await store.supersede(
+        stated, MemoryEntry(content="prefers coffee now", provenance="user_stated")
+    )
+    print([e.content for e in await store.history(fixed)])  # oldest first
+    print(await store.forget_all_versions(fixed))  # 2: both versions are gone
+    await store.close()
+
+
+asyncio.run(main())
+```
+
+`recall` and `list_recent` hide superseded entries unless `MemoryFilter(include_superseded=True)` / `include_superseded=True` is passed, and `MemoryFilter(provenance=...)` narrows by source. `supersede` and `forget_all_versions` raise on failure (`KeyError` for an unknown id) instead of the store's usual best-effort logging, since a silently failed correction would break its promise. `store()` with an existing user-stated id and an inferred entry logs a warning and keeps the stated content. `CorrigibleMemory` is the Protocol for these three methods; `MemoryStore` is unchanged. Assistant run summaries are stored with `provenance="observed"`.
+
+Opening a database re-creates the full-text triggers (older ones omitted the row id, so deletes never reached the search index) and rebuilds the index once.
+
 ## MemoryConfig
 
 Configuration for the memory subsystem. `PerKindConfig` carries the

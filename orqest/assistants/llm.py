@@ -204,6 +204,7 @@ async def remember_run(
                 content=memory_content(batch, output.model_dump_json()),
                 memory_type="episodic",
                 source_agent=address,
+                provenance="observed",
             )
         )
     except Exception as exc:  # memory never blocks an assistant

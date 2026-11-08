@@ -22,7 +22,7 @@ import aiosqlite
 from loguru import logger
 
 from orqest.memory.config import MemoryConfig, PerKindConfig
-from orqest.memory.store import MemoryEntry, MemoryFilter
+from orqest.memory.store import MemoryEntry, MemoryFilter, ProvenanceConflict
 from orqest.memory.strategies import (
     EmbedderT,
     RetrievalStrategy,
@@ -43,9 +43,15 @@ CREATE TABLE IF NOT EXISTS memories (
     created_at TEXT NOT NULL,
     last_accessed TEXT NOT NULL,
     access_count INTEGER NOT NULL DEFAULT 0,
-    reliability_score REAL NOT NULL DEFAULT 1.0
+    reliability_score REAL NOT NULL DEFAULT 1.0,
+    provenance TEXT NOT NULL DEFAULT 'inferred',
+    superseded_by TEXT,
+    last_verified_at TEXT
 );
 """
+
+# Bumped when the FTS triggers change; see _ensure_db.
+_FTS_SCHEMA_VERSION = 1
 
 _CREATE_FTS = """
 CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts
@@ -54,24 +60,24 @@ USING fts5(id, content, content=memories, content_rowid=rowid);
 
 _FTS_TRIGGER_INSERT = """
 CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
-    INSERT INTO memories_fts(id, content)
-    VALUES (new.id, new.content);
+    INSERT INTO memories_fts(rowid, id, content)
+    VALUES (new.rowid, new.id, new.content);
 END;
 """
 
 _FTS_TRIGGER_DELETE = """
 CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
-    INSERT INTO memories_fts(memories_fts, id, content)
-    VALUES('delete', old.id, old.content);
+    INSERT INTO memories_fts(memories_fts, rowid, id, content)
+    VALUES('delete', old.rowid, old.id, old.content);
 END;
 """
 
 _FTS_TRIGGER_UPDATE = """
 CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE OF content ON memories BEGIN
-    INSERT INTO memories_fts(memories_fts, id, content)
-    VALUES('delete', old.id, old.content);
-    INSERT INTO memories_fts(id, content)
-    VALUES (new.id, new.content);
+    INSERT INTO memories_fts(memories_fts, rowid, id, content)
+    VALUES('delete', old.rowid, old.id, old.content);
+    INSERT INTO memories_fts(rowid, id, content)
+    VALUES (new.rowid, new.id, new.content);
 END;
 """
 
@@ -115,9 +121,7 @@ class LocalMemoryStore:
         """
         self._config = config or MemoryConfig()
         self._embedder = embedder
-        resolved_path = (
-            db_path if db_path is not None else self._config.local_db_path
-        )
+        resolved_path = db_path if db_path is not None else self._config.local_db_path
         self._db_path = Path(resolved_path).expanduser()
         self._db: aiosqlite.Connection | None = None
         self._fts_available: bool = False
@@ -154,21 +158,39 @@ class LocalMemoryStore:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._db = await aiosqlite.connect(str(self._db_path))
         self._db.row_factory = aiosqlite.Row
+        # INSERT OR REPLACE must fire the delete trigger or the replaced row
+        # stays searchable in the FTS index.
+        await self._db.execute("PRAGMA recursive_triggers = ON")
         await self._db.execute(_CREATE_TABLE)
         # Best-effort migration for older DBs missing structured_content.
-        try:
-            await self._db.execute(
-                "ALTER TABLE memories ADD COLUMN structured_content TEXT"
-            )
-        except Exception:
-            # Column already exists or table was just created with it.
-            pass
+        for column_ddl in (
+            "structured_content TEXT",
+            "provenance TEXT NOT NULL DEFAULT 'inferred'",
+            "superseded_by TEXT",
+            "last_verified_at TEXT",
+        ):
+            try:
+                await self._db.execute(f"ALTER TABLE memories ADD COLUMN {column_ddl}")
+            except Exception:
+                # Column already exists or table was just created with it.
+                pass
         await self._db.commit()
 
         # Attempt FTS5 setup — gracefully degrade if unavailable
         try:
-            fts_sql = _CREATE_FTS + _FTS_TRIGGER_INSERT
+            cursor = await self._db.execute("PRAGMA user_version")
+            version = (await cursor.fetchone())[0]
+            fts_sql = ""
+            if version < _FTS_SCHEMA_VERSION:
+                # Older triggers omitted the rowid, so deletes never reached the
+                # index. Replace them and rebuild the index from the table.
+                for trigger in ("memories_ai", "memories_ad", "memories_au"):
+                    fts_sql += f"DROP TRIGGER IF EXISTS {trigger};"
+            fts_sql += _CREATE_FTS + _FTS_TRIGGER_INSERT
             fts_sql += _FTS_TRIGGER_DELETE + _FTS_TRIGGER_UPDATE
+            if version < _FTS_SCHEMA_VERSION:
+                fts_sql += "INSERT INTO memories_fts(memories_fts) VALUES('rebuild');"
+                fts_sql += f"PRAGMA user_version = {_FTS_SCHEMA_VERSION};"
             await self._db.executescript(fts_sql)
             await self._db.commit()
             self._fts_available = True
@@ -189,33 +211,155 @@ class LocalMemoryStore:
         """
         try:
             db = await self._ensure_db()
-            structured = await self._maybe_version(db, entry)
-            embedding = entry.embedding or await self._embed(entry.content)
-            await db.execute(
-                """INSERT OR REPLACE INTO memories
-                   (id, content, structured_content, memory_type, source_agent,
-                    confidence, embedding, metadata, created_at, last_accessed,
-                    access_count, reliability_score)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    entry.id,
-                    entry.content,
-                    json.dumps(structured) if structured is not None else None,
-                    entry.memory_type,
-                    entry.source_agent,
-                    entry.confidence,
-                    json.dumps(embedding) if embedding else None,
-                    json.dumps(entry.metadata),
-                    entry.created_at.isoformat(),
-                    entry.last_accessed.isoformat(),
-                    entry.access_count,
-                    entry.reliability_score,
-                ),
-            )
+            cursor = await db.execute("SELECT provenance FROM memories WHERE id = ?", (entry.id,))
+            existing = await cursor.fetchone()
+            if (
+                existing is not None
+                and existing["provenance"] == "user_stated"
+                and entry.provenance == "inferred"
+            ):
+                logger.warning(
+                    "Refusing to overwrite user-stated memory {id} with an inference",
+                    id=entry.id,
+                )
+                return entry.id
+            await self._insert(db, entry)
             await db.commit()
         except Exception:
             logger.warning("Failed to store memory entry {id}", id=entry.id)
         return entry.id
+
+    async def _insert(self, db: aiosqlite.Connection, entry: MemoryEntry) -> None:
+        """Write one row (no commit). Raises on failure."""
+        structured = await self._maybe_version(db, entry)
+        embedding = entry.embedding or await self._embed(entry.content)
+        await db.execute(
+            """INSERT OR REPLACE INTO memories
+               (id, content, structured_content, memory_type, source_agent,
+                confidence, embedding, metadata, created_at, last_accessed,
+                access_count, reliability_score, provenance, superseded_by,
+                last_verified_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                entry.id,
+                entry.content,
+                json.dumps(structured) if structured is not None else None,
+                entry.memory_type,
+                entry.source_agent,
+                entry.confidence,
+                json.dumps(embedding) if embedding else None,
+                json.dumps(entry.metadata),
+                entry.created_at.isoformat(),
+                entry.last_accessed.isoformat(),
+                entry.access_count,
+                entry.reliability_score,
+                entry.provenance,
+                entry.superseded_by,
+                entry.last_verified_at.isoformat() if entry.last_verified_at else None,
+            ),
+        )
+
+    async def supersede(self, old_id: str, new: MemoryEntry) -> str:
+        """Store ``new`` and mark ``old_id`` as superseded by it.
+
+        Unlike the rest of the store this raises on failure: a correction
+        that silently failed would break its promise.
+
+        Raises:
+            KeyError: ``old_id`` is unknown.
+            ProvenanceConflict: ``old`` is user-stated and ``new`` is inferred.
+            ValueError: ``old`` is already superseded, or ``new`` reuses ``old_id``.
+        """
+        if new.id == old_id:
+            raise ValueError("a correction needs its own id")
+        db = await self._ensure_db()
+        cursor = await db.execute(
+            "SELECT provenance, superseded_by FROM memories WHERE id = ?", (old_id,)
+        )
+        old = await cursor.fetchone()
+        if old is None:
+            raise KeyError(old_id)
+        if old["provenance"] == "user_stated" and new.provenance == "inferred":
+            raise ProvenanceConflict(f"an inference cannot supersede user-stated memory {old_id}")
+        if old["superseded_by"] is not None:
+            raise ValueError(f"memory {old_id} is already superseded")
+        try:
+            await self._insert(db, new)
+            await db.execute("UPDATE memories SET superseded_by = ? WHERE id = ?", (new.id, old_id))
+            await db.commit()
+        except BaseException:
+            await db.rollback()
+            raise
+        return new.id
+
+    async def _chain_ids(self, db: aiosqlite.Connection, entry_id: str) -> list[str]:
+        """Ids of the correction chain around ``entry_id``, oldest first."""
+        cursor = await db.execute("SELECT 1 FROM memories WHERE id = ?", (entry_id,))
+        if await cursor.fetchone() is None:
+            raise KeyError(entry_id)
+        seen = {entry_id}
+        head = entry_id
+        while True:  # walk back to the oldest version
+            cursor = await db.execute(
+                "SELECT id FROM memories WHERE superseded_by = ? ORDER BY created_at LIMIT 1",
+                (head,),
+            )
+            prev = await cursor.fetchone()
+            if prev is None or prev["id"] in seen:
+                break
+            head = prev["id"]
+            seen.add(head)
+        chain = [head]
+        while True:  # then forward
+            cursor = await db.execute(
+                "SELECT superseded_by FROM memories WHERE id = ?", (chain[-1],)
+            )
+            row = await cursor.fetchone()
+            nxt = row["superseded_by"] if row else None
+            if nxt is None or nxt in chain:
+                break
+            cursor = await db.execute("SELECT 1 FROM memories WHERE id = ?", (nxt,))
+            if await cursor.fetchone() is None:
+                break
+            chain.append(nxt)
+        return chain
+
+    async def history(self, entry_id: str) -> list[MemoryEntry]:
+        """The whole correction chain containing ``entry_id``, oldest first.
+
+        Raises:
+            KeyError: ``entry_id`` is unknown.
+        """
+        db = await self._ensure_db()
+        entries: list[MemoryEntry] = []
+        for chain_id in await self._chain_ids(db, entry_id):
+            cursor = await db.execute("SELECT * FROM memories WHERE id = ?", (chain_id,))
+            row = await cursor.fetchone()
+            if row is not None:
+                entries.append(_row_to_entry(row))
+        return entries
+
+    async def forget_all_versions(self, entry_id: str) -> int:
+        """Delete every version in the chain (and its search index rows).
+
+        Returns the number deleted; ``0`` for an unknown id. Raises on failure.
+        """
+        db = await self._ensure_db()
+        try:
+            ids = await self._chain_ids(db, entry_id)
+        except KeyError:
+            return 0
+        try:
+            marks = ",".join("?" * len(ids))
+            cursor = await db.execute(
+                f"DELETE FROM memories WHERE id IN ({marks})",  # noqa: S608
+                ids,
+            )
+            await db.commit()
+        except BaseException:
+            await db.rollback()
+            raise
+        return cursor.rowcount
 
     async def _maybe_version(
         self, db: aiosqlite.Connection, entry: MemoryEntry
@@ -305,9 +449,7 @@ class LocalMemoryStore:
         except Exception:
             logger.warning("Failed to forget memory {id}", id=entry_id)
 
-    async def update_reliability(
-        self, entry_id: str, *, success: bool
-    ) -> None:
+    async def update_reliability(self, entry_id: str, *, success: bool) -> None:
         """Decay an entry's reliability on a failed-recall report.
 
         ``success`` is a no-op — reliability only decays. On failure the
@@ -320,16 +462,13 @@ class LocalMemoryStore:
 
         try:
             db = await self._ensure_db()
-            cursor = await db.execute(
-                "SELECT memory_type FROM memories WHERE id = ?", (entry_id,)
-            )
+            cursor = await db.execute("SELECT memory_type FROM memories WHERE id = ?", (entry_id,))
             row = await cursor.fetchone()
             if row is None:
                 return
             policy = self._policy_for(row["memory_type"])
             await db.execute(
-                "UPDATE memories SET reliability_score = reliability_score * ? "
-                "WHERE id = ?",
+                "UPDATE memories SET reliability_score = reliability_score * ? WHERE id = ?",
                 (policy.decay_on_failure, entry_id),
             )
             # Prune entries that have decayed below the reliability floor.
@@ -339,9 +478,7 @@ class LocalMemoryStore:
             )
             await db.commit()
         except Exception:
-            logger.warning(
-                "Failed to update reliability for {id}", id=entry_id
-            )
+            logger.warning("Failed to update reliability for {id}", id=entry_id)
 
     async def prune_expired(self) -> int:
         """Delete entries older than their per-kind ``ttl_days``.
@@ -360,8 +497,7 @@ class LocalMemoryStore:
                     continue
                 cutoff = (now - timedelta(days=ttl_days)).isoformat()
                 cursor = await db.execute(
-                    "DELETE FROM memories "
-                    "WHERE memory_type = ? AND created_at < ?",
+                    "DELETE FROM memories WHERE memory_type = ? AND created_at < ?",
                     (kind, cutoff),
                 )
                 pruned += max(0, cursor.rowcount)
@@ -386,6 +522,8 @@ class LocalMemoryStore:
         *,
         memory_type: str | None = None,
         limit: int = 50,
+        provenance: str | None = None,
+        include_superseded: bool = False,
     ) -> list[MemoryEntry]:
         """Return the most recently stored entries, newest first.
 
@@ -399,20 +537,26 @@ class LocalMemoryStore:
         """
         try:
             db = await self._ensure_db()
-            sql = "SELECT * FROM memories"
+            conditions: list[str] = []
             params: tuple[Any, ...] = ()
             if memory_type:
-                sql += " WHERE memory_type = ?"
-                params = (memory_type,)
+                conditions.append("memory_type = ?")
+                params = (*params, memory_type)
+            if provenance:
+                conditions.append("provenance = ?")
+                params = (*params, provenance)
+            if not include_superseded:
+                conditions.append("superseded_by IS NULL")
+            sql = "SELECT * FROM memories"
+            if conditions:
+                sql += " WHERE " + " AND ".join(conditions)
             sql += " ORDER BY created_at DESC LIMIT ?"
             params = (*params, max(1, min(int(limit), 500)))
             cursor = await db.execute(sql, params)
             rows = await cursor.fetchall()
             return [_row_to_entry(row) for row in rows]
         except Exception:
-            logger.warning(
-                "list_recent failed (memory_type={mt!r})", mt=memory_type
-            )
+            logger.warning("list_recent failed (memory_type={mt!r})", mt=memory_type)
             return []
 
     async def close(self) -> None:
@@ -431,7 +575,11 @@ def _row_to_entry(row: aiosqlite.Row) -> MemoryEntry:
         structured_raw = row["structured_content"]
     except (IndexError, KeyError):
         structured_raw = None
+    verified_raw = row["last_verified_at"]
     return MemoryEntry(
+        provenance=row["provenance"],
+        superseded_by=row["superseded_by"],
+        last_verified_at=datetime.fromisoformat(verified_raw) if verified_raw else None,
         id=row["id"],
         content=row["content"],
         structured_content=json.loads(structured_raw) if structured_raw else None,

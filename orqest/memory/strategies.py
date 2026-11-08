@@ -80,8 +80,7 @@ class RetrievalStrategy(Protocol):
         k: int,
         filters: MemoryFilter | None,
         fts_available: bool,
-    ) -> list[aiosqlite.Row]:
-        ...
+    ) -> list[aiosqlite.Row]: ...
 
 
 def _apply_common_filters(
@@ -93,7 +92,7 @@ def _apply_common_filters(
     conditions: list[str] = []
     params: list[Any] = []
     if filters is None:
-        return conditions, params
+        return ["m.superseded_by IS NULL"], params
     if filters.memory_type is not None:
         conditions.append("m.memory_type = ?")
         params.append(filters.memory_type)
@@ -106,6 +105,11 @@ def _apply_common_filters(
     if filters.min_reliability is not None:
         conditions.append("m.reliability_score >= ?")
         params.append(filters.min_reliability)
+    if filters.provenance is not None:
+        conditions.append("m.provenance = ?")
+        params.append(filters.provenance)
+    if not filters.include_superseded:
+        conditions.append("m.superseded_by IS NULL")
     return conditions, params
 
 
@@ -137,14 +141,10 @@ class SemanticStrategy:
         conditions, params = _apply_common_filters(filters)
 
         if self._embedder is not None:
-            return await self._recall_by_embedding(
-                db, query, k, conditions, params, self._embedder
-            )
+            return await self._recall_by_embedding(db, query, k, conditions, params, self._embedder)
 
         if fts_available:
-            conditions.append(
-                "m.id IN (SELECT id FROM memories_fts WHERE content MATCH ?)"
-            )
+            conditions.append("m.id IN (SELECT id FROM memories_fts WHERE content MATCH ?)")
             params.append(f'"{query}"')
         else:
             conditions.append("m.content LIKE ?")
@@ -219,9 +219,7 @@ class EpisodicStrategy:
         conditions, params = _apply_common_filters(filters)
 
         if fts_available:
-            conditions.append(
-                "m.id IN (SELECT id FROM memories_fts WHERE content MATCH ?)"
-            )
+            conditions.append("m.id IN (SELECT id FROM memories_fts WHERE content MATCH ?)")
             params.append(f'"{query}"')
         else:
             conditions.append("m.content LIKE ?")
@@ -283,9 +281,7 @@ class ProceduralStrategy:
 
         # skill_name / skill_min_version
         if filters is not None and filters.skill_name is not None:
-            conditions.append(
-                "json_extract(m.structured_content, '$.name') = ?"
-            )
+            conditions.append("json_extract(m.structured_content, '$.name') = ?")
             params.append(filters.skill_name)
         if filters is not None and filters.skill_min_version is not None:
             conditions.append(
@@ -326,6 +322,7 @@ class ProceduralStrategy:
             SELECT * FROM memories m
             WHERE m.memory_type = 'procedural'
               AND m.structured_content IS NOT NULL
+              AND m.superseded_by IS NULL
             ORDER BY m.last_accessed DESC
             LIMIT 20
         """
