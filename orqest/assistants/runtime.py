@@ -796,7 +796,9 @@ class AssistantRuntime:
             )
             for tool in tools:
                 agent.add_tool(tool)
-            prompt = render_wake_prompt(record, batch, memories, ctx.now, known_addresses=known)
+            prompt = render_wake_prompt(
+                record, batch, memories, ctx.now, known_addresses=known, contracts=self._contracts
+            )
             remaining = self._budget.remaining(record, ctx.now)
             limits, budget_limit = run_limits(self._usage_limits, remaining)
             try:
