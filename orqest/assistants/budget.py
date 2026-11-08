@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from pydantic_ai.usage import UsageLimits
 
 from orqest.assistants._db import transaction
 
@@ -18,6 +21,37 @@ BUDGET_EXHAUSTED = "daily token budget exhausted"
 """The blocker reason of an llm assistant that used up today's budget."""
 
 
+class BudgetExceeded(Exception):
+    """A run hit the token limit set by its assistant's remaining daily budget.
+
+    The runtime returns the run's messages to ``pending`` without counting
+    the attempt; they wait for the next budget day.
+    """
+
+
+def run_limits(
+    base: UsageLimits | None, remaining: int | None
+) -> tuple[UsageLimits | None, int | None]:
+    """A run's usage limits: ``base`` with its token limit capped by the remaining budget.
+
+    Args:
+        base: The runtime's configured limits (request / tool-call limits are kept).
+        remaining: Tokens left in today's budget; ``None`` means no budget.
+
+    Returns:
+        ``(limits, binding)``: the limits to run with, and the budget token
+        limit when it is the one in force (``None`` when there is no budget
+        or the configured ``total_tokens_limit`` is smaller).
+    """
+    if remaining is None:
+        return base, None
+    limits = base if base is not None else UsageLimits()
+    configured = limits.total_tokens_limit
+    if configured is not None and configured < remaining:
+        return base, None
+    return replace(limits, total_tokens_limit=remaining), remaining
+
+
 class UsageLedger:
     """Tokens (input + output) each llm assistant used per day, and the budget check.
 
@@ -28,8 +62,11 @@ class UsageLedger:
     an exhausted assistant's messages wait (unclaimed) until then, and
     nothing is paused. The runtime emits ``assistant.budget.exhausted``
     (``{"address", "day", "used", "budget"}``) the first time it finds an
-    exhausted assistant with due messages on a given day. A run is checked
-    before it starts, so its last run of the day may overshoot the budget.
+    exhausted assistant with due messages on a given day. A run starts only
+    while tokens remain, and runs with ``total_tokens_limit`` set to what
+    remains (see :func:`run_limits`); a limit is checked after each model
+    response, so the response that crosses it still counts and the day may
+    overshoot by that much.
 
     Args:
         default_budget: Daily tokens for assistants whose spec sets no
@@ -68,6 +105,11 @@ class UsageLedger:
         """The record's daily budget: its spec's own, else the default."""
         own = record.spec.daily_token_budget if record.spec is not None else None
         return own if own is not None else self._default
+
+    def remaining(self, record: AssistantRecord, now: datetime) -> int | None:
+        """Tokens left in the record's budget on ``now``'s day; ``None`` without a budget."""
+        budget = self.budget_for(record)
+        return None if budget is None else budget - self.used(record.address, now)
 
     def blocker(self, record: AssistantRecord, now: datetime) -> str | None:
         """:data:`BUDGET_EXHAUSTED` if today's tokens reached the budget, else ``None``."""

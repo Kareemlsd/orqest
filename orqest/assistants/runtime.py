@@ -14,10 +14,11 @@ from typing import TYPE_CHECKING, Any, Self
 from jsonschema import Draft202012Validator
 from loguru import logger
 from pydantic import BaseModel
+from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.usage import RunUsage, UsageLimits
 
 from orqest.assistants._db import open_db, transaction
-from orqest.assistants.budget import UsageLedger
+from orqest.assistants.budget import BudgetExceeded, UsageLedger, run_limits
 from orqest.assistants.context import (
     CodeHandler,
     WakeContext,
@@ -753,7 +754,11 @@ class AssistantRuntime:
         """Run one model call over the whole batch and commit it as one unit.
 
         ``known`` is the claim-time snapshot of addresses that can receive
-        messages; tools reject other targets, and the commit re-checks.
+        messages; tools reject other targets, and the commit re-checks. With
+        a daily budget, the run's ``total_tokens_limit`` is what remains of
+        it today (capped by the configured ``usage_limits``); a run stopped
+        by that limit raises :class:`~orqest.assistants.budget.BudgetExceeded`,
+        which releases the batch instead of failing it (see :meth:`_fail`).
         """
         factory, spec, address = self._factory, record.spec, record.address
         outputs: list[BaseModel] = []
@@ -778,7 +783,23 @@ class AssistantRuntime:
             for tool in tools:
                 agent.add_tool(tool)
             prompt = render_wake_prompt(record, batch, memories, ctx.now, known_addresses=known)
-            result = await agent.agent.run(prompt, usage=usage, usage_limits=self._usage_limits)
+            remaining = self._budget.remaining(record, ctx.now)
+            limits, budget_limit = run_limits(self._usage_limits, remaining)
+            try:
+                result = await agent.agent.run(prompt, usage=usage, usage_limits=limits)
+            except UsageLimitExceeded as exc:
+                # Waiting for tomorrow helps only if today's budget was partly spent;
+                # a run that outgrows a whole day's budget fails like any other.
+                if (
+                    budget_limit is not None
+                    and usage.total_tokens > budget_limit
+                    and budget_limit < (self._budget.budget_for(record) or 0)
+                ):
+                    raise BudgetExceeded(
+                        f"run used {usage.total_tokens} tokens; {budget_limit} were left"
+                        " in today's budget"
+                    ) from exc
+                raise  # the configured request / tool-call / token limits
             outputs.append(result.output)
             names.append(answering_model_name(result, agent.model))
 
@@ -943,8 +964,19 @@ class AssistantRuntime:
             await self._emit_views(address, [])
 
     async def _fail(self, address: str, batch: list[Message], exc: BaseException) -> None:
-        """Record ``exc`` against every message of the batch (retry or dead-letter)."""
+        """Record ``exc`` against every message of the batch (retry or dead-letter).
+
+        A :class:`~orqest.assistants.budget.BudgetExceeded` is not the
+        messages' fault: the batch returns to ``pending`` without counting
+        the attempt, and the budget blocker holds it until the next day.
+        """
         db, inbox, _ = self._conn()
+        if isinstance(exc, BudgetExceeded):
+            logger.warning("assistant {a} run stopped: {e}", a=address, e=exc)
+            async with transaction(db):
+                for msg in batch:
+                    await inbox.release(msg.id)
+            return
         error = f"{type(exc).__name__}: {exc}"
         now = self._clock()
         retry = {"backoff_base_s": self._backoff_base_s, "max_attempts": self._max_attempts}

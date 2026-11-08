@@ -8,10 +8,11 @@ from loguru import logger
 from pydantic import ValidationError
 from pydantic_ai.messages import ModelResponse, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.usage import RequestUsage
+from pydantic_ai.usage import RequestUsage, UsageLimits
 
 from orqest.assistants import AssistantRuntime
-from orqest.assistants.budget import BUDGET_EXHAUSTED, UsageLedger
+from orqest.assistants.budget import BUDGET_EXHAUSTED, UsageLedger, run_limits
+from orqest.assistants.store import AssistantRecord
 from orqest.autonomy.factory import AgentFactory
 from orqest.observability import EventBus
 from tests.assistants.test_runtime_llm import _contracts, _spec
@@ -55,7 +56,7 @@ def _rt(tmp_path, spender: Spender, clock: Clock, **kw) -> AssistantRuntime:
 @pytest.mark.asyncio
 async def test_budget_holds_messages_until_next_day(tmp_path):
     spender, clock = Spender(), Clock(T0)
-    async with _rt(tmp_path, spender, clock, daily_token_budget=100) as rt:
+    async with _rt(tmp_path, spender, clock, daily_token_budget=150) as rt:
         await rt.create("swimming", _spec())
         await rt.send("t", "swimming", "nudge", {})
         assert await rt.tick() == 1  # under budget when it starts; uses 150 tokens
@@ -75,7 +76,7 @@ async def test_budget_event_once_per_day(tmp_path):
     bus, seen = EventBus(), []
     bus.subscribe("assistant.budget.exhausted", lambda e: seen.append(e) or None)
     spender, clock = Spender(), Clock(T0)
-    async with _rt(tmp_path, spender, clock, daily_token_budget=100, bus=bus) as rt:
+    async with _rt(tmp_path, spender, clock, daily_token_budget=150, bus=bus) as rt:
         await rt.create("swimming", _spec())
         await rt.send("t", "swimming", "nudge", {})
         assert await rt.tick() == 1
@@ -83,7 +84,7 @@ async def test_budget_event_once_per_day(tmp_path):
         for _ in range(3):
             assert await rt.tick() == 0
         assert [e.data for e in seen] == [
-            {"address": "swimming", "day": "2026-11-09", "used": 150, "budget": 100}
+            {"address": "swimming", "day": "2026-11-09", "used": 150, "budget": 150}
         ]
         assert seen[0].agent_name == "swimming"
         clock.now = NEXT_DAY
@@ -97,9 +98,9 @@ async def test_budget_event_once_per_day(tmp_path):
 @pytest.mark.asyncio
 async def test_spec_budget_overrides_runtime_default(tmp_path):
     spender, clock = Spender(), Clock(T0)
-    async with _rt(tmp_path, spender, clock, daily_token_budget=100) as rt:
+    async with _rt(tmp_path, spender, clock, daily_token_budget=150) as rt:
         await rt.create("roomy", _spec(daily_token_budget=10_000))
-        await rt.create("tight", _spec(daily_token_budget=100))
+        await rt.create("tight", _spec(daily_token_budget=150))
         await rt.create("default", _spec())
         for address in ("roomy", "tight", "default"):
             await rt.send("t", address, "nudge", {})
@@ -127,7 +128,7 @@ async def test_budget_day_uses_budget_tz(tmp_path):
     assert UsageLedger(None, "UTC").day(late) == "2026-11-09"
 
     spender, clock = Spender(), Clock(datetime(2026, 11, 9, 22, 0, tzinfo=UTC))  # 23:00 there
-    rt = _rt(tmp_path, spender, clock, daily_token_budget=100, budget_tz="Europe/Amsterdam")
+    rt = _rt(tmp_path, spender, clock, daily_token_budget=150, budget_tz="Europe/Amsterdam")
     async with rt:
         await rt.create("swimming", _spec())
         await rt.send("t", "swimming", "nudge", {})
@@ -144,7 +145,7 @@ async def test_record_usage_failure_does_not_fail_commit(tmp_path):
     sink = logger.add(lambda m: warnings.append(str(m)), level="WARNING")
     spender, clock = Spender(), Clock(T0)
     try:
-        async with _rt(tmp_path, spender, clock, daily_token_budget=100) as rt:
+        async with _rt(tmp_path, spender, clock, daily_token_budget=150) as rt:
             await rt.create("swimming", _spec())
             await rt._db.execute("DROP TABLE usage")  # the ledger write now fails
             mid = await rt.send("t", "swimming", "nudge", {})
@@ -159,12 +160,12 @@ async def test_record_usage_failure_does_not_fail_commit(tmp_path):
 @pytest.mark.asyncio
 async def test_usage_survives_restart(tmp_path):
     spender, clock = Spender(), Clock(T0)
-    async with _rt(tmp_path, spender, clock, daily_token_budget=100) as rt:
+    async with _rt(tmp_path, spender, clock, daily_token_budget=150) as rt:
         await rt.create("swimming", _spec())
         await rt.send("t", "swimming", "nudge", {})
         assert await rt.tick() == 1
         held = await rt.send("t", "swimming", "nudge", {})
-    async with _rt(tmp_path, spender, clock, daily_token_budget=100) as rt:
+    async with _rt(tmp_path, spender, clock, daily_token_budget=150) as rt:
         assert await rt.tick() == 0
         assert (await rt.inbox.get(held)).attempts == 0
         clock.now = NEXT_DAY
@@ -174,7 +175,7 @@ async def test_usage_survives_restart(tmp_path):
 @pytest.mark.asyncio
 async def test_usage_accumulates_within_a_day(tmp_path):
     spender, clock = Spender(input_tokens=30, output_tokens=10), Clock(T0)
-    async with _rt(tmp_path, spender, clock, daily_token_budget=100) as rt:
+    async with _rt(tmp_path, spender, clock, daily_token_budget=120) as rt:
         await rt.create("swimming", _spec())
         for expected in (40, 80, 120):
             await rt.send("t", "swimming", "nudge", {})
@@ -201,7 +202,7 @@ async def test_code_assistants_are_unaffected(tmp_path):
 async def test_exhausted_recipient_is_not_found_by_supervisor(tmp_path):
     """find and claim agree, so run_forever does not spin on an exhausted recipient."""
     spender, clock = Spender(), Clock(T0)
-    async with _rt(tmp_path, spender, clock, daily_token_budget=100) as rt:
+    async with _rt(tmp_path, spender, clock, daily_token_budget=150) as rt:
         await rt.create("swimming", _spec())
         await rt.send("t", "swimming", "nudge", {})
         assert await rt.tick() == 1
@@ -233,7 +234,7 @@ async def test_budget_block_warns_once_per_day(tmp_path):
     sink = logger.add(lambda m: warnings.append(str(m)), level="WARNING")
     spender, clock = Spender(), Clock(T0)
     try:
-        async with _rt(tmp_path, spender, clock, daily_token_budget=100) as rt:
+        async with _rt(tmp_path, spender, clock, daily_token_budget=150) as rt:
             await rt.create("swimming", _spec())
             await rt.send("t", "swimming", "nudge", {})
             assert await rt.tick() == 1
@@ -306,3 +307,146 @@ async def test_record_usage_calling_lifecycle_on_own_address_fails_fast(tmp_path
         assert await asyncio.wait_for(rt.tick(), 2) == 1
         assert (await rt.get("swimming")).status == "active"
     assert len(errors) == 1 and "own run" in str(errors[0])
+
+
+def test_run_limits_bind_the_remaining_budget():
+    base = UsageLimits(request_limit=20, tool_calls_limit=40)
+    limits, binding = run_limits(base, 200)
+    assert (limits.request_limit, limits.tool_calls_limit, limits.total_tokens_limit) == (
+        20,
+        40,
+        200,
+    )
+    assert binding == 200
+    assert run_limits(base, None) == (base, None)  # no budget: the configured limits
+    tighter = UsageLimits(total_tokens_limit=100)
+    assert run_limits(tighter, 200) == (tighter, None)  # the configured limit is smaller
+    limits, binding = run_limits(None, 50)
+    assert (limits.total_tokens_limit, binding) == (50, 50)
+
+
+def test_ledger_remaining():
+    ledger = UsageLedger(None, "UTC")
+    ledger._used["a"] = ("2026-11-09", 800)
+    record = AssistantRecord(
+        address="a",
+        kind="llm",
+        status="active",
+        version=1,
+        spec=_spec(daily_token_budget=1000),
+        state={},
+    )
+    assert ledger.remaining(record, T0) == 200
+    assert ledger.remaining(record, NEXT_DAY) == 1000
+    no_budget = record.model_copy(update={"spec": _spec()})
+    assert ledger.remaining(no_budget, T0) is None
+
+
+class TwoStep:
+    """Two model requests per run (a tool round, then output), each charged ``per_request``."""
+
+    def __init__(self, per_request: int) -> None:
+        self.per_request = per_request
+        self.runs = 0
+
+    def respond(self, messages, info: AgentInfo) -> ModelResponse:
+        usage = RequestUsage(input_tokens=self.per_request, output_tokens=0)
+        if not any(isinstance(m, ModelResponse) for m in messages):
+            self.runs += 1
+            call = ToolCallPart(tool_name="update_state", args={"patch": {"sessions_done": 1}})
+            return ModelResponse(parts=[call], usage=usage)
+        out = ToolCallPart(tool_name=info.output_tools[0].name, args={"summary": "ok"})
+        return ModelResponse(parts=[out], usage=usage)
+
+
+@pytest.mark.asyncio
+async def test_budget_binds_inside_a_run_and_holds_without_burning_attempts(tmp_path, monkeypatch):
+    limits_used: list[UsageLimits | None] = []
+
+    def spy(base, remaining):
+        limits = run_limits(base, remaining)
+        limits_used.append(limits[0])
+        return limits
+
+    monkeypatch.setattr("orqest.assistants.runtime.run_limits", spy)
+    bus, seen = EventBus(), []
+    bus.subscribe("assistant.budget.exhausted", lambda e: seen.append(e) or None)
+    model, clock = TwoStep(per_request=400), Clock(T0)
+    rt = AssistantRuntime(
+        tmp_path / "r.db",
+        factory=AgentFactory(),
+        contracts=_contracts(),
+        model=FunctionModel(model.respond),
+        clock=clock,
+        bus=bus,
+        max_attempts=2,
+    )
+    async with rt:
+        await rt.create("swimming", _spec(daily_token_budget=1000))
+        await rt.send("t", "swimming", "nudge", {})
+        assert await rt.tick() == 1  # 800 of 1000 used
+        model.per_request = 150  # 300 per run: over the 200 left after the second request
+        mid = await rt.send("t", "swimming", "nudge", {})
+        assert await rt.tick() == 0
+        assert model.runs == 2
+        assert [lim.total_tokens_limit for lim in limits_used] == [1000, 200]
+        assert (limits_used[1].request_limit, limits_used[1].tool_calls_limit) == (20, 40)
+        msg = await rt.inbox.get(mid)
+        assert (msg.status, msg.attempts) == ("pending", 0)  # the attempt is not counted
+        assert rt._budget.used("swimming", T0) == 1100  # the failed run is charged
+        for _ in range(4):  # more ticks than max_attempts: held, never dead-lettered
+            assert await rt.tick() == 0
+        assert model.runs == 2
+        msg = await rt.inbox.get(mid)
+        assert (msg.status, msg.attempts) == ("pending", 0)
+        assert [e.data for e in seen] == [
+            {"address": "swimming", "day": "2026-11-09", "used": 1100, "budget": 1000}
+        ]
+        clock.now = NEXT_DAY
+        assert await rt.tick() == 1
+        assert (await rt.inbox.get(mid)).status == "done"
+        assert rt._budget.used("swimming", NEXT_DAY) == 300
+
+
+@pytest.mark.asyncio
+async def test_configured_request_limit_still_counts_an_attempt(tmp_path):
+    model, clock = TwoStep(per_request=10), Clock(T0)
+    rt = AssistantRuntime(
+        tmp_path / "r.db",
+        factory=AgentFactory(),
+        contracts=_contracts(),
+        model=FunctionModel(model.respond),
+        clock=clock,
+        usage_limits=UsageLimits(request_limit=1),
+        daily_token_budget=10_000,
+    )
+    async with rt:
+        await rt.create("swimming", _spec())
+        mid = await rt.send("t", "swimming", "nudge", {})
+        assert await rt.tick() == 0
+        msg = await rt.inbox.get(mid)
+        assert (msg.status, msg.attempts) == ("pending", 1)
+        assert "UsageLimitExceeded" in msg.last_error and "request_limit" in msg.last_error
+        assert msg.available_at > T0  # retried with backoff
+
+
+@pytest.mark.asyncio
+async def test_run_bigger_than_a_whole_days_budget_fails_like_any_run(tmp_path):
+    """Waiting a day cannot help a run that outgrows the full budget: the attempt counts."""
+    model, clock = TwoStep(per_request=100), Clock(T0)
+    rt = AssistantRuntime(
+        tmp_path / "r.db",
+        factory=AgentFactory(),
+        contracts=_contracts(),
+        model=FunctionModel(model.respond),
+        clock=clock,
+        max_attempts=1,
+    )
+    async with rt:
+        await rt.create("swimming", _spec(daily_token_budget=150))
+        mid = await rt.send("t", "swimming", "nudge", {})
+        assert await rt.tick() == 0
+        msg = await rt.inbox.get(mid)
+        assert (msg.status, msg.attempts) == ("failed", 1)
+        assert "total_tokens_limit of 150" in msg.last_error
+        assert rt._budget.used("swimming", T0) == 200

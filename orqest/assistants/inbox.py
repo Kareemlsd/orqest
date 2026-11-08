@@ -129,6 +129,23 @@ class Inbox:
         )
         return "retry"
 
+    async def release(self, message_id: str) -> None:
+        """Return a claimed (``processing``) message to ``pending`` without counting the attempt.
+
+        For a run that was stopped before it could finish through no fault of
+        the message (e.g. its assistant's daily token budget ran out).
+
+        Raises:
+            KeyError: If no ``processing`` message has this id.
+        """
+        cur = await self._db.execute(
+            "UPDATE messages SET status='pending', attempts=MAX(attempts-1, 0)"
+            " WHERE id=? AND status='processing'",
+            (message_id,),
+        )
+        if cur.rowcount != 1:
+            raise KeyError(message_id)
+
     async def fail_pending(self, recipient: str, error: str) -> int:
         """Mark every ``pending`` message to ``recipient`` failed; return the count."""
         cur = await self._db.execute(

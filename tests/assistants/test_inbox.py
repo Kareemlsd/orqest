@@ -233,3 +233,26 @@ async def test_has_due_retry_only_for_due_attempted_pending(tmp_path):
         assert await inbox.has_due_retry("p", NOW + timedelta(minutes=2))
         assert not await inbox.has_due_retry("q", NOW + timedelta(minutes=2))
     await db.close()
+
+
+@pytest.mark.asyncio
+async def test_release_returns_claim_without_counting_the_attempt(tmp_path):
+    db = await open_db(tmp_path / "a.db")
+    try:
+        inbox = Inbox(db)
+        async with transaction(db):
+            mid = await inbox.enqueue(_msg("p"))
+        for _ in range(3):  # releasing never accumulates attempts
+            async with transaction(db):
+                [claimed] = await inbox.claim("p", NOW)
+                assert claimed.attempts == 1
+                await inbox.release(mid)
+            m = await inbox.get(mid)
+            assert (m.status, m.attempts, m.available_at) == ("pending", 0, NOW)
+        async with transaction(db):
+            with pytest.raises(KeyError):
+                await inbox.release(mid)  # not processing
+            with pytest.raises(KeyError):
+                await inbox.release("missing")
+    finally:
+        await db.close()
