@@ -295,8 +295,8 @@ async def test_reply_to_non_assistant_sender_is_a_tool_error(tmp_path):
             ("reply_to_message", {"message_id": mid, "message_type": "answer", "payload": {}}),
         ]
         assert await rt.tick() == 1
-        assert script.returns[1].content == "ERROR: 'ghost' cannot receive messages"
-        assert '"can_reply": false' in script.prompts[0]
+        assert script.returns[1].content == "ERROR: 'ghost' cannot receive messages — do not retry"
+        assert '"reply_with": []' in script.prompts[0]
         assert (await rt.inbox.get(mid)).status == "done"
         assert (await rt.get("swimming")).state == {"sessions_done": 5}
         assert await rt.inbox.list(recipient="ghost") == []
@@ -312,7 +312,9 @@ async def test_contract_to_retired_target_is_a_tool_error(tmp_path):
             await AssistantStore(db).set_status("planner", "retired")
         mid = await rt.send("tester", "swimming", "nudge", {})
         assert await rt.tick() == 1
-        assert script.returns[0].content == "ERROR: 'planner' cannot receive messages"
+        assert (
+            script.returns[0].content == "ERROR: 'planner' cannot receive messages — do not retry"
+        )
         assert (await rt.inbox.get(mid)).status == "done"
         assert await rt.inbox.list(recipient="planner") == []
 
@@ -481,7 +483,9 @@ async def test_render_wake_prompt_sections_in_order():
     )
     memories = [MemoryEntry(content="swam 2km last week", memory_type="episodic")]
     known = frozenset({"swimming"})
-    prompt = render_wake_prompt(record, [msg], memories, T0, known_addresses=known)
+    prompt = render_wake_prompt(
+        record, [msg], memories, T0, known_addresses=known, contracts=_contracts()
+    )
     heads = ["## Now", "## Your state", "## New messages", "## Relevant memories", "## How to act"]
     positions = [prompt.index(h) for h in heads]
     assert positions == sorted(positions)
@@ -495,16 +499,74 @@ async def test_render_wake_prompt_sections_in_order():
             "type": "time_reply",
             "payload": {"slots": ["mon"]},
             "reply_to": "r0",
-            "can_reply": False,
+            "reply_with": [],
         }
     ]
     assert prompt.rstrip().endswith(f"## How to act\n{HOW_TO_ACT}")
     assert "## Relevant memories" not in render_wake_prompt(
-        record, [msg], [], T0, known_addresses=known
+        record, [msg], [], T0, known_addresses=known, contracts=_contracts()
     )
-    assert '"can_reply": true' in render_wake_prompt(
-        record, [msg], [], T0, known_addresses=known | {"planner"}
+
+
+def _reply_with(record: AssistantRecord, contracts: ContractRegistry, sender: str, known) -> object:
+    msg = Message(
+        id="m1",
+        sender=sender,
+        recipient="swimming",
+        type="info",
+        payload={},
+        available_at=T0,
+        created_at=T0,
     )
+    prompt = render_wake_prompt(
+        record, [msg], [], T0, known_addresses=frozenset(known), contracts=contracts
+    )
+    assert "can_reply" not in prompt
+    new_messages = prompt.split("## New messages")[1].split("## How to act")[0]
+    [shown] = json.loads(new_messages)
+    return shown["reply_with"]
+
+
+@pytest.mark.asyncio
+async def test_wake_prompt_reply_with_per_sender():
+    """reply_with: [] unreachable, allowed types for a contracted sender, "any" otherwise."""
+    contracts = _contracts()
+    contracts.register(CANCEL_ALL)  # registered for planner but not allowed
+    contracts.register(
+        Contract(
+            address="places",
+            message_type="search",
+            payload_schema={"type": "object"},
+            description="Search places.",
+        )
+    )
+    refs = [
+        ContractRef(address="planner", message_type="time_request"),
+        ContractRef(address="planner", message_type="cancel_all_events"),
+    ]
+    record = AssistantRecord(
+        address="swimming",
+        kind="llm",
+        status="active",
+        version=1,
+        spec=_spec(allowed_contracts=list(reversed(refs))),
+        state={"sessions_done": 0},
+        state_schema=SESSIONS,
+    )
+    known = {"swimming", "planner", "places", "nick"}
+    assert _reply_with(record, contracts, "ghost", known) == []
+    assert _reply_with(record, contracts, "planner", known) == [
+        "cancel_all_events",
+        "time_request",
+    ]
+    assert _reply_with(record, contracts, "places", known) == []  # contracted, none allowed
+    assert _reply_with(record, contracts, "nick", known) == "any"
+    assert _reply_with(record, contracts, "planner", {"swimming"}) == []  # unreachable wins
+
+
+def test_how_to_act_says_informational_messages_need_no_reply():
+    assert "need no reply" in HOW_TO_ACT
+    assert "reply_with" in HOW_TO_ACT
 
 
 CANCEL_ALL = Contract(
@@ -537,7 +599,10 @@ async def test_reply_cannot_bypass_allowed_contracts(tmp_path):
         ]
         assert await rt.tick() == 1
         blocked, allowed = (r.content for r in script.returns)
-        assert blocked.startswith("ERROR:") and "allowed_contracts" in blocked
+        assert blocked == (
+            "ERROR: replying 'cancel_all_events' to 'planner' is not in your allowed_contracts"
+            " — this message needs no reply; do not retry"
+        )
         [reply] = await rt.inbox.list(recipient="planner")
         assert allowed == f"queued: {reply.id} {REPLY_NOTE}"
         assert (reply.type, reply.payload, reply.reply_to) == ("time_request", {"count": 1}, mid)

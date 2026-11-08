@@ -32,6 +32,8 @@ from orqest.ui.view import MAX_VIEW_DEPTH, MAX_VIEW_NODES, Hints, ViewNode, View
 HOW_TO_ACT = (
     "Use update_state to change your state, the contract tools to send requests, "
     "reply_to_message to answer a message, schedule_wake for reminders. "
+    "Replies are optional: reply only when a message asks for an answer and its "
+    "reply_with allows it; results, confirmations and notices need no reply. "
     "Use describe_blocks and publish_view to design or update your screen. "
     "Contract tools and reply_to_message only queue messages: they are delivered after "
     "this wake ends, and any reply arrives as a new message in a later wake. Never send "
@@ -83,21 +85,37 @@ def render_wake_prompt(
     now: datetime,
     *,
     known_addresses: frozenset[str],
+    contracts: ContractRegistry,
 ) -> str:
     """Render the user prompt for one wake of an LLM assistant.
 
     Args:
-        record: The assistant being woken (its state is shown).
+        record: The assistant being woken (its state is shown; its spec's
+            ``allowed_contracts`` decide each message's ``reply_with``).
         messages: The batch of messages being processed.
         memories: Recalled memories; the section is omitted when empty.
         now: Current time (tz-aware).
-        known_addresses: Addresses that can receive messages; each message's
-            ``can_reply`` says whether its sender is one of them.
+        known_addresses: Addresses that can receive messages.
+        contracts: Registry deciding which senders accept only contracted types.
 
     Returns:
         Markdown with ``## Now``, ``## Your state``, ``## New messages``,
         ``## Relevant memories`` (if any) and ``## How to act``, in that order.
+        Each message carries ``reply_with``: ``[]`` if its sender cannot
+        receive messages; the sorted message types this assistant may send
+        to a sender with registered contracts (possibly ``[]``); otherwise
+        ``"any"``.
     """
+    spec = record.spec
+    allowed = {(r.address, r.message_type) for r in spec.allowed_contracts} if spec else set()
+
+    def reply_with(sender: str) -> list[str] | str:
+        if sender not in known_addresses:
+            return []
+        if not contracts.for_address(sender):
+            return "any"
+        return sorted(t for a, t in allowed if a == sender)
+
     new_messages = [
         {
             "id": m.id,
@@ -105,7 +123,7 @@ def render_wake_prompt(
             "type": m.type,
             "payload": m.payload,
             "reply_to": m.reply_to,
-            "can_reply": m.sender in known_addresses,
+            "reply_with": reply_with(m.sender),
         }
         for m in messages
     ]
@@ -226,7 +244,7 @@ def _data_schema(cls: Any) -> dict[str, Any] | None:
 
 
 def _unreachable(address: str) -> str:
-    return f"ERROR: {address!r} cannot receive messages"
+    return f"ERROR: {address!r} cannot receive messages — do not retry"
 
 
 def check_spec_contracts(spec: AssistantSpec, contracts: ContractRegistry) -> None:
@@ -331,7 +349,7 @@ def build_runtime_tools(
         if contracts.for_address(msg.sender) and (msg.sender, message_type) not in allowed:
             return (
                 f"ERROR: replying {message_type!r} to {msg.sender!r} is not in your"
-                " allowed_contracts"
+                " allowed_contracts — this message needs no reply; do not retry"
             )
         return sent.queue(
             ("reply", message_id, message_type),
