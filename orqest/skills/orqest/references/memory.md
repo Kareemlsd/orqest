@@ -110,6 +110,30 @@ recent = await store.list_recent(memory_type="episodic", limit=50)   # newest fi
 
 For UI surfaces that want "show me the last N events" rather than search.
 
+## Corrigible memory — corrections and true forgetting
+
+An inference never overwrites something the user stated, a correction keeps the old version in a chain, and forgetting removes the chain and takes its words out of the file.
+
+```python
+from orqest.memory import LocalMemoryStore, MemoryEntry, ProvenanceConflict
+
+store = LocalMemoryStore("~/.app/memory.db")
+stated = await store.store(MemoryEntry(content="prefers tea", provenance="user_stated"))
+try:
+    await store.supersede(stated, MemoryEntry(content="prefers coffee"))  # inferred by default
+except ProvenanceConflict:
+    ...  # keep what the user said
+fixed = await store.supersede(
+    stated, MemoryEntry(content="prefers coffee now", provenance="user_stated")
+)
+await store.history(fixed)              # oldest first
+await store.forget_all_versions(fixed)  # 2: rows zeroed, index rewritten, log truncated
+```
+
+`recall` and `list_recent` hide superseded entries by default. `supersede` and `forget_all_versions` raise on failure instead of the store's usual logging. `forget` on a live head takes its older versions too, but only `forget_all_versions` rewrites the search index, so use it when the words must leave the file.
+
+For information that must stay masked rather than be remembered, see `references/compartments.md`.
+
 ## Pitfalls
 
 - **Best-effort means silent.** A failed `store()` logs at WARNING and returns; nothing raises. Don't treat memory as a source of truth — treat it as a cache with reliability decay.

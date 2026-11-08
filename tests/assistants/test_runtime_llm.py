@@ -44,6 +44,8 @@ RUNTIME_TOOLS = {
     "reply_to_message",
     "schedule_wake",
     "publish_view",
+    "show_artifact",
+    "dismiss_artifact",
     "describe_blocks",
 }
 

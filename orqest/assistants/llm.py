@@ -1,13 +1,14 @@
 """Wake prompt and tools for LLM-driven assistants.
 
 A spawned assistant acts only through the tools built here: the runtime tools
-(state, replies, wakes) and one tool per contract in its ``allowed_contracts``
-(spec §8 structural gate). Every tool buffers its effect on the
+(state, replies, wakes), one tool per contract in its ``allowed_contracts``
+(spec §8 structural gate) and, with a grant, the compartment tools. Every runtime
+and contract tool buffers its effect on the
 :class:`~orqest.assistants.context.WakeContext`; nothing is persisted until the
-runtime commits the batch. Tools never raise into the model: failures come back
-as ``"ERROR: ..."`` strings so the model can correct itself. Once the run is
-within two model requests of its request limit, every tool result also ends
-with :data:`NEARLY_OUT`.
+runtime commits the batch. Compartment tools act on the keeper at once. Tools
+never raise into the model: failures come back as ``"ERROR: ..."`` strings so the
+model can correct itself. Once the run is within two model requests of its request
+limit, every tool result also ends with :data:`NEARLY_OUT`.
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ from __future__ import annotations
 import functools
 import inspect
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import Any
 
@@ -23,15 +24,24 @@ from loguru import logger
 from pydantic import BaseModel, TypeAdapter, ValidationError
 from pydantic_ai import RunContext, Tool
 
+from orqest.assistants.artifacts import (
+    MAX_PROMPT_ARTIFACTS,
+    ArtifactMeta,
+    check_artifact_id,
+    checked_fields,
+    leak_text,
+    view_name_for,
+)
 from orqest.assistants.context import WakeContext
 from orqest.assistants.contracts import Contract, ContractRegistry
 from orqest.assistants.messages import Message
 from orqest.assistants.spec import AssistantSpec
 from orqest.assistants.store import AssistantRecord
 from orqest.assistants.views import ViewValidationError
+from orqest.compartments import CompartmentCorrupt, CompartmentDenied, Grant, Keeper, Record
 from orqest.memory.store import MemoryEntry, MemoryFilter, MemoryStore
 from orqest.ui.registry import ComponentRegistry
-from orqest.ui.view import MAX_VIEW_DEPTH, MAX_VIEW_NODES, Hints, ViewNode, ViewSpec
+from orqest.ui.view import MAX_VIEW_DEPTH, MAX_VIEW_NODES, Hints, ViewNode, ViewSpec, iter_nodes
 
 HOW_TO_ACT = (
     "Use update_state to change your state, the contract tools to send requests, "
@@ -96,6 +106,55 @@ VIEW_NODE_NOTE = (
 )
 """How ``describe_blocks`` explains the view tree to the model."""
 
+COMPARTMENT_NOTE = "These hold private information, kept out of your state and memory."
+"""What the wake prompt tells an assistant holding any grant."""
+
+COMPARTMENT_READ_NOTE = (
+    "Read them for your own work with compartment_read. Keep what you read out of your "
+    "state, views, wake reasons, messages and output: say what changed, not the private "
+    "detail. A send, state change, view or label holding a stored value is refused, and "
+    "an output holding one is not remembered. If the owner asks to see a record, call "
+    "compartment_prepare_release and pass on the ticket id: the value goes to the owner's "
+    "screen, never through you."
+)
+"""What the wake prompt adds for a read grant."""
+
+COMPARTMENT_WRITE_NOTE = (
+    "Store a record with compartment_write and remove one with compartment_delete. "
+    "A label is plaintext, so keep it general."
+)
+"""What the wake prompt adds for a write grant."""
+
+LEAK_REFUSED = (
+    "ERROR: this would reveal stored private information ({labels}); "
+    "say what changed, not the private detail. This was not accepted: do not retry it "
+    "unchanged. Leave the value out or refer to the record by its label; if the match "
+    "may be an ordinary word, rephrase."
+)
+"""A send, state change, view or label refused by the leak check."""
+
+LEAK_UNCHECKED = (
+    "ERROR: this could not be checked against stored private information, so it was not done"
+    " — do not retry"
+)
+"""The same, refused because the leak check could not run (fail closed)."""
+
+NO_OWNER_TURN = "ERROR: a release needs a message from the owner in this wake — do not retry"
+"""``compartment_prepare_release`` on a wake with no owner message."""
+
+
+ARTIFACT_NOTE = (
+    "Screens not marked kept are on the owner's display now. show_artifact with the same id"
+    " updates one; dismiss_artifact takes one off. A pinned one stays until the owner"
+    " unpins it. A kept one is frozen as the owner saw it: you cannot change or dismiss it."
+)
+
+
+def _one_line(text: str, limit: int = 80) -> str:
+    """``text`` on one line, cut to ``limit`` characters."""
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
 
 def render_wake_prompt(
     record: AssistantRecord,
@@ -105,6 +164,8 @@ def render_wake_prompt(
     *,
     known_addresses: frozenset[str],
     contracts: ContractRegistry,
+    grants: Sequence[Grant] = (),
+    artifacts: Sequence[ArtifactMeta] = (),
 ) -> str:
     """Render the user prompt for one wake of an LLM assistant.
 
@@ -116,10 +177,13 @@ def render_wake_prompt(
         now: Current time (tz-aware).
         known_addresses: Addresses that can receive messages.
         contracts: Registry deciding which senders accept only contracted types.
+        grants: The assistant's compartment grants.
+        artifacts: Its active or pinned artifacts, newest first; at most 20 are shown.
 
     Returns:
         Markdown with ``## Now``, ``## Your state``, ``## New messages``,
-        ``## Relevant memories`` (if any) and ``## How to act``, in that order.
+        ``## Relevant memories`` (if any), ``## Your compartments`` (if any grant),
+        ``## Your artifacts`` (if any) and ``## How to act``, in that order.
         Each message carries ``reply_with``: ``[]`` if its sender cannot
         receive messages; the sorted message types this assistant may send
         to a sender with registered contracts (possibly ``[]``); otherwise
@@ -153,6 +217,21 @@ def render_wake_prompt(
     ]
     if memories:
         sections.append("## Relevant memories\n" + "\n".join(f"- {m.content}" for m in memories))
+    if grants:
+        lines = "\n".join(f"- {g.compartment}: {g.access}" for g in grants)
+        notes = [COMPARTMENT_NOTE]
+        if has_read_grant(grants):
+            notes.append(COMPARTMENT_READ_NOTE)
+        if _has_write_grant(grants):
+            notes.append(COMPARTMENT_WRITE_NOTE)
+        sections.append(f"## Your compartments\n{lines}\n{' '.join(notes)}")
+    if artifacts:
+        lines = "\n".join(
+            f"- {a.artifact_id}: {_one_line(a.title)}"
+            + (" (kept, read-only)" if a.frozen else " (pinned)" if a.status == "pinned" else "")
+            for a in artifacts[:MAX_PROMPT_ARTIFACTS]
+        )
+        sections.append(f"## Your artifacts\n{lines}\n{ARTIFACT_NOTE}")
     sections.append(f"## How to act\n{HOW_TO_ACT}")
     return "\n\n".join(sections)
 
@@ -192,18 +271,128 @@ async def recall_memories(
     return list(found.values())[:5]
 
 
+def outgoing_text(payload: Any, *, keys: bool = True) -> str:
+    """Everything ``payload`` says, as one text for :meth:`Keeper.leak_check`.
+
+    Every decoded string, dict key (unless ``keys`` is off) and ``str()`` of any other
+    value but ``None``, one per line, in document order. Not the payload's JSON:
+    ``json.dumps`` escapes non-ASCII, quotes and newlines, so a real value would not
+    match. A newline normalizes to a space, so a value split on whitespace across
+    neighbouring list items still matches.
+    """
+    pieces: list[str] = []
+    stack = [payload]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            parts = [part for pair in item.items() for part in pair] if keys else item.values()
+            stack.extend(reversed(list(parts)))
+        elif isinstance(item, list | tuple):
+            stack.extend(reversed(item))
+        elif item is not None:
+            pieces.append(str(item))
+    return "\n".join(pieces)
+
+
+def _held_in_state(state: Any) -> tuple[set[str], set[str]]:
+    """Every string value and every dict key in ``state``, nested ones included."""
+    strings: set[str] = set()
+    keys: set[str] = set()
+    stack = [state]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            strings.add(item)
+        elif isinstance(item, dict):
+            keys.update(item)
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return strings, keys
+
+
+def _news_in_patch(patch: Any, strings: set[str], keys: set[str], *, merging: bool = True) -> Any:
+    """What a merge patch adds, as nested lists: what the state does not already hold.
+
+    Leaves out removals, and any string or key the state holds exactly. A key set to
+    ``None`` is a removal only while merging, through nested dicts. A list replaces
+    what it patches whole, so a ``None`` inside one is stored like anything else, and
+    its key with it.
+    """
+    if isinstance(patch, dict):
+        news: list[Any] = []
+        for key, value in patch.items():
+            if value is None and merging:
+                continue
+            if key not in keys:
+                news.append(key)
+            news.append(_news_in_patch(value, strings, keys, merging=merging))
+        return news
+    if isinstance(patch, list):
+        return [_news_in_patch(item, strings, keys, merging=False) for item in patch]
+    return None if isinstance(patch, str) and patch in strings else patch
+
+
+def _view_text(spec: ViewSpec) -> str:
+    """A view's own words: name, version and the values typed into its nodes.
+
+    Not its vocabulary (block types, hint levels) or dict keys, which would make a
+    record holding such a word refuse every view, and not its binding paths, which
+    name state keys that were checked when written and can't be rephrased here.
+    """
+    parts: list[Any] = [spec.name, spec.version]
+    for node in iter_nodes(spec.root):
+        parts += [node.id, node.hints.group]
+        parts.append(outgoing_text(node.data, keys=False))
+    return outgoing_text(parts)
+
+
+def has_read_grant(grants: Sequence[Grant]) -> bool:
+    """Whether ``grants`` let the assistant read anything (what the leak check looks at)."""
+    return any(g.access != "write" for g in grants)
+
+
+def _has_write_grant(grants: Sequence[Grant]) -> bool:
+    return any(g.access != "read" for g in grants)
+
+
+async def _stays_out_of_memory(keeper: Keeper, address: str, what: Any) -> bool:
+    """Whether ``what`` must stay out of memory: it holds a stored value, or that can't be told."""
+    try:
+        if not await keeper.leak_check(address, outgoing_text(what)):
+            return False
+    except Exception:  # memory never blocks an assistant, and an unchecked output stays out
+        logger.warning("run of {a} not remembered: the leak check failed", a=address)
+        return True
+    logger.warning("run of {a} not remembered: its output holds a stored value", a=address)
+    return True
+
+
 async def remember_run(
-    memory: MemoryStore | None, address: str, batch: list[Message], output: BaseModel
+    memory: MemoryStore | None,
+    address: str,
+    batch: list[Message],
+    output: BaseModel,
+    *,
+    leak_keeper: Keeper | None = None,
 ) -> None:
-    """Best-effort store of a committed run's output as an episodic memory."""
+    """Best-effort store of a committed run's output as an episodic memory.
+
+    With ``leak_keeper``, an output the leak check does not clear is not stored.
+    """
     if memory is None:
         return
+    if leak_keeper is not None:
+        what = [message_types(batch), output.model_dump(mode="json")]
+        if await _stays_out_of_memory(leak_keeper, address, what):
+            return
     try:
         await memory.store(
             MemoryEntry(
                 content=memory_content(batch, output.model_dump_json()),
                 memory_type="episodic",
                 source_agent=address,
+                provenance="observed",
             )
         )
     except Exception as exc:  # memory never blocks an assistant
@@ -346,6 +535,9 @@ def build_runtime_tools(
     known_addresses: frozenset[str],
     ui_registry: ComponentRegistry,
     request_limit: int | None = None,
+    keeper: Keeper | None = None,
+    grants: Sequence[Grant] = (),
+    owner_senders: frozenset[str] = frozenset(),
 ) -> list[Tool]:
     """Build every tool an LLM assistant may use during one wake.
 
@@ -363,10 +555,16 @@ def build_runtime_tools(
             Every tool result produced once ``request_limit - 2`` requests
             were made ends with :data:`NEARLY_OUT` (read from the tool's
             ``RunContext``, which is not a model-visible argument).
+        keeper: The compartments keeper, if there is one.
+        grants: ``record``'s grants as this wake began; they select the
+            compartment tools. The keeper still decides each call.
+        owner_senders: Senders whose messages count as the owner's.
 
     Returns:
         ``update_state``, ``reply_to_message``, ``schedule_wake``,
-        ``publish_view``, ``describe_blocks`` and one tool per allowed contract.
+        ``publish_view``, ``show_artifact``, ``dismiss_artifact``, ``describe_blocks``,
+        one tool per allowed contract and the compartment tools ``grants`` allow (see
+        :func:`_compartment_tools`).
 
     Raises:
         LookupError: If an allowed contract is not in ``contracts``.
@@ -390,6 +588,17 @@ def build_runtime_tools(
     most :data:`MAX_VIEW_PROBLEMS`, each problem at most
     :data:`MAX_VIEW_PROBLEM_CHARS` characters. Problems are compared by
     message, so the check is approximate (see ``docs/concepts/assistants.md``).
+
+    ``show_artifact`` and ``dismiss_artifact`` are sequential tools, so a response holding
+    either runs its calls in order, and a show followed by a dismissal ends dismissed.
+
+    With a read grant, ``update_state``, ``publish_view``, ``show_artifact``,
+    ``reply_to_message``, a contract tool or a ``compartment_write`` label holding a
+    stored value is refused with :data:`LEAK_REFUSED` and nothing changes, or with
+    :data:`LEAK_UNCHECKED` if
+    the keeper refuses the check or a stored record cannot be read. Any other keeper
+    failure there fails the run, so nothing is kept. See
+    ``docs/concepts/compartments.md`` for what the check does not cover.
     """
     by_id = {m.id: m for m in messages}
     spec = record.spec
@@ -397,13 +606,19 @@ def build_runtime_tools(
     wake_calls = 0
     sent = _SentThisRun()
     nudging = _nudging(request_limit)
+    leaks = _LeakGuard(keeper if has_read_grant(grants) else None, record.address)
 
     # update_state, publish_view and the sending tools are async so they run on the
-    # event loop, one at a time (sync tools run in worker threads): no check-then-act
-    # races, and an update_state always sees a view published before it.
+    # event loop (sync tools run in worker threads) and change the buffer without
+    # yielding: no check-then-act races, and an update_state always sees a view
+    # published before it. The leak check does yield, so it comes before the buffer
+    # is touched. It holds that order: the keeper's lock is first come, first served,
+    # and without a read grant the check never yields.
     @nudging
     async def update_state(run: RunContext[Any], patch: dict[str, Any]) -> str:
         """Merge-patch your state (RFC 7386: null deletes a key); returns the changed keys."""
+        if (refused := await leaks.state_refusal(patch, ctx.state)) is not None:
+            return refused
         before = ctx.state
         try:
             after = ctx.update_state(patch)
@@ -434,6 +649,8 @@ def build_runtime_tools(
                 f"ERROR: replying {message_type!r} to {msg.sender!r} is not in your"
                 " allowed_contracts — this message needs no reply; do not retry"
             )
+        if (refused := await leaks.refusal([message_type, payload])) is not None:
+            return refused
         return sent.queue(
             ("reply", message_id, message_type),
             payload,
@@ -467,9 +684,12 @@ def build_runtime_tools(
     ) -> str:
         """Publish (replace) your screen named ``name``; root is a view tree. See describe_blocks."""
         try:
-            warnings = ctx.publish_view(
-                ViewSpec(name=name, root=ViewNode.model_validate(root), version=version)
-            )
+            # Validated first: the check reads the view's fields, and a view that
+            # fails here is kept nowhere.
+            spec = ViewSpec(name=name, root=ViewNode.model_validate(root), version=version)
+            if (refused := await leaks.view_refusal(spec)) is not None:
+                return refused
+            warnings = ctx.publish_view(spec)
         except ViewValidationError as exc:
             return "ERROR: " + "; ".join(exc.problems)
         except ValidationError as exc:
@@ -479,6 +699,80 @@ def build_runtime_tools(
         if warnings:
             return f"published: {name} (warnings: {'; '.join(warnings)})"
         return f"published: {name}"
+
+    @nudging
+    async def show_artifact(
+        run: RunContext[Any],
+        artifact_id: str,
+        intent: str,
+        title: str,
+        a11y_label: str,
+        root: dict[str, Any],
+        allowed_actions: list[str] | None = None,
+        expires_in_s: float | None = None,
+        source_refs: list[str] | None = None,
+    ) -> str:
+        """Show (or update, same id) a generated screen on the owner's display; root is a view tree."""
+        try:
+            check_artifact_id(artifact_id)
+            status = await ctx.artifact_status(artifact_id)
+            if status == "kept":
+                return (
+                    "ERROR: the owner kept that artifact as they saw it;"
+                    " only the owner can unpin it. Use another artifact_id"
+                )
+            if status is None and ctx.has_stored_view(view_name_for(artifact_id)):
+                return "ERROR: that id names one of your views; choose another artifact_id"
+            tree = ViewNode.model_validate(root)
+            fields = checked_fields(
+                artifact_id=artifact_id,
+                intent=intent,
+                title=title,
+                a11y_label=a11y_label,
+                allowed_actions=allowed_actions,
+                source_refs=source_refs,
+                approval_requirements=None,
+            )
+            spec = ViewSpec(name=view_name_for(artifact_id), root=tree)
+            if (refused := await leaks.artifact_refusal(spec, leak_text(fields))) is not None:
+                return refused
+            warnings = ctx.show_artifact(
+                artifact_id,
+                intent=intent,
+                title=title,
+                a11y_label=a11y_label,
+                root=tree,
+                allowed_actions=allowed_actions,
+                expires_in_s=expires_in_s,
+                source_refs=source_refs,
+            )
+        except ViewValidationError as exc:
+            return "ERROR: " + "; ".join(exc.problems)
+        except ValidationError as exc:
+            return "ERROR: " + "; ".join(_pydantic_problems(exc))
+        except (ValueError, TypeError) as exc:
+            return _error(exc)
+        if warnings:
+            return f"shown: {artifact_id} (warnings: {'; '.join(warnings)})"
+        return f"shown: {artifact_id}"
+
+    @nudging
+    async def dismiss_artifact(run: RunContext[Any], artifact_id: str) -> str:
+        """Take one of your artifacts off the owner's display; it stays searchable."""
+        try:
+            check_artifact_id(artifact_id)
+            status = await ctx.artifact_status(artifact_id)
+            if status is None and artifact_id not in ctx.artifacts:
+                return "ERROR: you have no such artifact"
+            if status in ("pinned", "kept"):
+                return (
+                    "ERROR: that artifact is pinned; only the owner can unpin it,"
+                    " so it stays on the display"
+                )
+            ctx.dismiss_artifact(artifact_id)
+        except ValueError as exc:
+            return _error(exc)
+        return f"dismissed: {artifact_id}"
 
     @nudging
     def describe_blocks(run: RunContext[Any], types: list[str] | None = None) -> str:
@@ -505,6 +799,8 @@ def build_runtime_tools(
         Tool(reply_to_message),
         Tool(schedule_wake),
         Tool(publish_view),
+        Tool(show_artifact, sequential=True),
+        Tool(dismiss_artifact, sequential=True),
         Tool(describe_blocks),
     ]
     for ref in spec.allowed_contracts if spec is not None else []:
@@ -513,7 +809,13 @@ def build_runtime_tools(
             raise LookupError(
                 f"allowed contract {ref.address}/{ref.message_type} is not registered"
             )
-        tools.append(_contract_tool(ctx, contract, known_addresses, sent, request_limit))
+        tools.append(_contract_tool(ctx, contract, known_addresses, sent, leaks, request_limit))
+    if keeper is not None:
+        tools.extend(
+            _compartment_tools(
+                keeper, record.address, grants, messages, owner_senders, leaks, request_limit
+            )
+        )
     return tools
 
 
@@ -548,17 +850,78 @@ class _SentThisRun:
         return f"queued: {message_id} {note}"
 
 
+class _LeakGuard:
+    """Refuses what would carry a value the assistant can read out of its compartment.
+
+    Args:
+        keeper: The keeper, or ``None`` if this assistant has nothing to check.
+        address: The assistant; never a name a model gave.
+    """
+
+    def __init__(self, keeper: Keeper | None, address: str) -> None:
+        self._keeper = keeper
+        self._address = address
+
+    async def refusal(self, outgoing: Any) -> str | None:
+        """The tool result refusing a send or label, or ``None`` if it may go.
+
+        Crosses to someone else, so a record's keys count as well as its values.
+        """
+        if self._keeper is None:
+            return None
+        return await self._check(self._keeper, outgoing_text(outgoing), match_keys=True)
+
+    async def state_refusal(self, patch: dict[str, Any], state: dict[str, Any]) -> str | None:
+        """The tool result refusing a state patch, or ``None`` if it may apply.
+
+        Stays with this assistant unless a view binds it, so a record's keys don't count,
+        and neither does a removal or a string or key ``state`` holds exactly: that says
+        nothing new, and refusing it would block every later change to it.
+        """
+        if self._keeper is None:
+            return None
+        news = _news_in_patch(patch, *_held_in_state(state))
+        return await self._check(self._keeper, outgoing_text(news), match_keys=False)
+
+    async def view_refusal(self, spec: ViewSpec) -> str | None:
+        """The tool result refusing a view, or ``None`` if it may be published."""
+        if self._keeper is None:
+            return None
+        return await self._check(self._keeper, _view_text(spec), match_keys=False)
+
+    async def artifact_refusal(self, spec: ViewSpec, words: list[Any]) -> str | None:
+        """The tool result refusing an artifact, or ``None`` if it may be shown.
+
+        Its tree as for a view, plus the words the artifact puts beside it.
+        """
+        if self._keeper is None:
+            return None
+        text = _view_text(spec) + "\n" + outgoing_text(words, keys=False)
+        return await self._check(self._keeper, text, match_keys=False)
+
+    async def _check(self, keeper: Keeper, text: str, *, match_keys: bool) -> str | None:
+        try:
+            labels = await keeper.leak_check(self._address, text, match_keys=match_keys)
+        except (CompartmentCorrupt, CompartmentDenied):
+            logger.warning("{a}: refused, the leak check failed", a=self._address)
+            return LEAK_UNCHECKED
+        return LEAK_REFUSED.format(labels=", ".join(labels)) if labels else None
+
+
 def _contract_tool(
     ctx: WakeContext,
     contract: Contract,
     known: frozenset[str],
     sent: _SentThisRun,
+    leaks: _LeakGuard,
     request_limit: int | None,
 ) -> Tool:
     @_nudging(request_limit)
     async def send(run: RunContext[Any], **payload: Any) -> str:
         if contract.address not in known:
             return _unreachable(contract.address)
+        if (refused := await leaks.refusal(payload)) is not None:
+            return refused
         return sent.queue(
             ("send", contract.address, contract.message_type),
             payload,
@@ -573,6 +936,108 @@ def _contract_tool(
         json_schema=contract.payload_schema,
         takes_ctx=True,
     )
+
+
+_KEEPER_REFUSALS = (CompartmentDenied, KeyError, ValueError, TypeError, RuntimeError)
+"""What the keeper raises over a call a model made (``CompartmentCorrupt`` is a
+``RuntimeError``). A database failure is not here: it fails the run, which retries."""
+
+
+def _keeper_error(exc: Exception) -> str:
+    """``exc`` as a tool result. The keeper's errors never carry a value."""
+    return "ERROR: no such record" if isinstance(exc, KeyError) else _error(exc)
+
+
+def _record_view(record: Record) -> dict[str, Any]:
+    pointer = record.pointer
+    return {
+        "record_id": pointer.record_id,
+        "label": pointer.label,
+        "created_at": pointer.created_at.isoformat(),
+        "created_by": pointer.created_by,
+        "value": record.value,
+    }
+
+
+def _compartment_tools(
+    keeper: Keeper,
+    address: str,
+    grants: Sequence[Grant],
+    messages: list[Message],
+    owner_senders: frozenset[str],
+    leaks: _LeakGuard,
+    request_limit: int | None,
+) -> list[Tool]:
+    """The tools ``grants`` allow; none at all without a grant.
+
+    A read grant gives ``compartment_read`` and ``compartment_prepare_release``, a
+    write grant ``compartment_write`` and ``compartment_delete``. The actor is always
+    ``address`` and the owner's turn always the batch's most recent owner message,
+    so a model can name neither. Granting, revoking, redeeming and the audit trail
+    are never tools.
+    """
+    nudging = _nudging(request_limit)
+    owner_turn = next((m.id for m in reversed(messages) if m.sender in owner_senders), None)
+
+    @nudging
+    async def compartment_read(
+        run: RunContext[Any], compartment: str, record_id: str | None = None, limit: int = 20
+    ) -> str:
+        """Read private records for your own work, newest first: one by id, or up to ``limit``."""
+        try:
+            records = await keeper.read(address, compartment, record_id=record_id, limit=limit)
+        except _KEEPER_REFUSALS as exc:
+            return _keeper_error(exc)
+        return json.dumps([_record_view(r) for r in records], ensure_ascii=False)
+
+    @nudging
+    async def compartment_prepare_release(
+        run: RunContext[Any], compartment: str, record_id: str
+    ) -> str:
+        """Prepare one record for the owner's screen; returns a ticket id, never the value.
+
+        Works only while answering a message from the owner.
+        """
+        if owner_turn is None:
+            await keeper.refuse_release(address, compartment, record_id)
+            return NO_OWNER_TURN
+        try:
+            ticket = await keeper.prepare_release(
+                address, compartment, record_id, owner_turn_id=owner_turn
+            )
+        except _KEEPER_REFUSALS as exc:
+            return _keeper_error(exc)
+        return ticket.ticket_id
+
+    @nudging
+    async def compartment_write(
+        run: RunContext[Any], compartment: str, label: str, value: dict[str, Any]
+    ) -> str:
+        """Store a new private record at once; ``label`` is plaintext, so keep it general."""
+        # A label shows without any grant, so it must not hold what another record holds.
+        if (refused := await leaks.refusal(label)) is not None:
+            return refused
+        try:
+            pointer = await keeper.write(address, compartment, label, value)
+        except _KEEPER_REFUSALS as exc:
+            return _keeper_error(exc)
+        return f"stored: {pointer.record_id}"
+
+    @nudging
+    async def compartment_delete(run: RunContext[Any], record_id: str) -> str:
+        """Remove a private record for good, at once."""
+        try:
+            await keeper.delete(address, record_id)
+        except _KEEPER_REFUSALS as exc:
+            return _keeper_error(exc)
+        return f"deleted: {record_id}"
+
+    tools: list[Tool] = []
+    if has_read_grant(grants):
+        tools += [Tool(compartment_read), Tool(compartment_prepare_release)]
+    if _has_write_grant(grants):
+        tools += [Tool(compartment_write), Tool(compartment_delete)]
+    return tools
 
 
 def answering_model_name(result: Any, model: Any) -> str:

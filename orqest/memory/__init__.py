@@ -11,9 +11,12 @@ Three cognitive memory kinds are first-class:
 from orqest.memory.config import MemoryConfig, PerKindConfig
 from orqest.memory.local import LocalMemoryStore
 from orqest.memory.store import (
+    CorrigibleMemory,
     MemoryEntry,
     MemoryFilter,
     MemoryStore,
+    Provenance,
+    ProvenanceConflict,
     Skill,
     SkillExample,
     ToolCallSpec,
@@ -27,6 +30,7 @@ from orqest.memory.strategies import (
 )
 
 __all__ = [
+    "CorrigibleMemory",
     "EpisodicStrategy",
     "LocalMemoryStore",
     "MemoryConfig",
@@ -34,6 +38,8 @@ __all__ = [
     "MemoryFilter",
     "MemoryStore",
     "PerKindConfig",
+    "Provenance",
+    "ProvenanceConflict",
     "ProceduralStrategy",
     "RetrievalStrategy",
     "SemanticStrategy",

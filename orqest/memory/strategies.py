@@ -84,14 +84,28 @@ class RetrievalStrategy(Protocol):
         ...
 
 
+def lifecycle_conditions(filters: MemoryFilter | None) -> tuple[list[str], list[Any]]:
+    """Conditions on provenance and supersession (alias ``m``).
+
+    Superseded entries are hidden unless ``filters.include_superseded``.
+    """
+    conditions: list[str] = []
+    params: list[Any] = []
+    if filters is not None and filters.provenance is not None:
+        conditions.append("m.provenance = ?")
+        params.append(filters.provenance)
+    if filters is None or not filters.include_superseded:
+        conditions.append("m.superseded_by IS NULL")
+    return conditions, params
+
+
 def _apply_common_filters(
     filters: MemoryFilter | None,
 ) -> tuple[list[str], list[Any]]:
     """Build SQL conditions/params for the filter fields shared across
     strategies. Strategy-specific filters (skill_name, skill_min_version)
     are applied by the strategy itself."""
-    conditions: list[str] = []
-    params: list[Any] = []
+    conditions, params = lifecycle_conditions(filters)
     if filters is None:
         return conditions, params
     if filters.memory_type is not None:
@@ -322,14 +336,17 @@ class ProceduralStrategy:
 
         # Fuzzy fallback: pull up to 20 procedural triggers, ask the
         # judge to pick matches, return those.
-        candidate_sql = """
+        life_conditions, life_params = lifecycle_conditions(filters)
+        candidate_where = " AND ".join(
+            ["m.memory_type = 'procedural'", "m.structured_content IS NOT NULL", *life_conditions]
+        )
+        candidate_sql = f"""
             SELECT * FROM memories m
-            WHERE m.memory_type = 'procedural'
-              AND m.structured_content IS NOT NULL
+            WHERE {candidate_where}
             ORDER BY m.last_accessed DESC
             LIMIT 20
-        """
-        cursor = await db.execute(candidate_sql)
+        """  # noqa: S608
+        cursor = await db.execute(candidate_sql, life_params)
         candidates = list(await cursor.fetchall())
         if not candidates:
             return []

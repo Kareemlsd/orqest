@@ -17,7 +17,16 @@ from pydantic import BaseModel
 from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.usage import RunUsage, UsageLimits
 
-from orqest.assistants._db import open_db, transaction
+from orqest._sqlite import truncate_wal
+from orqest.assistants._db import _lock_for, open_db, transaction
+from orqest.assistants.artifacts import (
+    MAX_PROMPT_ARTIFACTS,
+    ArtifactChange,
+    ArtifactMeta,
+    ArtifactStore,
+    ArtifactViewCollision,
+    UnknownArtifact,
+)
 from orqest.assistants.budget import BUDGET_EXHAUSTED, BudgetExceeded, UsageLedger, run_limits
 from orqest.assistants.context import (
     CodeHandler,
@@ -32,6 +41,7 @@ from orqest.assistants.llm import (
     answering_model_name,
     build_runtime_tools,
     check_spec_contracts,
+    has_read_grant,
     llm_blocker,
     recall_memories,
     remember_run,
@@ -43,8 +53,8 @@ from orqest.assistants.schedule import Wake
 from orqest.assistants.scheduler import Scheduler
 from orqest.assistants.spec import AssistantSpec
 from orqest.assistants.store import AssistantRecord, AssistantStatus, AssistantStore
-from orqest.assistants.views import ViewStore
-from orqest.assistants.workers import supervise
+from orqest.assistants.views import ARTIFACT_VIEW_PREFIX, ViewStore
+from orqest.assistants.workers import log_crash, supervise
 from orqest.memory.store import MemoryStore
 from orqest.observability.events import AgentEvent
 from orqest.sandbox._identifiers import check_identifier
@@ -56,6 +66,7 @@ if TYPE_CHECKING:
     from pydantic_ai.models import Model
 
     from orqest.autonomy.factory import AgentFactory
+    from orqest.compartments import Grant, Keeper
     from orqest.observability.events import EventBus
 
 
@@ -72,6 +83,20 @@ _CURRENT_RUN: ContextVar[tuple[AssistantRuntime, str] | None] = ContextVar(
 """``(runtime, address)`` of the run executing in the current task, if any."""
 
 
+_CRASH_LOGGED = "_orqest_crash_logged"
+"""Attribute marking an exception :meth:`AssistantRuntime._logged_and_bare` has logged."""
+
+
+def _bare(exc: Exception) -> Exception:
+    """``exc`` with no traceback or chain, ready to re-raise ``from None``.
+
+    ``object.__setattr__``, because a frozen dataclass exception refuses plain assignment.
+    """
+    object.__setattr__(exc, "__context__", None)
+    object.__setattr__(exc, "__cause__", None)
+    return exc.with_traceback(None)
+
+
 def _utc_now() -> datetime:
     return datetime.now(UTC)
 
@@ -80,9 +105,11 @@ class AssistantRuntime:
     """Runs durable assistants over one SQLite database.
 
     Every processed message is either fully committed (state change, outgoing
-    messages, scheduled wakes, published views and the message's completion in
-    one transaction) or leaves no trace beyond a retry/failure record. Use as
-    an async context manager.
+    messages, scheduled wakes, published views, artifact changes and the message's
+    completion in one transaction) or leaves no trace beyond a retry/failure record.
+    The exception is a keeper's compartment tools: they act on the keeper's own file at
+    once, so a run that fails afterwards keeps what they did. Use as an async context
+    manager.
 
     Args:
         db_path: SQLite database file (created if missing).
@@ -125,6 +152,12 @@ class AssistantRuntime:
         daily_token_budget: Daily tokens for llm assistants whose spec sets
             none; ``None`` is no limit. See :class:`~orqest.assistants.budget.UsageLedger`.
         budget_tz: IANA zone whose midnight starts a new budget day.
+        keeper: An open compartments keeper (the application opens and closes it).
+            Each wake of an llm assistant reads its grants, which decide its
+            compartment tools and whether its sends and memories get a leak check.
+            If they cannot be read, the wake fails and is retried.
+        owner_senders: Senders whose messages count as the owner's when a
+            compartment release is prepared. Empty: no wake can prepare one.
 
     Raises:
         ValueError: If ``run_timeout_s`` or ``view_context_timeout_s`` is
@@ -153,6 +186,8 @@ class AssistantRuntime:
         usage_limits: UsageLimits | None = UsageLimits(request_limit=20, tool_calls_limit=40),
         daily_token_budget: int | None = None,
         budget_tz: str = "UTC",
+        keeper: Keeper | None = None,
+        owner_senders: frozenset[str] = frozenset(),
     ) -> None:
         if run_timeout_s is not None and run_timeout_s <= 0:
             raise ValueError("run_timeout_s must be positive or None")
@@ -168,6 +203,8 @@ class AssistantRuntime:
         self._model_for = model_for
         self._usage_limits = usage_limits
         self._budget = UsageLedger(daily_token_budget, budget_tz)
+        self._keeper = keeper
+        self._owner_senders = owner_senders
         self._max_attempts = max_attempts
         self._backoff_base_s = backoff_base_s
         self._run_timeout_s = run_timeout_s
@@ -183,6 +220,8 @@ class AssistantRuntime:
         self._store: AssistantStore | None = None
         self._scheduler: Scheduler | None = None
         self._views: ViewStore | None = None
+        self._artifacts: ArtifactStore | None = None
+        self._purge_pending = False
         self._handlers: dict[str, CodeHandler] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._warned_blockers: set[tuple[str, ...]] = set()
@@ -199,6 +238,7 @@ class AssistantRuntime:
         self._store = AssistantStore(self._db)
         self._scheduler = Scheduler(self._db, self._inbox, self._store)
         self._views = ViewStore(self._db)
+        self._artifacts = ArtifactStore(self._db, self._views, self._ui_registry)
         try:
             async with transaction(self._db):
                 dead = await self._inbox.fail_exhausted(self._max_attempts)
@@ -211,6 +251,7 @@ class AssistantRuntime:
             raise
         for msg in dead:
             await self._emit_dead(msg.recipient, msg, msg.last_error or "")
+        await truncate_wal(self._db)  # a purge a previous run left pending; one try
         return self
 
     async def __aexit__(self, *exc_info: object) -> None:
@@ -219,7 +260,7 @@ class AssistantRuntime:
 
     async def _close(self) -> None:
         db, self._db, self._inbox, self._store = self._db, None, None, None
-        self._scheduler, self._views = None, None
+        self._scheduler, self._views, self._artifacts = None, None, None
         self._handlers.clear()
         self._locks.clear()
         self._view_svc.clear()
@@ -313,7 +354,7 @@ class AssistantRuntime:
 
         Raises:
             RuntimeError: If the runtime has no agent factory.
-            ValueError: If the address is invalid or taken, an
+            ValueError: If the address is invalid, taken or in ``owner_senders``, an
                 ``allowed_contracts`` ref is not registered, or the allowed
                 contracts cannot become distinct tools (name collision, name
                 over 64 characters, non-object payload schema).
@@ -323,6 +364,8 @@ class AssistantRuntime:
         if self._factory is None:
             raise RuntimeError("create() needs an AgentFactory; pass factory= to AssistantRuntime")
         check_identifier(address, kind="address")
+        if address in self._owner_senders:
+            raise ValueError(f"{address!r} is an owner sender: its messages would be the owner's")
         check_spec_contracts(spec, self._contracts)
         db, _, store = self._conn()
         state = check_persistable_state(dict(spec.initial_state), spec.state_schema)
@@ -370,18 +413,44 @@ class AssistantRuntime:
     async def _set_status(self, address: str, status: AssistantStatus, action: str) -> None:
         self._check_not_own_run(address, action)
         db, inbox, store = self._conn()
+        dismissed: list[ArtifactChange] = []
         # The per-address lock makes the change wait for any in-flight run's commit.
-        async with self._lock_for(address), transaction(db):
-            record = await self._active_record(store, address)
-            if record.status == status:
-                return
-            await store.set_status(address, status)
-            if status == "retired":
-                await inbox.fail_pending(address, "recipient retired")
-                await self._sched().deactivate(address)
+        async with self._lock_for(address):
+            # Artifacts freeze against the state they are retired with, resolved
+            # outside the transaction because the view-context builder may be slow.
+            context = await self._retiring_context(address) if status == "retired" else {}
+            async with transaction(db):
+                record = await self._active_record(store, address)
+                if record.status == status:
+                    return
+                await store.set_status(address, status)
+                if status == "retired":
+                    await inbox.fail_pending(address, "recipient retired")
+                    await self._sched().deactivate(address)
+                    dismissed = await self._artifact_store().freeze_all(
+                        address, self._clock(), context
+                    )
         if status == "retired":
             self._view_svc.forget(address)
+            await self._emit_artifacts(dismissed)
         await self._emit_lifecycle(address, action, record.version)
+
+    async def _retiring_context(self, address: str) -> dict[str, Any]:
+        """The context ``address``'s live artifacts freeze against; ``{}`` if it has none.
+
+        Called with the address lock held, so the builder runs as the address's own run:
+        a lifecycle call on it gets ``RuntimeError`` instead of waiting on that lock.
+        """
+        db, _, _ = self._conn()
+        async with transaction(db):
+            rows = await self._artifact_store().list(status={"active", "pinned"}, address=address)
+        if all(row.frozen for row in rows):
+            return {}
+        token = _CURRENT_RUN.set((self, address))
+        try:
+            return await self._resolution_context(address)
+        finally:
+            _CURRENT_RUN.reset(token)
 
     async def pause(self, address: str) -> None:
         """Stop processing an assistant until :meth:`resume`.
@@ -547,6 +616,27 @@ class AssistantRuntime:
             self._contracts.validate(recipient, message_type, payload)
             return await inbox.enqueue(msg)
 
+    async def is_owner_turn(
+        self, message_id: str, owner_senders: frozenset[str] | None = None
+    ) -> bool:
+        """Whether ``message_id`` is the owner's turn in progress.
+
+        What to wire into :class:`~orqest.compartments.Keeper`'s ``is_owner_turn``.
+        True only for an existing message whose sender is in ``owner_senders`` (by
+        default the constructor's) and that an assistant is processing right now, so
+        neither a message already handled nor one still waiting counts.
+        """
+        if owner_senders is None:
+            owner_senders = self._owner_senders
+        db, inbox, _ = self._conn()
+        async with transaction(db):
+            message = await inbox.get(message_id)
+        return (
+            message is not None
+            and message.status == "processing"
+            and message.sender in owner_senders
+        )
+
     def _sched(self) -> Scheduler:
         self._conn()
         assert self._scheduler is not None
@@ -556,6 +646,236 @@ class AssistantRuntime:
         self._conn()
         assert self._views is not None
         return self._views
+
+    def _artifact_store(self) -> ArtifactStore:
+        self._conn()
+        assert self._artifacts is not None
+        return self._artifacts
+
+    def _status_lookup(self, address: str) -> Callable[[str], Awaitable[str | None]]:
+        """A lookup of ``address``'s artifact statuses, for its runs' contexts."""
+
+        async def status(artifact_id: str) -> str | None:
+            db, _, _ = self._conn()
+            async with transaction(db):
+                meta = await self._artifact_store().get(address, artifact_id)
+            if meta is None:
+                return None
+            return "kept" if meta.status == "pinned" and meta.frozen else meta.status
+
+        return status
+
+    async def list_artifacts(self, *, status: set[str] | None = None) -> list[ArtifactMeta]:
+        """Artifacts of every assistant, newest-updated first.
+
+        Args:
+            status: Only artifacts with one of these statuses (``active``, ``pinned``,
+                ``dismissed``, ``expired``); all when ``None``.
+        """
+        db, _, _ = self._conn()
+        async with transaction(db):
+            return await self._artifact_store().list(status=status)
+
+    async def search_artifacts(self, query: str, *, limit: int = 20) -> list[ArtifactMeta]:
+        """Artifacts of any status whose title and intent contain every word of ``query``.
+
+        Matching ignores case and compatibility forms (NFKC); at most 20 words and 1000
+        characters of the query count, ``limit`` is clamped to 1..100, and a query that
+        isn't valid text finds nothing.
+        """
+        db, _, _ = self._conn()
+        async with transaction(db):
+            return await self._artifact_store().search(query, limit=limit)
+
+    async def pin_artifact(self, address: str, artifact_id: str, pinned: bool) -> ArtifactMeta:
+        """Pin ``address``'s artifact (it then never expires) or unpin it.
+
+        Any artifact can be pinned, a dismissed or expired one keeping what it showed.
+        Unpinning one that isn't pinned does nothing. Unpinning a pinned one returns a
+        frozen one to ``dismissed`` and a live one to ``active``, with the deadline it
+        had, so one whose time passed expires at the next poll.
+
+        Raises:
+            UnknownArtifact: If the assistant has no such artifact.
+        """
+        db, _, _ = self._conn()
+        async with transaction(db):
+            meta, changed = await self._artifact_store().set_pinned(
+                address, artifact_id, pinned, self._clock()
+            )
+        if changed:
+            await self._emit_artifacts([ArtifactChange(event_type="ui.artifact.pin", meta=meta)])
+        return meta
+
+    async def delete_artifact(self, address: str, artifact_id: str) -> None:
+        """Remove ``address``'s artifact for real: row, search text, snapshot and view.
+
+        For the owner (the application), not a model tool. The freed pages are zeroed
+        and the write-ahead log truncated, so the text is gone from the file. Emits
+        ``ui.artifact.delete``. Waits for an in-flight run of the assistant.
+
+        The truncation waits only briefly. If another connection keeps the log in use,
+        the call still succeeds, because the row is gone, but the text stays in the log:
+        a warning names the artifact, and the truncation is retried on every poll
+        (``tick()`` / ``run_forever``) until it succeeds, and once at the next open.
+
+        A retired assistant's screens aren't emitted again: only ``ui.artifact.delete``.
+
+        Raises:
+            UnknownArtifact: If the assistant has no such artifact.
+            RuntimeError: If called from inside this assistant's own run.
+        """
+        self._check_not_own_run(address, "delete an artifact of")
+        db, _, store = self._conn()
+        async with self._lock_for(address):
+            async with transaction(db):
+                meta = await self._artifact_store().get(address, artifact_id)
+                if meta is None:
+                    raise UnknownArtifact(artifact_id)
+                await self._artifact_store().delete(address, artifact_id)
+                status = await store.get_status(address)
+            if not await self._truncate_wal():
+                logger.warning(
+                    "artifact {i!r} of {a!r} deleted; purge pending: its text stays in the"
+                    " write-ahead log until a truncating checkpoint can run",
+                    i=artifact_id,
+                    a=address,
+                )
+            if status != "retired":
+                await self._emit_views(address, [])
+        await self._emit_artifacts([ArtifactChange(event_type="ui.artifact.delete", meta=meta)])
+
+    async def _truncate_wal(self) -> bool:
+        """Truncate the write-ahead log for a delete; whether it emptied.
+
+        Notes whether a purge is still pending, and never runs inside another task's
+        transaction on this connection.
+        """
+        db, _, _ = self._conn()
+        async with _lock_for(db):
+            done = await truncate_wal(db)
+        self._purge_pending = not done
+        return done
+
+    async def artifact_action(
+        self, address: str, artifact_id: str, action: str, value: dict[str, Any], *, sender: str
+    ) -> str:
+        """Send a user action on ``address``'s artifact to that assistant.
+
+        Refuses an action the artifact doesn't list in ``allowed_actions`` and any action
+        on a frozen artifact (dismissed, expired, or retired with it), so a stale tap
+        never reaches the assistant. Otherwise sends it a ``ui.action`` message
+        ``{artifact_id, action, value}``, so voice and touch reach the same place. An
+        assistant whose address has registered contracts must list ``ui.action`` there.
+
+        ``sender`` is taken as given and is not checked against ``owner_senders``: a
+        voice or touch action counts as an owner turn only if the application passes a
+        verified owner sender. Pass anything else and the assistant sees an ordinary
+        message.
+
+        Returns:
+            The new message id.
+
+        Raises:
+            UnknownArtifact: If the assistant has no such artifact.
+            ValueError: If the action isn't allowed or the artifact is frozen.
+            TypeError: If ``value`` is not a dict.
+            ContractViolation: If the assistant's contracts reject ``ui.action``.
+            UnknownRecipient: If the assistant is retired.
+        """
+        if not isinstance(value, dict):
+            raise TypeError(f"value must be a dict, got {type(value).__name__}")
+        db, _, _ = self._conn()
+        async with transaction(db):
+            meta = await self._artifact_store().get(address, artifact_id)
+        if meta is None:
+            raise UnknownArtifact(artifact_id)
+        if meta.frozen:
+            raise ValueError(f"artifact {artifact_id!r} is no longer on screen ({meta.status})")
+        if action not in meta.allowed_actions:
+            raise ValueError(f"action {action!r} is not allowed on artifact {artifact_id!r}")
+        payload = {"artifact_id": artifact_id, "action": action, "value": value}
+        return await self.send(sender, address, "ui.action", payload)
+
+    async def _expire_artifacts(self, now: datetime) -> None:
+        """Freeze and expire due artifacts and emit each once; emission never raises."""
+        db, _, store = self._conn()
+        if self._purge_pending:
+            await self._truncate_wal()
+        # Read without a write transaction; the check is repeated inside the one below.
+        due = await self._artifact_store().due(now)
+        if not due:
+            return
+        contexts: dict[str, dict[str, Any]] = {}
+        for address in dict.fromkeys(m.address for m in due):
+            contexts[address] = await self._resolution_context(address)
+        expired: list[ArtifactMeta] = []
+        async with transaction(db):
+            for m in due:
+                done = await self._artifact_store().expire(
+                    m.address, m.artifact_id, now, contexts[m.address]
+                )
+                if done is not None:
+                    expired.append(done)
+        for address in dict.fromkeys(m.address for m in expired):
+            lock = self._lock_for(address)
+            if not lock.locked():  # a busy address emits the removal with its own commit
+                async with lock:
+                    await self._emit_views(address, [])
+        await self._emit_artifacts(
+            [ArtifactChange(event_type="ui.artifact.expire", meta=m) for m in expired]
+        )
+
+    async def _resolution_context(self, address: str) -> dict[str, Any]:
+        """The binding context an artifact of ``address`` is frozen against."""
+        db, _, store = self._conn()
+        async with transaction(db):
+            record = await store.get_decodable(address)
+        return {} if record is None else await self._view_svc.resolution_context(record)
+
+    async def _emit_artifacts(self, changes: list[ArtifactChange]) -> None:
+        """Emit ``ui.artifact.*`` events after a commit (best-effort; never raises).
+
+        The whole batch is bounded by one ``run_timeout_s``; events not sent in time are
+        dropped and counted in a warning. A cancellation that is not this task's own
+        is a failed emission, not the end of the caller.
+        """
+        done = 0
+        try:
+            async with asyncio.timeout(self._run_timeout_s):
+                for change in changes:
+                    meta = change.meta
+                    data = {
+                        "artifact_id": meta.artifact_id,
+                        "version": meta.version,
+                        "status": meta.status,
+                    }
+                    try:
+                        await self._emit(change.event_type, meta.address, data)
+                    except asyncio.CancelledError as exc:
+                        task = asyncio.current_task()
+                        if task is None or task.cancelling():
+                            raise
+                        logger.warning(
+                            "{t} for {a} not emitted: {e}",
+                            t=change.event_type,
+                            a=meta.address,
+                            e=repr(exc),
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "{t} for {a} not emitted: {e}",
+                            t=change.event_type,
+                            a=meta.address,
+                            e=type(exc).__name__,
+                        )
+                    done += 1
+        except TimeoutError:
+            logger.warning(
+                "{n} of {m} artifact events dropped: emission exceeded run_timeout_s",
+                n=len(changes) - done,
+                m=len(changes),
+            )
 
     async def schedule_once(self, address: str, at: datetime, reason: str) -> str:
         """Persist a one-shot wake for an assistant.
@@ -647,7 +967,13 @@ class AssistantRuntime:
         db, inbox, _ = self._conn()
         async with transaction(db):
             await inbox.recover()
-        await supervise(self._due_runnable, self._run_recipient, self._clock, poll_interval_s)
+        await supervise(
+            self._due_runnable,
+            self._run_recipient,
+            self._clock,
+            poll_interval_s,
+            redact=self._keeper is not None,
+        )
 
     async def _due_runnable(self, now: datetime) -> list[str]:
         """Fire due wakes, then list the runnable recipients that have due messages.
@@ -658,6 +984,7 @@ class AssistantRuntime:
         db, inbox, store = self._conn()
         async with transaction(db):
             await self._sched().fire_due(now)  # wakes fired now are processed now
+        await self._expire_artifacts(now)
         async with transaction(db):
             recipients = await inbox.pending_recipients(now)
             records = [await store.get_decodable(a) for a in recipients]
@@ -708,9 +1035,23 @@ class AssistantRuntime:
         try:
             async with self._lock_for(address):
                 if address in self._handlers:
-                    return await self._run_code(address, now)
-                claim = await self._claim_llm(address, now)
-                return 0 if claim is None else await self._process_llm(*claim)
+                    work = self._run_code(address, now)
+                else:
+                    claim = await self._claim_llm(address, now)
+                    if claim is None:
+                        return 0
+                    work = self._process_llm(*claim)
+                try:
+                    return await work
+                except Exception as exc:
+                    if self._keeper is None:
+                        raise
+                    # The frames between _execute and here name the batch and the record,
+                    # which a logger with diagnose=True would print. So they go, after
+                    # the log has the location if _execute did not log this.
+                    if not getattr(exc, _CRASH_LOGGED, False):
+                        log_crash(f"run of {address!r} failed", exc)
+                    raise _bare(exc) from None
         finally:
             _CURRENT_RUN.reset(token)
 
@@ -775,6 +1116,7 @@ class AssistantRuntime:
         outputs: list[BaseModel] = []
         usage, names = RunUsage(), []  # usage accumulates in place, even if the run raises
         charged: list[bool] = []  # [stored?] once the run's usage was charged
+        grants: list[Grant] = []  # compartment grants as the run began
 
         async def charge() -> bool:
             """Charge the run's usage once; whether it was stored."""
@@ -790,6 +1132,8 @@ class AssistantRuntime:
         async def run(ctx: WakeContext) -> None:
             if factory is None or spec is None:  # excluded by _runnable; fail, never wedge
                 raise RuntimeError(f"llm assistant {address!r} needs a factory and a spec")
+            if self._keeper is not None:
+                grants.extend(await self._keeper.grants_for(address))
             memories = await recall_memories(self._memory, address, batch)
             model = (self._model_for(record, batch) if self._model_for else None) or self._model
             agent = factory.spawn(spec.agent, model=model)
@@ -806,11 +1150,25 @@ class AssistantRuntime:
                 ui_registry=self._ui_registry,
                 # pydantic-ai's own default limits apply when none are given
                 request_limit=(limits or UsageLimits()).request_limit,
+                keeper=self._keeper,
+                grants=grants,
+                owner_senders=self._owner_senders,
             )
             for tool in tools:
                 agent.add_tool(tool)
+            async with transaction(self._conn()[0]):
+                shown = await self._artifact_store().list(
+                    status={"active", "pinned"}, address=address, limit=MAX_PROMPT_ARTIFACTS
+                )
             prompt = render_wake_prompt(
-                record, batch, memories, ctx.now, known_addresses=known, contracts=self._contracts
+                record,
+                batch,
+                memories,
+                ctx.now,
+                known_addresses=known,
+                contracts=self._contracts,
+                grants=grants,
+                artifacts=shown,
             )
             try:
                 result = await agent.agent.run(prompt, usage=usage, usage_limits=limits)
@@ -836,7 +1194,8 @@ class AssistantRuntime:
         finally:  # failed and cancelled runs are charged too; a CancelledError propagates
             await charge()
         if completed:
-            await remember_run(self._memory, address, batch, outputs[0])
+            leak_keeper = self._keeper if has_read_grant(grants) else None
+            await remember_run(self._memory, address, batch, outputs[0], leak_keeper=leak_keeper)
             data = usage_event_data(address, len(batch), names[0], usage)
             await self._emit("assistant.run.completed", address, data)
         return completed
@@ -861,6 +1220,10 @@ class AssistantRuntime:
         cancelled (e.g. a library's cancelled future) is an ordinary failure;
         a real cancellation propagates.
 
+        A database failure while committing or recording a failure propagates (see
+        :meth:`tick`). With a keeper it is logged as text and loses its traceback, because
+        a run's frames hold tool arguments and state (see :meth:`_logged_and_bare`).
+
         Returns:
             ``len(batch)`` if committed, else ``0`` (every message failed).
         """
@@ -881,12 +1244,13 @@ class AssistantRuntime:
             task = asyncio.current_task()
             if task is None or task.cancelling():
                 raise  # this run is being cancelled (tick cancelled or a sibling crashed)
-            await self._fail(address, batch, exc)
+            await self._fail_bare(address, batch, exc)
             return 0
         except Exception as exc:
-            await self._fail(address, batch, exc)
+            await self._fail_bare(address, batch, exc)
             return 0
-        outbox, published = ctx.outbox, ctx.views
+        outbox, published, shown = ctx.outbox, ctx.views, ctx.artifacts
+        changes: list[ArtifactChange] = []
         try:
             async with transaction(db):
                 for recipient in sorted({m.recipient for m in outbox}):
@@ -900,12 +1264,20 @@ class AssistantRuntime:
                     await self._sched().add_once(address, wake, ctx.now)
                 for view in published:
                     await self._view_store().put(address, view)
+                changes = await self._artifact_store().apply(
+                    address, shown, self._clock(), ctx._context()
+                )
                 for msg in batch:
                     await inbox.complete(msg.id)
-        except UnknownRecipient as exc:
-            await self._fail(address, batch, exc)
+        except (UnknownRecipient, ArtifactViewCollision) as exc:
+            await self._fail_bare(address, batch, exc)
             return 0
-        await self._emit_views(address, published)
+        except Exception as exc:
+            if self._keeper is None:
+                raise
+            raise self._logged_and_bare(f"commit for {address!r} failed", exc) from None
+        await self._emit_views(address, published + [c.spec for c in changes if c.spec])
+        await self._emit_artifacts(changes)
         return len(batch)
 
     async def _new_context(
@@ -923,6 +1295,7 @@ class AssistantRuntime:
             ui_registry=self._ui_registry,
             base_context=base_context,
             stored_views=stored_views,
+            artifact_status=self._status_lookup(record.address),
         )
 
     async def _emit_views(self, address: str, published: list[ViewSpec]) -> None:
@@ -951,14 +1324,32 @@ class AssistantRuntime:
         resolution with ``seq`` 0; see
         :meth:`~orqest.assistants.live_views.ViewService.render`.
 
+        A name with the artifact prefix gets a frozen artifact's snapshot or a live
+        artifact's view, and never a fallback view of the raw state.
+
         Raises:
-            UnknownRecipient: If the assistant is missing or retired.
+            UnknownRecipient: If the assistant is missing or retired, and the name is not
+                that of a frozen artifact.
+            UnknownArtifact: If the name has the artifact prefix and no such artifact can
+                be shown (unknown, deleted, or its view or snapshot can't be decoded).
             ValueError: If no view is stored and ``name`` is not a valid view name.
         """
         db, _, store = self._conn()
+        prefix = ARTIFACT_VIEW_PREFIX
+        artifact_id = name.removeprefix(prefix) if name.startswith(prefix) else None
         async with transaction(db):
-            record = await self._active_record(store, address)
-            spec = await self._view_store().get(address, name)
+            frozen = (
+                await self._artifact_store().snapshot(address, artifact_id)
+                if artifact_id is not None
+                else None
+            )
+            if frozen is None:
+                record = await self._active_record(store, address)
+                spec = await self._view_store().get(address, name)
+        if frozen is not None:
+            return ViewSnapshot(resolved=frozen, seq=0)
+        if artifact_id is not None and spec is None:
+            raise UnknownArtifact(artifact_id)
         return await self._view_svc.render(record, name, spec)
 
     async def list_views(self, address: str) -> list[str]:
@@ -991,6 +1382,32 @@ class AssistantRuntime:
             async with transaction(db):
                 await self._active_record(store, address)
             await self._emit_views(address, [])
+
+    def _logged_and_bare(self, what: str, exc: Exception) -> Exception:
+        """Log ``exc`` and return it with nothing behind it, ready to re-raise ``from None``.
+
+        Only for a runtime with a keeper; its callers re-raise untouched without one, so
+        a battery someone doesn't use changes nothing for them.
+
+        A database failure while recording a run leaves the runtime through the
+        application's own error handling, and a logger there with loguru's default
+        ``diagnose=True`` would print the values on each traceback line: tool arguments,
+        state. So its frames and chain, which hold the run's own failure, stop here. They
+        go to the log as redacted text (see :func:`log_crash`).
+        """
+        log_crash(what, exc)
+        object.__setattr__(exc, _CRASH_LOGGED, True)  # as in :func:`_bare`
+        return _bare(exc)
+
+    async def _fail_bare(self, address: str, batch: list[Message], exc: BaseException) -> None:
+        """:meth:`_fail`, but a failure to record it leaves as in :meth:`_logged_and_bare`."""
+        try:
+            await self._fail(address, batch, exc)
+        except Exception as fail_exc:
+            if self._keeper is None:
+                raise
+            what = f"recording the failure of {address!r} failed"
+            raise self._logged_and_bare(what, fail_exc) from None
 
     async def _fail(self, address: str, batch: list[Message], exc: BaseException) -> None:
         """Record ``exc`` against every message of the batch (retry or dead-letter).

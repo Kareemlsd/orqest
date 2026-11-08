@@ -113,6 +113,37 @@ A single unit of stored knowledge:
 | `access_count` | `int` | `0` | Number of times recalled |
 | `reliability_score` | `float` | `1.0` | Self-healing reliability (0-1) |
 
+## Corrigible memory
+
+Entries carry a `provenance` (`user_stated`, `inferred`, `observed`, `verified`; default `inferred`), a `superseded_by` link and `last_verified_at`. An inference never overwrites something the user stated, a correction keeps the old version in a chain, and forgetting removes the whole chain.
+
+```python
+import asyncio
+from orqest.memory import LocalMemoryStore, MemoryEntry, ProvenanceConflict
+
+
+async def main() -> None:
+    store = LocalMemoryStore("/tmp/corrigible-demo.db")
+    stated = await store.store(MemoryEntry(content="prefers tea", provenance="user_stated"))
+    try:
+        await store.supersede(stated, MemoryEntry(content="prefers coffee"))  # inferred
+    except ProvenanceConflict:
+        print("an inference cannot overwrite a stated fact")
+    fixed = await store.supersede(
+        stated, MemoryEntry(content="prefers coffee now", provenance="user_stated")
+    )
+    print([e.content for e in await store.history(fixed)])  # oldest first
+    print(await store.forget_all_versions(fixed))  # 2: both versions are gone
+    await store.close()
+
+
+asyncio.run(main())
+```
+
+`recall` and `list_recent` hide superseded entries unless `MemoryFilter(include_superseded=True)` / `include_superseded=True` is passed, and `MemoryFilter(provenance=...)` narrows by source. `supersede` and `forget_all_versions` raise on failure (`KeyError` for an unknown id; `supersede` also raises `ValueError` when the new entry's id already exists or equals the old one, when it arrives with `superseded_by` set, or when the old entry is already superseded) instead of the store's usual best-effort logging, since a silently failed correction would break its promise. `store()` with an existing user-stated id logs a warning and keeps the stated content unless the new entry is `user_stated` or `verified`; a rewrite keeps the stored `superseded_by`. All writes are serialised by a lock, so concurrent coroutines cannot interleave. `forget_all_versions` removes every version connected to the id, branches included, and takes the words out of the file: the store runs with `secure_delete` on, so the deleted rows' bytes are zeroed, then the full-text index is rewritten, because its segments would otherwise keep each deleted word until a later merge, and any write-ahead log is truncated. The rewrite takes time in proportion to the index. If it or the truncation fails, the rows stay deleted and a warning says the words may remain. `forget`, pruning and reliability decay zero the rows but don't rewrite the index, so use `forget_all_versions` when the words must go. Pruning (`prune_expired`, reliability decay, `forget`) respects chains: removing a superseded version repoints its predecessor at its successor, and removing a live head removes its older versions too. `CorrigibleMemory` is the Protocol for these three methods; `MemoryStore` is unchanged. Assistant run summaries are stored with `provenance="observed"`.
+
+Opening a database re-creates the full-text triggers (older ones omitted the row id, so deletes never reached the search index) and rebuilds the index once.
+
 ## MemoryConfig
 
 Configuration for the memory subsystem. `PerKindConfig` carries the

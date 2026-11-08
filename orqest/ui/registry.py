@@ -115,7 +115,8 @@ def default_registry() -> ComponentRegistry:
        :class:`ButtonComponent`, :class:`InputComponent`,
        :class:`StatTileComponent`, :class:`ChecklistComponent`,
        :class:`TimelineComponent`, :class:`MapComponent`,
-       :class:`MediaComponent`. The agent composes these to build
+       :class:`MediaComponent`, :class:`PathwayComponent`,
+       :class:`LessonStepComponent`. The agent composes these to build
        arbitrary UI.
     2. **Declarative grammars** — :class:`VegaChartComponent`,
        :class:`MermaidComponent`, :class:`LatexComponent`,
@@ -137,10 +138,12 @@ def default_registry() -> ComponentRegistry:
         JsonViewerComponent,
         LatexComponent,
         LayoutComponent,
+        LessonStepComponent,
         MapComponent,
         MarkdownComponent,
         MediaComponent,
         MermaidComponent,
+        PathwayComponent,
         PlanComponent,
         SandboxedHTMLComponent,
         StatTileComponent,
@@ -171,6 +174,8 @@ def default_registry() -> ComponentRegistry:
     reg.register(TimelineComponent)
     reg.register(MapComponent)
     reg.register(MediaComponent)
+    reg.register(PathwayComponent)
+    reg.register(LessonStepComponent)
     # Layer 2 — declarative grammars.
     reg.register(VegaChartComponent)
     reg.register(MermaidComponent)

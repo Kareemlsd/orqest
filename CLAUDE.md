@@ -17,6 +17,7 @@ orqest/
 ├── __init__.py              # Root re-exports (see "Public API" below)
 ├── config.py                # OrqestConfig (frozen dataclass) + load_config() + get_default_config()
 ├── hooks.py                 # HookRunner + ToolHook protocol + HookDecision (Continue/Skip/Redirect/Abort)
+├── _sqlite.py               # truncate_wal() — shared by keeper, assistants runtime and memory; no battery imports
 │
 ├── agents/                  # Agent primitives
 │   ├── base_agent.py        # BaseAgent[StateT, OutputT], call_model / call_model_stream / stream_output / stream_events
@@ -85,12 +86,17 @@ orqest/
 │   ├── schedule.py          # Wake + next_fire (daily / weekly / once)
 │   ├── scheduler.py         # Scheduler — persisted wakes; missed fire once, paused skipped
 │   ├── llm.py               # Runtime tools (incl. publish_view / describe_blocks) + contract tools + prompt rendering for LLM assistants
-│   ├── views.py             # ViewStore (persisted views per address) + ViewValidationError
+│   ├── views.py             # ViewStore (persisted views per address) + ViewValidationError + ARTIFACT_VIEW_PREFIX
+│   ├── artifacts.py         # ArtifactStore — lifecycle over views: show / update / pin / dismiss / expire / delete, frozen snapshots, search
 │   ├── live_views.py        # LiveViews (ui.view.init/delta emission, escape-hatch signal) + SafeViewContext
 │   ├── budget.py            # UsageLedger — per-assistant daily token budget (holds messages; resets in budget_tz)
 │   ├── workers.py           # supervise() — run_forever's per-address worker supervisor
 │   ├── runtime.py           # AssistantRuntime — transactional outbox, tick(), run_forever(), lifecycle
 │   └── _db.py               # aiosqlite open + serialised transaction()
+│
+├── compartments/            # Masked data: Keeper (grants, encrypted records, audit, single-use release tickets)
+│   ├── keeper.py            # Keeper — the only way in; every failure raises; encryption via an injected Cipher, no plaintext mode
+│   └── models.py            # Cipher Protocol, Grant, Pointer, Record, ReleaseTicket, AccessEvent + errors
 │
 ├── workbench/               # Runtime container (bundles memory + tracer + bus + recent-events buffer + ui_registry)
 │   └── workbench.py         # Workbench, reset(), snapshot()
@@ -135,8 +141,9 @@ orqest/
 │   ├── emitter.py           # UIEmitter — init/delta/remove convenience over EventBus
 │   ├── events.py            # ui_init/delta/remove_event_type() helpers
 │   ├── view.py              # ViewSpec/ViewNode/Hints, resolve_view (placeholders, never raises), validate_view, diff_view/apply_deltas
-│   └── components/          # First-party: 22 components in 3 layers (see default_registry())
+│   └── components/          # First-party: 24 components in 3 layers (see default_registry())
 │       ├── stat_tile.py · checklist.py · timeline.py · map.py · media.py   # the five view blocks
+│       ├── pathway.py · lesson_step.py   # guided progress blocks
 │
 ├── tools/                   # First-party reusable pydantic-ai Tools
 │   └── web.py               # web_search, web_fetch + result models (tavily/exa/brave/serper)
@@ -165,11 +172,11 @@ orqest/
 
 `OrqestConfig`, `load_config`, `get_default_config`, `HookRunner`, `ToolHook`, `HookDecision` (`Continue` / `Skip` / `Redirect` / `Abort`), `HookAbortError`, `Pipeline`, `Parallel`, `Router`, `RefinementLoop`, `ExecutionPlan`, `PlanStatus`, `PlanSubtask`, `PlanTask`, `Workbench`, `EnrichedOutput`, `MetacognitionConfig`, `HealingConfig`, `OptimizationConfig`, `MetaAgentConfig`.
 
-Other subsystems are imported via their submodules (`from orqest.memory import LocalMemoryStore, Skill`, `from orqest.observability import EventBus, sse_sidecar`, `from orqest.compound import SubAgentTool`, `from orqest.metacognition import StructuredOutputProtocol, MetacognitionHook`, `from orqest.healing import HealingRunner, StallDetector, FallbackModel`, `from orqest.ui import UIComponentSpec, ChartComponent, UIEmitter`, etc.) so the root namespace stays small.
+Other subsystems are imported via their submodules (`from orqest.memory import LocalMemoryStore, Skill`, `from orqest.compartments import Keeper`, `from orqest.observability import EventBus, sse_sidecar`, `from orqest.compound import SubAgentTool`, `from orqest.metacognition import StructuredOutputProtocol, MetacognitionHook`, `from orqest.healing import HealingRunner, StallDetector, FallbackModel`, `from orqest.ui import UIComponentSpec, ChartComponent, UIEmitter`, etc.) so the root namespace stays small.
 
 ### Tests
 
-Mirrors source layout under `tests/`. As of latest collect (2026-11-08): **1511 tests** — 1507 pass + 4 skip in the default suite; optional-dep modules skip at import when optional deps are missing (`tests/optimization/test_adapter.py` without the `optimization` group, `tests/sandbox/test_docker.py` without the `docker` SDK — its `docker`-marked tests also need a Docker daemon AND the `orqest/agent-runtime` image). The Phase-13 wave added ~74 tests across the new `tests/sandbox/test_jwt.py`, `tests/sandbox/test_docker_compat.py`, `tests/sandbox/test_docker.py`, `tests/sandbox/docker_runtime/`, `tests/mcp/test_streamable_http_transport.py`, `tests/memory/test_tool_memory_type.py`, `tests/autonomy/test_generated_tool_spec_dependencies.py`, `tests/workbench/test_user_session.py`. History: 655 baseline → 664 (`[0.3.0]`) → 670 (`[0.4.0]`) → 689 (reasoning) → 768 (GEPA `optimization`) → 863 (W3 topology evolution) → 898 (runtime topology) → 959 (Phase 12 sandbox + dynamic tool spawning) → 1064 (Phase 13 Docker tier + per-user persisted MCP tool library) → **1117 (post-Phase-13 hardening: orphan-tool-return repair, schema-validation guard, benchmarks fixture, sandbox helpers, multi-trial evaluation)**. Coverage spans agents, orchestration (incl. spec/hydrate IR), memory, mcp, autonomy, observability, workbench, compound, plan, tools, utils, io_utils, **metacognition, healing, ui, optimization (incl. topology + meta_agent), sandbox (incl. docker_runtime)**, plus root-level tests for config, hooks, hook_decision, budget_tool_results, context_manager.
+Mirrors source layout under `tests/`. As of latest collect (2026-11-08): **2192 tests** — 2188 pass + 4 skip in the default suite; optional-dep modules skip at import when optional deps are missing (`tests/optimization/test_adapter.py` without the `optimization` group, `tests/sandbox/test_docker.py` without the `docker` SDK — its `docker`-marked tests also need a Docker daemon AND the `orqest/agent-runtime` image). The Phase-13 wave added ~74 tests across the new `tests/sandbox/test_jwt.py`, `tests/sandbox/test_docker_compat.py`, `tests/sandbox/test_docker.py`, `tests/sandbox/docker_runtime/`, `tests/mcp/test_streamable_http_transport.py`, `tests/memory/test_tool_memory_type.py`, `tests/autonomy/test_generated_tool_spec_dependencies.py`, `tests/workbench/test_user_session.py`. History: 655 baseline → 664 (`[0.3.0]`) → 670 (`[0.4.0]`) → 689 (reasoning) → 768 (GEPA `optimization`) → 863 (W3 topology evolution) → 898 (runtime topology) → 959 (Phase 12 sandbox + dynamic tool spawning) → 1064 (Phase 13 Docker tier + per-user persisted MCP tool library) → 1117 (post-Phase-13 hardening: orphan-tool-return repair, schema-validation guard, benchmarks fixture, sandbox helpers, multi-trial evaluation) → **2192 (assistants, corrigible memory, compartments, artifacts)**. Coverage spans agents, orchestration (incl. spec/hydrate IR), memory, mcp, autonomy, observability, workbench, compound, plan, tools, utils, io_utils, **metacognition, healing, ui, optimization (incl. topology + meta_agent), sandbox (incl. docker_runtime)**, plus root-level tests for config, hooks, hook_decision, budget_tool_results, context_manager.
 
 ### Notebooks + concept docs are the entry surface
 
@@ -196,7 +203,7 @@ The `notebooks/` tour (12 narrative notebooks) is the empirical dogfooding pass 
 # Install in editable mode (local venv)
 uv pip install -e .
 
-# Run full suite (1051 tests; +13 marked `docker` skip without daemon)
+# Run full suite (2192 tests; `docker`-marked ones skip without a daemon)
 .venv/bin/python -m pytest tests/ -v
 
 # Single file / test-by-name
@@ -316,7 +323,7 @@ python -m build
 - `ComponentRegistry` — per-Workbench (not module-level singleton): `register`, `get`, `list_types`, `validate_payload`. `default_registry()` returns a registry pre-loaded with first-party components.
 - `UIEmitter(bus)` — convenience facade for `init` / `delta` / `remove` events on the bus. Bus failures emit DEBUG log; never raise.
 - SSE event-type conventions: `ui.<component_type>.{init,delta,remove}`. Helpers `ui_init_event_type` / `ui_delta_event_type` / `ui_remove_event_type` keep consumers decoupled from string literals.
-- First-party components — 22 total, wired via `default_registry()`: `PlanComponent`, `ChartComponent`, `TableComponent`, `FormComponent`, `TakeoverDialogComponent`, plus Layer-1 compositional primitives (`Layout`, `Text`, `Markdown`, `Image`, `Badge`, `Button`, `Input`), Layer-2 declarative grammars (`VegaChart`, `Mermaid`, `Latex`, `JsonViewer`), and a Layer-3 `SandboxedHTML` escape hatch.
+- First-party components — 24 total, wired via `default_registry()`: `PlanComponent`, `ChartComponent`, `TableComponent`, `FormComponent`, `TakeoverDialogComponent`, plus Layer-1 compositional primitives (`Layout`, `Text`, `Markdown`, `Image`, `Badge`, `Button`, `Input`, `PathwayComponent`, `LessonStepComponent`), Layer-2 declarative grammars (`VegaChart`, `Mermaid`, `Latex`, `JsonViewer`), and a Layer-3 `SandboxedHTML` escape hatch.
 - `ExecutionPlan.enable_ui_events(*, component_id="plan")` — opt-in flag-gated dual emission of `ui.plan.init` / `ui.plan.delta` alongside legacy `plan.init` / `plan.task.updated`. Default off so existing emission-count assertions stay byte-identical. `ExecutionPlan.as_component()` wraps the plan as a `PlanComponent`.
 - `Workbench(ui_registry=..., auto_register_first_party_ui=True)` — ctor kwargs; default constructs `default_registry()`.
 
@@ -350,13 +357,16 @@ python -m build
 | 5. MCP Server + Client + auto-wire (`get_or_discover`, `DiscoveryHook`, `PermissionGate`) | ✅ shipped | |
 | 6. Self-healing primitives (`Watchdog` / `Detection` / `RecoveryAction` / `WatchdogHook` / `FallbackModel` / `HealingRunner`) | ✅ shipped (2026-04-25) | |
 | 7. Metacognition primitives (`EnrichedOutput`, `ConfidenceProtocol`, `MetacognitionHook`, integrations) | ✅ shipped (2026-04-25) | |
-| 8. Generative UI (`UIComponentSpec[T]`, `ComponentRegistry`, `UIEmitter`, 22 first-party components across 3 layers) | ✅ shipped (2026-04-25) | |
+| 8. Generative UI (`UIComponentSpec[T]`, `ComponentRegistry`, `UIEmitter`, 24 first-party components across 3 layers) | ✅ shipped (2026-04-25) | |
 | `orqest.assistants` — durable long-lived assistants (`AssistantRuntime`, SQLite inbox + scheduler, transactional outbox, contracts, lifecycle) | 🚧 in progress (2026-11-07; includes persisted + live views) | Per-address workers deferred: `tick()` waits for its slowest recipient — up to `run_timeout_s` per message (plus up to another `run_timeout_s` for view emission when a bus is set), and a code assistant runs up to 20 messages per tick |
+| Corrigible memory (`provenance`, `supersede`, `history`, `forget_all_versions`, `CorrigibleMemory`) | ✅ shipped (2026-11-08) | An inference never overwrites something stated; forgetting takes the words out of the file |
+| `orqest.compartments` (`Keeper`) + runtime compartment tools by grant | ✅ shipped (2026-11-08) | The leak check guards literal stored values only; see `docs/concepts/compartments.md`. A redeemed value is returned by the application's own endpoint, never put in a view, artifact, state or message |
+| Artifact lifecycle over views + `pathway` / `lesson_step` blocks | ✅ shipped (2026-11-08) | See `docs/concepts/generative_ui.md` |
 
 **All five novel vision features ship.**
 
 Outstanding work:
-- **Concept docs** — ✅ shipped 2026-05-02; mkdocs nav wires all 24 concept docs under three groups (Composition / Memory & Cognition / Production) plus the new `reasoning` and `skills` concept pages.
+- **Concept docs** — ✅ shipped 2026-05-02; mkdocs nav wires all 28 concept docs: `skills` plus four groups (Composition / Autonomy / Memory & Cognition / Production).
 - **Production memory backend** — Supabase pgvector (known gap; purely additive — `MemoryStore` Protocol and `MemoryConfig` already accommodate it).
 - **`ToolSandbox`** — generated-tool-code safety surface (Phase 3's deferred safety item; relevant for agents that author + run their own tools).
 - **PyPI release pipeline** — `0.1.0` and `0.2.0` are cut in CHANGELOG; not yet published to PyPI.
@@ -364,7 +374,7 @@ Outstanding work:
 ## Known Doc Gaps (to fix when touched)
 
 - `README.md` carries the current elevator pitch.
-- `mkdocs.yml` nav wires all 24 concept docs under three groups; `mkdocs build --strict` is clean.
+- `mkdocs.yml` nav wires all 28 concept docs: `skills` plus four groups; `mkdocs build --strict` is clean.
 - `CHANGELOG.md` cut into `[0.0.1] - 2025-07-21`, `[0.1.0] - 2026-04-24` (Phases 2–5), `[0.2.0] - 2026-04-25` (Waves 1–3), `[0.3.0] - 2026-05-14` (the reconcile pass), `[0.4.0] - 2026-05-14` (the advance pass — preview tier finished into Tier 1), and `[0.8.0] - 2026-05-23` (`orqest.optimization` battery + Tier-2 Docker sandbox + per-user persisted MCP tool library + runtime topology design + dynamic tool spawning + reasoning); fresh `[Unreleased]` for the next ship.
 
 ## Operating Mode
@@ -406,6 +416,6 @@ The **gstack** meta-skill (browse, qa, ship, investigate, checkpoint, codex, rev
 ## References
 
 - `/principles` skill (`.claude/skills/principles/SKILL.md`) — Pragmatic Programmer rules for this codebase (canonical). Invoke when writing, reviewing, or refactoring orqest code.
-- `/orqest` skill (`orqest/skills/orqest/SKILL.md`, symlinked into `.claude/skills/orqest/`) — bundled usage skill shipped with the package. Decision tree + 5 wire-up patterns + 9 battery-specific references under `references/`. Distributed via `python -m orqest.skills install`. Drift-checked by `tests/skills/test_skill_drift.py` — every `from orqest…` import resolves on each run.
+- `/orqest` skill (`orqest/skills/orqest/SKILL.md`, symlinked into `.claude/skills/orqest/`) — bundled usage skill shipped with the package. Decision tree + 5 wire-up patterns + 10 battery-specific references under `references/`. Distributed via `python -m orqest.skills install`. Drift-checked by `tests/skills/test_skill_drift.py` — every `from orqest…` import resolves on each run.
 - `docs/` — MkDocs site: concept docs + API reference. Every new battery must add a `docs/concepts/<name>.md` with a runnable snippet.
 - `CHANGELOG.md` — Keep-a-Changelog format.

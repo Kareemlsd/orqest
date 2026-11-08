@@ -53,6 +53,8 @@ Hand-typed components for common UI patterns:
 - `TimelineComponent` — dated events in order
 - `MapComponent` — markers, an optional center and a zoom level
 - `MediaComponent` — image, video or audio by URL (`https://` only)
+- `PathwayComponent` — a titled route of steps (`todo` / `current` / `done`) with overall progress in `[0, 1]` and an optional action name
+- `LessonStepComponent` — one guided step: objective, at most three cues, sub-steps with status, an optional safety note, optional `https://` `media_url` and a `voice_hint` for renderers that speak
 
 ### Layer 2 — Declarative grammars
 
@@ -204,6 +206,51 @@ What a frontend can rely on when it renders views from the event stream (as emit
 - **Layout.** Honour a layout's `direction` and `grid_columns` as intent. Ignore `gap` and `align`: the renderer owns spacing. Hints (`metadata["hints"]`) are presentation intent too.
 - **`version`.** Informational (the spec's version); ordering comes from `seq`.
 - **JSON.** Trees and deltas are strict JSON (no `NaN` or infinity), so any standard parser reads them.
+
+## Artifacts: show, update, pin, dismiss, expire
+
+An artifact is a view with a lifecycle, for a screen an assistant generates on demand. While it is live it is the ordinary view `art-<artifact_id>` (so `render_view`, deltas and the renderer contract keep working) plus a metadata row, committed in the same transaction as the wake. A failed wake shows nothing.
+
+```python
+from orqest.assistants import AssistantRuntime
+from orqest.ui.view import ViewNode
+
+class Briefer:
+    async def handle(self, message, ctx):
+        ctx.show_artifact(
+            "morning-brief",
+            intent="summarise today",
+            title="Morning brief",
+            a11y_label="Today's summary",
+            root=ViewNode(id="root", component_type="layout"),
+            allowed_actions=["done"],
+            expires_in_s=3600,
+        )
+
+# async with AssistantRuntime(path) as rt:
+#     await rt.register_code("briefer", Briefer())
+#     await rt.send("app", "briefer", "go", {})
+#     await rt.tick()
+#     await rt.list_artifacts(status={"active"})
+#     await rt.pin_artifact("briefer", "morning-brief", True)   # never expires while pinned
+#     await rt.artifact_action("briefer", "morning-brief", "done", {}, sender="owner-app")
+#     await rt.delete_artifact("briefer", "morning-brief")      # forget it for real
+```
+
+- **Ids belong to their address.** The key is `(address, artifact_id)`, as for views, so two assistants can use the same id and one can never squat on or probe another's. `pin_artifact`, `artifact_action` and `delete_artifact` take the address first. Ids are identifiers of at most 60 characters. Events carry the address in `agent_name` and `{artifact_id, version, status}` in `data`.
+- **Statuses.** `active`, `pinned`, `dismissed`, `expired`. Showing the same id again updates it (version +1); showing a dismissed or expired one makes it live and active again; a pinned one stays pinned. Two shows of an id in one wake keep the last and bump once. Dismissing after showing a new id in the same wake shows nothing. `show_artifact` and `dismiss_artifact` are sequential tools, so a model response holding either runs its calls in order.
+- **Frozen trees.** When an artifact is dismissed or expires, or its assistant retires, its tree is resolved once against the state of that moment and kept as a snapshot, and its view is removed (`ui.view.remove`). A frozen artifact is not emitted live, is not in `list_views` or in `update_state`'s view problems, and adds nothing to later commits. `render_view(address, "art-<id>")` returns the snapshot (`seq` 0), also for a retired address. A show that reactivates it clears the snapshot and goes live again. A name with the `art-` prefix never falls back to a view of the raw state: an artifact that is unknown, deleted or undecodable raises `UnknownArtifact`, and one frozen with no usable view keeps an empty layout.
+- **Deadlines.** `expires_in_s` counts from the commit (on the runtime's clock), not from the start of the wake. Showing again without `expires_in_s` keeps the deadline a live artifact has; a dismissed or expired one starts without one. To clear a deadline, pin it. Expiry runs in `tick()` and `run_forever`; each artifact emits `expire` once, also across restarts (a crash between the commit and the emit loses the event rather than repeating it).
+- **Pin.** The owner can pin an artifact in any status, a dismissed or expired one keeping its snapshot, and no assistant needs to be alive. A pinned artifact never expires. Unpinning one that isn't pinned does nothing. Unpinning a pinned one returns a frozen one to `dismissed` and a live one to `active` with the deadline it had, so one whose time has passed expires at the next poll. An assistant cannot undo a pin: `dismiss_artifact` on a pinned artifact is refused (the commit ignores it too). A show that updates a pinned live artifact is allowed and it stays pinned. A pinned artifact that is also frozen is kept as the owner saw it: `show_artifact` on it is refused by the tool and ignored (with a log line) at commit.
+- **Retire.** Retiring an assistant dismisses its active artifacts (with `ui.artifact.dismiss`) and freezes all of them; a pinned one stays pinned, frozen. They stay searchable and renderable.
+- **Rollback.** `rollback()` and `redesign()` leave artifacts alone: version snapshots skip `art-*` views, and a restore does not touch them.
+- **Delete.** `delete_artifact(address, artifact_id)` removes the row, search text, snapshot and view for real (the runtime keeps `secure_delete` on, so freed pages are zeroed, and the write-ahead log is truncated) and emits `ui.artifact.delete`, without emitting a retired assistant's screens again. If another connection holds the log, the truncation waits only 0.1 s: the call still succeeds because the row is gone, a warning names the artifact, and the truncation is retried on every poll until it empties the log, and once at the next open (the text stays in the log until then). It is for the owner, not a model tool, so "forget that" can remove a fact from a screen that was shown.
+- **Events.** `ui.artifact.show`, `update`, `dismiss`, `expire`, `pin` and `delete`, emitted after the commit. Emission is best-effort, and one batch of events is bounded as a whole by one `run_timeout_s` (events not sent in time are dropped and counted in a warning); a subscriber that hangs or raises `CancelledError` costs one logged warning, not the loop.
+- **Reserved names.** `publish_view` refuses names starting with `art-`. An id that would land on an existing non-artifact view named `art-<id>` is refused (early by the LLM tool, authoritatively at commit).
+- **Search.** `search_artifacts("review")` matches every word in the title and intent, for any status, after NFKC and case folding (`één` finds `Één`). At most 20 words and 1000 characters of the query count, `limit` is clamped to 1..100, and a query that isn't valid text finds nothing. `%`, `_` and `\` match literally.
+- **Actions.** `artifact_action` refuses an action not in `allowed_actions` and any action on a frozen artifact (dismissed, expired, or retired with it, even pinned), since a stale tap must not reach an assistant. `value` must be a dict (`TypeError`). Otherwise it sends the assistant a `ui.action` message `{artifact_id, action, value}`; an address with registered contracts must list `ui.action` (`ContractViolation` otherwise). The `sender` is trusted as given: pass a verified owner sender (one in `owner_senders`) for a voice or touch action to count as the owner's turn.
+- **Model prompt.** An assistant with live artifacts sees a `## Your artifacts` section (up to 20, id and title, newest first) with a note on `show_artifact` and `dismiss_artifact`; kept (pinned and frozen) screens are listed as read-only. `update_state` reports view problems for the artifacts live when the wake was claimed and those shown in it, so one that expires during the wake may still be reported.
+- **Private information.** With a read grant, `show_artifact` is leak-checked like `publish_view`; see [compartments](compartments.md).
 
 ## Event-type conventions
 

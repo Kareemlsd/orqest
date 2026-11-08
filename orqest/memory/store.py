@@ -73,6 +73,12 @@ class Skill(BaseModel):
 
 # ---- MemoryFilter / MemoryEntry ---------------------------------------
 
+type Provenance = Literal["user_stated", "inferred", "observed", "verified"]
+
+
+class ProvenanceConflict(ValueError):  # noqa: N818 - public name fixed by the spec
+    """An inference tried to overwrite something the user stated."""
+
 
 class MemoryFilter(BaseModel):
     """Query-time constraints for memory recall."""
@@ -86,6 +92,10 @@ class MemoryFilter(BaseModel):
     ``memory_type == "procedural"``. No-op otherwise."""
     skill_min_version: int | None = None
     """Filter procedural entries to ``version >= skill_min_version``."""
+    provenance: str | None = None
+    """Only entries recorded with this provenance."""
+    include_superseded: bool = False
+    """Corrected entries are hidden from recall unless this is set."""
 
 
 class MemoryEntry(BaseModel):
@@ -108,6 +118,12 @@ class MemoryEntry(BaseModel):
     last_accessed: datetime = Field(default_factory=datetime.now)
     access_count: int = 0
     reliability_score: float = Field(default=1.0, ge=0.0, le=1.0)
+    provenance: Provenance = "inferred"
+    """Where the fact came from. ``inferred`` is the conservative default:
+    an inference never overwrites something the user stated."""
+    superseded_by: str | None = None
+    """Id of the entry that corrected this one; ``None`` for the live version."""
+    last_verified_at: datetime | None = None
 
     @model_validator(mode="after")
     def _validate_procedural_shape(self) -> MemoryEntry:
@@ -161,4 +177,33 @@ class MemoryStore(Protocol):
 
     async def count(self) -> int:
         """Return the total number of stored entries."""
+        ...
+
+
+@runtime_checkable
+class CorrigibleMemory(MemoryStore, Protocol):
+    """A :class:`MemoryStore` whose entries can be corrected and truly forgotten.
+
+    Separate from :class:`MemoryStore` so other implementations keep working.
+    Unlike the rest of the store, these methods raise on failure: a
+    correction that silently failed would break the promise it makes.
+    """
+
+    async def supersede(self, old_id: str, new: MemoryEntry) -> str:
+        """Store ``new`` and mark ``old_id`` superseded by it.
+
+        Raises:
+            ProvenanceConflict: ``old`` was user-stated and ``new`` is inferred.
+            KeyError: ``old_id`` is unknown.
+            ValueError: ``new.id`` equals ``old_id`` or is already stored,
+                ``new.superseded_by`` is set, or ``old`` is already superseded.
+        """
+        ...
+
+    async def history(self, entry_id: str) -> list[MemoryEntry]:
+        """The whole correction chain containing ``entry_id``, oldest first."""
+        ...
+
+    async def forget_all_versions(self, entry_id: str) -> int:
+        """Delete every version connected to ``entry_id``; return how many were deleted."""
         ...

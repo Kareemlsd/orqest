@@ -22,6 +22,7 @@ from orqest.ui import (
     LayoutComponent, TextComponent, MarkdownComponent, ImageComponent, BadgeComponent,
     ButtonComponent, InputComponent,
     StatTileComponent, ChecklistComponent, TimelineComponent, MapComponent, MediaComponent,
+    PathwayComponent, LessonStepComponent,
     # Layer 2 — declarative grammars
     VegaChartComponent, MermaidComponent, LatexComponent, JsonViewerComponent,
     # Layer 3 — sandboxed escape hatch (use sparingly)
@@ -115,7 +116,7 @@ class MoleculeViewerComponent(UIComponentSpec[MoleculeViewerData]):
     component_type: Literal["molecule_viewer"] = "molecule_viewer"
     data: MoleculeViewerData
 
-registry = default_registry()                                  # 22 first-party components
+registry = default_registry()                                  # 24 first-party components
 registry.register(MoleculeViewerComponent)
 
 # Wire into Workbench
@@ -166,9 +167,42 @@ async def events(session_id: str):
 
 For a screen whose data changes over time, publish a `ViewSpec` (a tree of these blocks with fields bound to a context by dot path) instead of emitting components one by one; `resolve_view` / `diff_view` turn it into `ui.view.init` / `ui.view.delta`, and `orqest.assistants` emits them for long-lived assistants. Renderers follow the "Renderer contract" in `docs/concepts/generative_ui.md` (`seq` ordering, snapshot refetch).
 
+## `pathway` and `lesson_step` — guided progress
+
+Two domain-neutral blocks for anything taken step by step. Step ids must be unique within a block, and `progress` runs from 0 to 1. Rendering is the consumer's.
+
+- `pathway` (`PathwayComponent`) — the whole route: `title`, `summary`, `progress`, `steps` with `todo` / `current` / `done`, an optional `action`.
+- `lesson_step` (`LessonStepComponent`) — one step: `kicker`, `title`, `progress`, `objective`, at most three `cues`, sub-`steps`, `safety_note`, an optional `https://` `media_url`, `voice_hint`.
+
+## Artifacts — screens with a lifecycle
+
+For a generated screen that should come and go, an assistant shows an artifact instead of publishing a view. LLM assistants get `show_artifact` and `dismiss_artifact`; code handlers call `ctx.show_artifact` / `ctx.dismiss_artifact`.
+
+```python
+from orqest.ui.view import ViewNode
+
+
+class Briefer:
+    async def handle(self, message, ctx):
+        ctx.show_artifact(
+            "morning-brief",
+            intent="summarise the morning",
+            title="Morning brief",
+            a11y_label="Morning brief",
+            root=ViewNode(id="root", component_type="layout"),
+            allowed_actions=["done"],
+            expires_in_s=3600,
+        )
+```
+
+- **Live or frozen.** Dismissing, expiring or retiring resolves the tree once into a snapshot and removes the view. `render_view(address, "art-<id>")` serves the snapshot, and raises `UnknownArtifact` for one that is unknown or deleted.
+- **Owner calls on the runtime:** `list_artifacts`, `search_artifacts`, `pin_artifact(address, id, pinned)`, `artifact_action(address, id, action, value, sender=...)`, `delete_artifact(address, id)`. A model can't undo a pin, and never gets delete.
+- **A snapshot persists.** Never put a value redeemed from a compartment on a screen; see `references/compartments.md`.
+- `publish_view` refuses names starting with `art-`.
+
 ## Where to read more
 
-- `docs/concepts/generative_ui.md` — full reference (incl. all 22 first-party components, payload schemas, custom-component end-to-end, view specs and the renderer contract)
+- `docs/concepts/generative_ui.md` — full reference (incl. all 24 first-party components, payload schemas, custom-component end-to-end, view specs and the renderer contract)
 - `docs/concepts/sse-sidecar.md` — SSE flushing details
 - `docs/concepts/execution-plan.md` — `PlanComponent` integration
 - `docs/concepts/observability.md` — `EventBus` semantics
