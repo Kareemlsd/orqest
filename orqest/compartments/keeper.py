@@ -3,8 +3,10 @@
 import asyncio
 import hashlib
 import json
+import re
 import secrets
 import sqlite3
+import unicodedata
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
@@ -29,6 +31,7 @@ from orqest.compartments.models import (
     ReleaseTicket,
     TicketInvalid,
 )
+from orqest.sandbox._identifiers import is_valid_identifier
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS grants (
@@ -56,12 +59,12 @@ CREATE TABLE IF NOT EXISTS tickets (
     requester TEXT NOT NULL,
     owner_turn_id TEXT NOT NULL,
     expires_at TEXT NOT NULL,
-    redeemed_at TEXT
+    spent_at TEXT
 );
 CREATE TABLE IF NOT EXISTS audit (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     at TEXT NOT NULL,
-    actor TEXT NOT NULL,
+    actor TEXT,
     action TEXT NOT NULL,
     compartment TEXT,
     record_id TEXT,
@@ -77,15 +80,26 @@ SCHEMA_VERSION = 1
 _READS = frozenset({"read", "read_write"})
 _WRITES = frozenset({"write", "read_write"})
 _MIN_LEAK_CHARS = 6
+_MALFORMED = "malformed name"
+_RECORD_ID = re.compile(r"[0-9a-f]{32}")
+# What the ciphertext vouches for, beside the value.
+_BOUND_COLUMNS = ("record_id", "compartment", "label", "created_at", "created_by")
+_BUSY_TIMEOUT_S = 5.0
+_OPEN_RETRY_DELAYS_S = (0.05, 0.1, 0.2, 0.4, 0.8, 1.6)
+
+
+class _UnknownRecord(KeyError):
+    """A refusal for a record that is not there. Private, so a stray KeyError still rolls back."""
+
 
 # Raised after their audit row is written, so the transaction commits them.
 # Nothing else is written before a refusal, so the audit row is all that commits.
-_REFUSALS = (CompartmentDenied, CompartmentCorrupt, TicketInvalid, KeyError)
+_REFUSALS = (CompartmentDenied, CompartmentCorrupt, TicketInvalid, _UnknownRecord)
 
 
 @dataclass(frozen=True)
 class _Attempt:
-    actor: str
+    actor: str | None
     action: str
     compartment: str | None
     record_id: str | None = None
@@ -102,11 +116,33 @@ def _ticket_hash(ticket_id: str) -> str:
     return hashlib.sha256(ticket_id.encode("utf-8", "surrogatepass")).hexdigest()
 
 
-def _envelope(compartment: str, record_id: str, value: dict[str, Any]) -> bytes | None:
-    """``value`` as JSON, bound to its record so swapped ciphertexts are detected."""
+def _is_record_id(name: object) -> bool:
+    return isinstance(name, str) and _RECORD_ID.fullmatch(name) is not None
+
+
+def _well_formed_only(attempt: _Attempt) -> _Attempt:
+    """``attempt`` with every name the keeper could not have issued blanked out.
+
+    A malformed name may be anything a caller typed, a secret included, so it
+    goes no further: not to the audit, the logs or an error.
+    """
+    return replace(
+        attempt,
+        actor=attempt.actor if is_valid_identifier(attempt.actor) else None,
+        compartment=attempt.compartment if is_valid_identifier(attempt.compartment) else None,
+        record_id=attempt.record_id if _is_record_id(attempt.record_id) else None,
+    )
+
+
+def _envelope(bound: dict[str, str], value: dict[str, Any]) -> bytes | None:
+    """``value`` as JSON beside the row's own columns, which the cipher then vouches for.
+
+    A non-string key or a tuple would come back changed, so anything that does
+    not survive the round trip is refused rather than coerced.
+    """
     try:
-        envelope = {"record_id": record_id, "compartment": compartment, "value": value}
-        return json.dumps(envelope, allow_nan=False).encode()
+        text = json.dumps({**bound, "value": value}, allow_nan=False)
+        return text.encode() if json.loads(text)["value"] == value else None
     except (TypeError, ValueError, RecursionError):
         return None
 
@@ -115,73 +151,99 @@ def _encrypt(cipher_for: Callable[[str], Cipher], compartment: str, plain: bytes
     """``plain`` encrypted, or ``None`` when the cipher fails or returns it unchanged."""
     try:
         sealed = cipher_for(compartment).encrypt(plain)
-    except Exception:
+    except Exception as e:
+        logger.warning("compartment {!r}: cipher failed: {}", compartment, type(e).__name__)
         return None
     return sealed if isinstance(sealed, bytes) and sealed != plain else None
 
 
-def _unseal(
-    cipher_for: Callable[[str], Cipher], compartment: str, record_id: str, sealed: bytes
-) -> dict[str, Any] | None:
+def _unseal(cipher_for: Callable[[str], Cipher], row: aiosqlite.Row) -> dict[str, Any] | None:
     """The record's value, or ``None`` when it cannot be decrypted intact.
 
-    These helpers return ``None`` instead of raising. The caller raises afterwards,
-    outside any ``except`` block and on a line that does not name the data, so
-    neither an error's text nor its ``__context__`` can carry a value.
+    These helpers return ``None`` instead of raising, and log only an exception's
+    type. The caller raises afterwards, outside any ``except`` block and on a line
+    that does not name the data, so neither an error's text nor its ``__context__``
+    can carry a value.
     """
     try:
-        envelope = json.loads(cipher_for(compartment).decrypt(sealed))
-        if (
-            envelope["record_id"] == record_id
-            and envelope["compartment"] == compartment
-            and isinstance(envelope["value"], dict)
+        envelope = json.loads(cipher_for(row["compartment"]).decrypt(row["sealed"]))
+        if all(envelope[c] == row[c] for c in _BOUND_COLUMNS) and isinstance(
+            envelope["value"], dict
         ):
             return envelope["value"]
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning("record {!r}: cannot unseal: {}", row["record_id"], type(e).__name__)
     return None
 
 
+def _normalized(text: str) -> str:
+    """Compatibility form, case and spacing removed from the comparison."""
+    return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
+
+
 def _matchable_strings(value: dict[str, Any]) -> set[str]:
-    """Every string value long enough to look for, nested ones included, casefolded."""
+    """Every string in ``value``, keys and nested ones included, normalized.
+
+    Strings still shorter than the minimum after normalizing are left out.
+    """
     found: set[str] = set()
     stack: list[Any] = [value]
     while stack:
         item = stack.pop()
         if isinstance(item, str):
-            core = item.strip()
-            if len(core) >= _MIN_LEAK_CHARS:
-                found.add(core.casefold())
+            normalized = _normalized(item)
+            if len(normalized) >= _MIN_LEAK_CHARS:
+                found.add(normalized)
         elif isinstance(item, dict):
+            stack.extend(item.keys())
             stack.extend(item.values())
         elif isinstance(item, list):
             stack.extend(item)
     return found
 
 
-def _pointer(row: aiosqlite.Row) -> Pointer:
+def _parse_time(raw: object) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed.utcoffset() is not None else None
+
+
+def _pointer(row: aiosqlite.Row | dict[str, str]) -> Pointer:
+    created_at = _parse_time(row["created_at"])
+    if created_at is None:
+        raise CompartmentCorrupt(f"record {row['record_id']!r} has a bad timestamp")
     return Pointer(
         record_id=row["record_id"],
         compartment=row["compartment"],
         label=row["label"],
-        created_at=datetime.fromisoformat(row["created_at"]),
+        created_at=created_at,
         created_by=row["created_by"],
     )
 
 
 def _grant(row: aiosqlite.Row) -> Grant:
+    at = _parse_time(row["at"])
+    if at is None:
+        raise CompartmentCorrupt(
+            f"the grant of {row['compartment']!r} to {row['assistant']!r} has a bad timestamp"
+        )
     return Grant(
         assistant=row["assistant"],
         compartment=row["compartment"],
         access=row["access"],
         approved_by=row["approved_by"],
-        at=datetime.fromisoformat(row["at"]),
+        at=at,
     )
 
 
 def _event(row: aiosqlite.Row) -> AccessEvent:
+    at = _parse_time(row["at"])
+    if at is None:
+        raise CompartmentCorrupt(f"audit event {row['seq']} has a bad timestamp")
     return AccessEvent(
-        at=datetime.fromisoformat(row["at"]),
+        at=at,
         actor=row["actor"],
         action=row["action"],
         compartment=row["compartment"],
@@ -189,6 +251,34 @@ def _event(row: aiosqlite.Row) -> AccessEvent:
         allowed=bool(row["allowed"]),
         reason=row["reason"],
     )
+
+
+async def _prepare(db: aiosqlite.Connection) -> None:
+    """Set the connection up, and the file on first use. Idempotent."""
+    cur = await db.execute("PRAGMA user_version")
+    [version] = await cur.fetchone()  # type: ignore[misc]
+    if version > SCHEMA_VERSION:
+        raise RuntimeError(
+            f"this file has schema version {version}; this keeper knows up to {SCHEMA_VERSION}"
+        )
+    await db.execute("PRAGMA secure_delete=ON")
+    await db.execute("PRAGMA journal_mode=WAL")
+    await db.executescript(_SCHEMA)
+    if version < SCHEMA_VERSION:
+        await db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+
+async def _prepare_retrying(db: aiosqlite.Connection) -> None:
+    """Retry while another opener holds the file: switching to WAL can skip the busy timeout."""
+    for delay in _OPEN_RETRY_DELAYS_S:
+        try:
+            await _prepare(db)
+            return
+        except sqlite3.OperationalError as e:
+            if e.sqlite_errorcode & 0xFF not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+        await asyncio.sleep(delay)
+    await _prepare(db)
 
 
 async def _rollback_quietly(db: aiosqlite.Connection) -> None:
@@ -203,13 +293,21 @@ class Keeper:
 
     Every failure raises. Every refusal is audited in the same transaction that
     decides it, before the error reaches the caller. Logs name records and
-    actors; values, labels and ticket ids never reach them.
+    actors; values, labels and ticket ids never reach them. Assistant and
+    compartment names must fit the identifier grammar, and a record id the shape
+    the keeper issues; anything else is refused without being repeated anywhere.
+
+    The keeper takes every actor name on trust, and does not verify
+    ``approved_by`` or ``confirmed_by``. Actor names must come from the runtime,
+    and ``grant``, ``revoke``, ``redeem`` and ``audit`` must never be model tools.
 
     Args:
         db_path: The SQLite file.
         cipher_for: Returns the cipher for a compartment. Required: there is no
             plaintext default.
-        is_owner_turn: Says whether a turn id is the owner's current turn.
+        is_owner_turn: Says whether a turn id is the owner's turn in progress. It
+            must refuse anything else: the keeper does not check freshness, so a
+            callback that accepts any past owner message accepts a stale turn.
             Anything but a literal ``True``, or an exception, is a refusal.
         clock: Returns the current time, timezone-aware.
         ticket_ttl_s: How long a release ticket works.
@@ -245,12 +343,13 @@ class Keeper:
     async def __aenter__(self) -> Self:
         if self._db is not None:
             raise RuntimeError("Keeper is already open")
-        db = await aiosqlite.connect(str(self._db_path), isolation_level=None)
+        path = Path(self._db_path)
+        path.touch(mode=0o600, exist_ok=True)
+        path.chmod(0o600)  # SQLite gives the WAL and shared-memory files the same mode
+        db = await aiosqlite.connect(str(path), isolation_level=None, timeout=_BUSY_TIMEOUT_S)
         try:
             db.row_factory = aiosqlite.Row
-            await db.execute("PRAGMA journal_mode=WAL")
-            await db.executescript(_SCHEMA)
-            await db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            await _prepare_retrying(db)
         except BaseException:
             await db.close()
             raise
@@ -263,9 +362,10 @@ class Keeper:
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        db, self._db = self._db, None
-        if db is not None:
-            await db.close()
+        async with self._lock:  # in-flight work finishes first
+            db, self._db = self._db, None
+            if db is not None:
+                await db.close()
 
     # Grants
 
@@ -274,11 +374,15 @@ class Keeper:
     ) -> Grant:
         """Give ``assistant`` access to ``compartment``, replacing any earlier grant.
 
+        A replacement without read access spends the assistant's open tickets on
+        this compartment.
+
         Raises:
-            ValueError: If a name is blank or ``access`` is unknown.
+            CompartmentDenied: If ``assistant`` or ``compartment`` is malformed.
+            ValueError: If ``approved_by`` is blank or ``access`` is unknown.
         """
-        if not (assistant.strip() and compartment.strip() and approved_by.strip()):
-            raise ValueError("assistant, compartment and approved_by must not be blank")
+        if not approved_by.strip():
+            raise ValueError("approved_by must not be blank")
         grant = Grant(
             assistant=assistant,
             compartment=compartment,
@@ -286,32 +390,43 @@ class Keeper:
             approved_by=approved_by,
             at=self._now(),
         )
+        attempt = _Attempt(approved_by, "grant", compartment)
         async with self._transaction() as db:
+            if not (is_valid_identifier(assistant) and is_valid_identifier(compartment)):
+                safe = replace(attempt, compartment=_well_formed_only(attempt).compartment)
+                await self._refuse(db, safe, _MALFORMED, CompartmentDenied(_MALFORMED))
             await db.execute(
                 "INSERT OR REPLACE INTO grants (assistant, compartment, access, approved_by, at)"
                 " VALUES (?,?,?,?,?)",
                 (assistant, compartment, access, approved_by, grant.at.isoformat()),
             )
-            await self._audit(
-                db,
-                _Attempt(approved_by, "grant", compartment),
-                allowed=True,
-                reason=f"{access} for {assistant!r}",
-            )
+            if access not in _READS:
+                await self._spend_tickets_of(db, assistant, compartment)
+            await self._audit(db, attempt, allowed=True, reason=f"{access} for {assistant!r}")
         return grant
 
     async def revoke(self, assistant: str, compartment: str) -> None:
-        """Remove a grant, effective for the next call. No grant is not an error."""
+        """Remove a grant and spend the assistant's open tickets on this compartment.
+
+        Effective for the next call, and a later grant does not revive the
+        tickets. No grant to remove is not an error.
+
+        Raises:
+            CompartmentDenied: If a name is malformed.
+        """
+        attempt = _Attempt(assistant, "revoke", compartment)
         async with self._transaction() as db:
+            await self._require_well_formed(db, attempt)
             cur = await db.execute(
                 "DELETE FROM grants WHERE assistant=? AND compartment=?", (assistant, compartment)
             )
-            await self._audit(
-                db,
-                _Attempt(assistant, "revoke", compartment),
-                allowed=True,
-                reason="grant revoked" if cur.rowcount else "no grant to revoke",
-            )
+            if cur.rowcount:
+                await self._spend_tickets_of(db, assistant, compartment)
+                await self._audit(db, attempt, allowed=True, reason="grant revoked")
+            else:
+                # Neither name has been shown to be real, so neither is recorded as given.
+                safe = await self._known_only(db, replace(attempt, actor=None))
+                await self._audit(db, safe, allowed=True, reason="no grant to revoke")
 
     async def grants_for(self, assistant: str) -> list[Grant]:
         """The grants ``assistant`` holds, by compartment name."""
@@ -331,53 +446,54 @@ class Keeper:
         Args:
             assistant: The writer.
             compartment: Where to store it.
-            label: A plaintext name, visible without any grant. It must not
-                contain the secret.
-            value: Strict-JSON data, encrypted before it is stored.
+            label: A plaintext name, visible without any grant. A label holding
+                one of the value's matchable strings is refused.
+            value: Strict-JSON data with string keys, encrypted before it is stored.
 
         Raises:
-            CompartmentDenied: Without a write grant.
+            CompartmentDenied: Without a write grant, for a malformed name, or if
+                the label holds a string from the value.
             TypeError: If ``value`` is not a dict.
             ValueError: If ``label`` is blank or ``value`` is not strict JSON.
             RuntimeError: If the cipher fails or does not encrypt.
         """
         attempt = _Attempt(assistant, "write", compartment)
-        record_id = uuid4().hex
         async with self._transaction() as db:
+            await self._require_well_formed(db, attempt)
             await self._require(db, attempt, _WRITES, "write")
-            if not label.strip():
+            normalized_label = _normalized(label)
+            if not normalized_label:
                 raise ValueError("label must not be blank")
             if not isinstance(value, dict):
                 raise TypeError("value must be a dict")
-            plain = _envelope(compartment, record_id, value)
+            bound = {
+                "record_id": uuid4().hex,
+                "compartment": compartment,
+                "label": label,
+                "created_at": self._now().isoformat(),
+                "created_by": assistant,
+            }
+            plain = _envelope(bound, value)
             if plain is None:
-                raise ValueError("value must be strict JSON")
+                raise ValueError("value must be strict JSON with string keys")
+            if any(s in normalized_label for s in _matchable_strings(value)):
+                error = CompartmentDenied("the label holds a string from the value, in plaintext")
+                await self._refuse(db, attempt, "label holds a stored value", error)
             sealed = _encrypt(self._cipher_for, compartment, plain)
             if sealed is None:
                 raise RuntimeError(f"the cipher for compartment {compartment!r} did not encrypt")
-            pointer = Pointer(
-                record_id=record_id,
-                compartment=compartment,
-                label=label,
-                created_at=self._now(),
-                created_by=assistant,
-            )
             await db.execute(
-                "INSERT INTO records (record_id, compartment, label, sealed, created_at,"
-                " created_by) VALUES (?,?,?,?,?,?)",
-                (
-                    record_id,
-                    compartment,
-                    label,
-                    sealed,
-                    pointer.created_at.isoformat(),
-                    assistant,
-                ),
+                "INSERT INTO records (record_id, compartment, label, created_at, created_by,"
+                " sealed) VALUES (?,?,?,?,?,?)",
+                (*(bound[c] for c in _BOUND_COLUMNS), sealed),
             )
             await self._audit(
-                db, replace(attempt, record_id=record_id), allowed=True, reason="write grant"
+                db,
+                replace(attempt, record_id=bound["record_id"]),
+                allowed=True,
+                reason="write grant",
             )
-        return pointer
+        return _pointer(bound)
 
     async def read(
         self, assistant: str, compartment: str, *, record_id: str | None = None, limit: int = 20
@@ -388,7 +504,7 @@ class Keeper:
         own audit event.
 
         Raises:
-            CompartmentDenied: Without a read grant.
+            CompartmentDenied: Without a read grant, or for a malformed name.
             KeyError: If ``record_id`` is not in this compartment.
             CompartmentCorrupt: If a record cannot be decrypted.
             ValueError: If ``limit`` is below 1.
@@ -397,6 +513,7 @@ class Keeper:
             raise ValueError("limit must be at least 1")
         attempt = _Attempt(assistant, "read", compartment, record_id)
         async with self._transaction() as db:
+            await self._require_well_formed(db, attempt)
             await self._require(db, attempt, _READS, "read")
             if record_id is None:
                 cur = await db.execute(
@@ -407,7 +524,8 @@ class Keeper:
             else:
                 row = await self._record_row(db, compartment, record_id)
                 if row is None:
-                    await self._refuse(db, attempt, "no such record", KeyError(record_id))
+                    error = _UnknownRecord("no such record")
+                    await self._refuse(db, attempt, "no such record", error)
                 rows = [row]
             records = [await self._open(db, attempt, row) for row in rows]
             for record in records:
@@ -435,6 +553,43 @@ class Keeper:
             )
             return [_pointer(row) for row in await cur.fetchall()]
 
+    async def delete(self, actor: str, record_id: str) -> None:
+        """Remove a record for real. Needs a write grant on its compartment.
+
+        Spends any open ticket on the record, overwrites the freed space
+        (``secure_delete``) and truncates the write-ahead log, so neither the label
+        nor the ciphertext stays on disk. The audit trail keeps the record's id.
+
+        Raises:
+            CompartmentDenied: Without a write grant, or for a malformed name.
+            KeyError: If there is no such record.
+            RuntimeError: If another connection kept the log from being truncated.
+                The record is deleted, and its bytes leave the log at the next
+                checkpoint; the last connection to close does one.
+        """
+        attempt = _Attempt(actor, "delete", None, record_id)
+        async with self._transaction() as db:
+            await self._require_well_formed(db, attempt)
+            cur = await db.execute(
+                "SELECT compartment FROM records WHERE record_id=?", (record_id,)
+            )
+            row = await cur.fetchone()
+            if row is None:
+                await self._refuse(db, attempt, "no such record", _UnknownRecord("no such record"))
+            attempt = replace(attempt, compartment=row["compartment"])
+            await self._require(db, attempt, _WRITES, "write")
+            await db.execute("DELETE FROM records WHERE record_id=?", (record_id,))
+            await db.execute(
+                "UPDATE tickets SET spent_at=? WHERE record_id=? AND spent_at IS NULL",
+                (self._now().isoformat(), record_id),
+            )
+            await self._audit(db, attempt, allowed=True, reason="write grant")
+        if not await self._truncate_wal():
+            raise RuntimeError(
+                f"record {record_id!r} is deleted, but another connection kept the log from"
+                " being truncated; its bytes leave at the next checkpoint"
+            )
+
     # Release
 
     async def prepare_release(
@@ -442,17 +597,25 @@ class Keeper:
     ) -> ReleaseTicket:
         """Prepare a release to the owner. No value is touched here.
 
+        The keeper only stores ``owner_turn_id`` and asks ``is_owner_turn`` about it.
+        It does not check freshness: refusing anything but the turn in progress is
+        the callback's job, and the caller must take the id from the triggering
+        message, never from a model.
+
         Args:
             requester: The assistant asking. Needs a read grant.
             compartment: The record's compartment.
             record_id: The record.
             owner_turn_id: The turn that asked; ``is_owner_turn`` must accept it.
+                A refusal's audit reason names it if it fits the identifier grammar.
 
         Raises:
-            CompartmentDenied: Without a read grant, or if this is not an owner turn.
+            CompartmentDenied: Without a read grant, for a malformed name, or if
+                this is not an owner turn.
             KeyError: If the record is not in this compartment.
         """
         attempt = _Attempt(requester, "prepare_release", compartment, record_id)
+        turn = f" (turn {owner_turn_id})" if is_valid_identifier(owner_turn_id) else ""
         # Outside the transaction: the check is the caller's code and may be slow.
         is_owner = await self._owner_turn_holds(owner_turn_id)
         ticket_id = secrets.token_urlsafe(32)
@@ -465,12 +628,14 @@ class Keeper:
             expires_at=self._now() + self._ticket_ttl,
         )
         async with self._transaction() as db:
-            await self._require(db, attempt, _READS, "read")
+            await self._require_well_formed(db, attempt)
+            await self._require(db, attempt, _READS, "read", note=turn)
             if not is_owner:
                 error = CompartmentDenied("a release needs the owner's current turn")
-                await self._refuse(db, attempt, "not an owner turn", error)
+                await self._refuse(db, attempt, f"not an owner turn{turn}", error)
             if await self._record_row(db, compartment, record_id) is None:
-                await self._refuse(db, attempt, "no such record", KeyError(record_id))
+                missing = _UnknownRecord("no such record")
+                await self._refuse(db, attempt, f"no such record{turn}", missing)
             await db.execute(
                 "INSERT INTO tickets (ticket_hash, compartment, record_id, requester,"
                 " owner_turn_id, expires_at) VALUES (?,?,?,?,?,?)",
@@ -483,16 +648,21 @@ class Keeper:
                     ticket.expires_at.isoformat(),
                 ),
             )
-            await self._audit(db, attempt, allowed=True, reason="read grant and owner turn")
+            await self._audit(db, attempt, allowed=True, reason=f"read grant and owner turn{turn}")
         return ticket
 
     async def redeem(self, ticket_id: str, *, confirmed_by: str) -> Record:
         """Release a record. The caller must send it to the screen, never to a model.
 
-        Call this only from the application's own verified channel, after the
-        owner has confirmed there. A ticket is spent only when the record is
-        released, in the same transaction as its audit event, so a refusal
-        leaves it usable and a crash after the commit loses that one release.
+        The ticket id is a bearer credential and ``confirmed_by`` is taken on trust:
+        the keeper verifies neither who holds the id nor who confirmed. The
+        application must verify the owner first, and call this only from its own
+        verified channel. Never expose this as a model tool.
+
+        A release spends the ticket in the same transaction as its audit event, so a
+        crash after the commit loses that one release. A refusal for a blank
+        confirmation or a corrupt record leaves the ticket usable until it expires.
+        ``revoke``, a grant without read access and ``delete`` also spend tickets.
 
         Args:
             ticket_id: From :meth:`prepare_release`.
@@ -501,7 +671,7 @@ class Keeper:
         Raises:
             TicketInvalid: If the ticket is unknown, spent or expired, the
                 confirmation is blank, or the requester's grant is gone.
-            CompartmentCorrupt: If the record cannot be decrypted.
+            CompartmentCorrupt: If the record or ticket cannot be read intact.
         """
         confirmed = bool(confirmed_by and confirmed_by.strip())
         ticket_hash = _ticket_hash(ticket_id)
@@ -520,7 +690,15 @@ class Keeper:
             compartment, record_id = ticket["compartment"], ticket["record_id"]
             actor = confirmed_by if confirmed else ticket["requester"]
             attempt = _Attempt(actor, "redeem", compartment, record_id)
-            problem = await self._ticket_problem(db, ticket, confirmed=confirmed, now=now)
+            expires_at = _parse_time(ticket["expires_at"])
+            if expires_at is None:
+                error = CompartmentCorrupt(
+                    f"the release ticket for record {record_id!r} has a bad timestamp"
+                )
+                await self._refuse(db, attempt, "corrupt ticket", error)
+            problem = await self._ticket_problem(
+                db, ticket, expired=now >= expires_at, confirmed=confirmed
+            )
             row = None if problem else await self._record_row(db, compartment, record_id)
             if row is None:
                 reason = problem or "record is gone"
@@ -529,7 +707,7 @@ class Keeper:
                 )
             record = await self._open(db, attempt, row)
             await db.execute(
-                "UPDATE tickets SET redeemed_at=? WHERE ticket_hash=?",
+                "UPDATE tickets SET spent_at=? WHERE ticket_hash=?",
                 (now.isoformat(), ticket_hash),
             )
             await self._audit(
@@ -540,17 +718,20 @@ class Keeper:
     # Checks
 
     async def leak_check(self, assistant: str, text: str) -> list[str]:
-        """Labels whose stored string values appear literally in ``text``.
+        """Labels whose stored strings appear in ``text``.
 
-        Looks only in compartments ``assistant`` can read, at string values of
-        six characters or more, ignoring case and surrounding whitespace.
-        Paraphrases, numbers and short strings are not caught. A hit is audited
-        against its record. A corrupt record raises rather than passing the text.
+        Looks only in compartments ``assistant`` can read, at string values and
+        dict keys of six characters or more. Both sides are compared in NFKC form,
+        casefolded, with runs of whitespace collapsed. Each stored string must
+        appear whole: a fragment of a longer value passes, as do paraphrases and
+        numbers. A short common value also hits inside a longer word, so ``active``
+        refuses ``inactive``. A hit is audited against its record. A corrupt record
+        raises rather than passing the text.
 
         Raises:
             CompartmentCorrupt: If a record cannot be decrypted.
         """
-        folded = text.casefold()
+        normalized = _normalized(text)
         labels: set[str] = set()
         async with self._transaction() as db:
             cur = await db.execute(
@@ -563,7 +744,7 @@ class Keeper:
                     continue
                 attempt = _Attempt(assistant, "leak_check", row["compartment"], row["record_id"])
                 record = await self._open(db, attempt, row)
-                if any(s in folded for s in _matchable_strings(record.value)):
+                if any(s in normalized for s in _matchable_strings(record.value)):
                     labels.add(record.pointer.label)
                     await self._audit(
                         db, attempt, allowed=False, reason="text holds a stored value"
@@ -607,10 +788,10 @@ class Keeper:
         Not :func:`orqest.assistants._db.transaction`: that twist is ours, and
         importing it would load the assistants runtime, which depends on this battery.
         """
-        db = self._db
-        if db is None:
-            raise RuntimeError("Keeper is not open: use 'async with Keeper(...)'")
         async with self._lock:
+            db = self._db
+            if db is None:
+                raise RuntimeError("Keeper is not open: use 'async with Keeper(...)'")
             try:
                 await db.execute("BEGIN IMMEDIATE")
                 try:
@@ -653,13 +834,43 @@ class Keeper:
     async def _refuse(
         self, db: aiosqlite.Connection, attempt: _Attempt, reason: str, error: Exception
     ) -> NoReturn:
-        await self._audit(db, attempt, allowed=False, reason=reason)
+        safe = await self._known_only(db, attempt)
+        await self._audit(db, safe, allowed=False, reason=reason)
         raise error
+
+    async def _known_only(self, db: aiosqlite.Connection, attempt: _Attempt) -> _Attempt:
+        """``attempt`` without a compartment or record that does not exist.
+
+        A well-formed name can still be a secret a model typed in the wrong place.
+        Only names the keeper knows are worth recording.
+        """
+        compartment, record_id = attempt.compartment, attempt.record_id
+        if compartment is not None:
+            cur = await db.execute(
+                "SELECT 1 FROM grants WHERE compartment=?"
+                " UNION ALL SELECT 1 FROM records WHERE compartment=? LIMIT 1",
+                (compartment, compartment),
+            )
+            if await cur.fetchone() is None:
+                compartment = None
+        if record_id is not None:
+            cur = await db.execute(
+                "SELECT compartment FROM records WHERE record_id=?", (record_id,)
+            )
+            row = await cur.fetchone()
+            if row is None or row["compartment"] != compartment:
+                record_id = None
+        return replace(attempt, compartment=compartment, record_id=record_id)
+
+    async def _require_well_formed(self, db: aiosqlite.Connection, attempt: _Attempt) -> None:
+        safe = _well_formed_only(attempt)
+        if safe != attempt:
+            await self._refuse(db, safe, _MALFORMED, CompartmentDenied(_MALFORMED))
 
     async def _can(
         self,
         db: aiosqlite.Connection,
-        assistant: str,
+        assistant: str | None,
         compartment: str | None,
         accesses: frozenset[str],
     ) -> bool:
@@ -671,13 +882,17 @@ class Keeper:
         return row is not None and row["access"] in accesses
 
     async def _require(
-        self, db: aiosqlite.Connection, attempt: _Attempt, accesses: frozenset[str], kind: str
+        self,
+        db: aiosqlite.Connection,
+        attempt: _Attempt,
+        accesses: frozenset[str],
+        kind: str,
+        *,
+        note: str = "",
     ) -> None:
         if not await self._can(db, attempt.actor, attempt.compartment, accesses):
-            error = CompartmentDenied(
-                f"{attempt.actor!r} has no {kind} grant for compartment {attempt.compartment!r}"
-            )
-            await self._refuse(db, attempt, f"no {kind} grant", error)
+            error = CompartmentDenied(f"{attempt.actor!r} has no {kind} grant for that compartment")
+            await self._refuse(db, attempt, f"no {kind} grant{note}", error)
 
     async def _record_row(
         self, db: aiosqlite.Connection, compartment: str, record_id: str
@@ -690,16 +905,37 @@ class Keeper:
     async def _open(
         self, db: aiosqlite.Connection, attempt: _Attempt, row: aiosqlite.Row
     ) -> Record:
-        pointer = _pointer(row)
-        value = _unseal(self._cipher_for, pointer.compartment, pointer.record_id, row["sealed"])
+        value = _unseal(self._cipher_for, row)
         if value is None:
+            record_id = row["record_id"]
             error = CompartmentCorrupt(
-                f"record {pointer.record_id!r} in compartment {pointer.compartment!r} cannot be"
+                f"record {record_id!r} in compartment {row['compartment']!r} cannot be"
                 " decrypted (wrong key or corrupted data)"
             )
-            corrupt = replace(attempt, record_id=pointer.record_id)
-            await self._refuse(db, corrupt, "corrupt record", error)
-        return Record(pointer=pointer, value=value)
+            await self._refuse(db, replace(attempt, record_id=record_id), "corrupt record", error)
+        return Record(pointer=_pointer(row), value=value)
+
+    async def _spend_tickets_of(
+        self, db: aiosqlite.Connection, assistant: str, compartment: str
+    ) -> None:
+        await db.execute(
+            "UPDATE tickets SET spent_at=?"
+            " WHERE requester=? AND compartment=? AND spent_at IS NULL",
+            (self._now().isoformat(), assistant, compartment),
+        )
+
+    async def _truncate_wal(self) -> bool:
+        """Empty the write-ahead log. ``False`` if another connection kept it in use."""
+        async with self._lock:
+            db = self._db
+            if db is None:
+                return False
+            try:
+                cur = await db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                row = await cur.fetchone()
+            except sqlite3.OperationalError:
+                return False
+            return row is not None and row[0] == 0
 
     async def _owner_turn_holds(self, owner_turn_id: str) -> bool:
         try:
@@ -709,14 +945,14 @@ class Keeper:
             return False
 
     async def _ticket_problem(
-        self, db: aiosqlite.Connection, ticket: aiosqlite.Row, *, confirmed: bool, now: datetime
+        self, db: aiosqlite.Connection, ticket: aiosqlite.Row, *, expired: bool, confirmed: bool
     ) -> str | None:
-        if ticket["redeemed_at"] is not None:
-            return "already redeemed"
-        if now >= datetime.fromisoformat(ticket["expires_at"]):
+        if ticket["spent_at"] is not None:
+            return "ticket spent"
+        if expired:
             return "expired"
         if not confirmed:
             return "no confirmation"
         if not await self._can(db, ticket["requester"], ticket["compartment"], _READS):
-            return "read grant revoked"
+            return "read grant gone"
         return None

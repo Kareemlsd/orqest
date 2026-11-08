@@ -9,10 +9,12 @@ type Access = Literal["read", "write", "read_write"]
 
 
 class Cipher(Protocol):
-    """Encrypts one compartment's values.
+    """Encrypts one compartment's values, and must be authenticated.
 
-    Use an authenticated cipher (``cryptography.fernet.Fernet`` fits as it is):
-    it is what turns a wrong key or altered bytes into a certain failure.
+    ``decrypt`` must raise on a wrong key or altered bytes
+    (``cryptography.fernet.Fernet`` fits as it is). Without that, only the JSON
+    envelope stands between damaged data and a garbage value, and it can be forged.
+    Give each compartment its own key.
     """
 
     def encrypt(self, data: bytes) -> bytes:
@@ -40,7 +42,8 @@ class TicketInvalid(PermissionError):
 
 
 class _Model(BaseModel):
-    # A validation error must not echo its input: the input may be a stored value.
+    # Keeps an input, which may be a stored value, out of a validation error's text.
+    # Only there: the error's errors() and json() still contain it, so never log those.
     model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
 
 
@@ -122,18 +125,21 @@ class AccessEvent(_Model):
 
     Attributes:
         at: When it happened.
-        actor: Who attempted it. For ``revoke``, the assistant losing the grant.
-        action: ``grant``, ``revoke``, ``read``, ``write``, ``prepare_release``,
-            ``redeem`` or ``leak_check``.
-        compartment: The compartment, or ``None`` for an unknown ticket.
-        record_id: The record, when the attempt concerned one.
+        actor: Who attempted it, as the caller named them. For ``revoke``, the
+            assistant losing the grant. ``None`` if the name was malformed, or for a
+            ``revoke`` that removed nothing.
+        action: ``grant``, ``revoke``, ``read``, ``write``, ``delete``,
+            ``prepare_release``, ``redeem`` or ``leak_check``.
+        compartment: The compartment. ``None`` if the name was malformed or unknown,
+            or for an unknown ticket.
+        record_id: The record, when the attempt concerned one that exists.
         allowed: Whether it went ahead. A ``leak_check`` event is a hit, so it
             reads as not allowed.
         reason: Why, in the keeper's own words. Never contains a value.
     """
 
     at: datetime
-    actor: str
+    actor: str | None
     action: str
     compartment: str | None
     record_id: str | None

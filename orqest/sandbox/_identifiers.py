@@ -25,7 +25,7 @@ def is_valid_identifier(name: str) -> bool:
     """Return ``True`` iff *name* matches the sandbox identifier grammar."""
     if not isinstance(name, str):
         return False
-    return bool(_IDENTIFIER_RE.match(name))
+    return bool(_IDENTIFIER_RE.fullmatch(name))
 
 
 def check_identifier(name: str, *, kind: str) -> None:

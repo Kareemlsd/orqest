@@ -9,7 +9,9 @@ import itertools
 import json
 import secrets
 import sqlite3
+import stat
 import tempfile
+import unicodedata
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -31,8 +33,11 @@ from orqest.compartments import (
     Record,
     TicketInvalid,
 )
+from orqest.compartments import keeper as keeper_module
 
 SECRET = "UNIQUE-SECRET-123"
+MISSING_ID = "f" * 32
+MALFORMED = "malformed name"
 
 
 class AuthenticatedCipher:
@@ -151,6 +156,7 @@ async def stored(keeper: Keeper, compartment: str = "c", assistant: str = "a") -
 
 @pytest.mark.asyncio
 async def test_read_without_grant_is_denied_and_audited(keeper: Keeper) -> None:
+    await keeper.grant("b", "c", "read", approved_by="owner")
     with pytest.raises(CompartmentDenied):
         await keeper.read("a", "c")
     event = (await keeper.audit())[0]
@@ -307,9 +313,10 @@ async def test_read_with_a_bad_limit_raises(keeper: Keeper) -> None:
 async def test_read_of_a_missing_record_raises_and_is_audited(keeper: Keeper) -> None:
     await stored(keeper)
     with pytest.raises(KeyError):
-        await keeper.read("a", "c", record_id="nope")
+        await keeper.read("a", "c", record_id=MISSING_ID)
     event = (await keeper.audit())[0]
-    assert (event.action, event.record_id, event.allowed) == ("read", "nope", False)
+    assert (event.action, event.record_id, event.allowed) == ("read", None, False)
+    assert event.reason == "no such record"
 
 
 @pytest.mark.asyncio
@@ -332,6 +339,8 @@ async def test_a_value_must_be_json_and_the_error_does_not_echo_it(keeper: Keepe
     assert caught.value.__context__ is None
     with pytest.raises(ValueError):
         await keeper.write("a", "c", "note", {"n": float("nan")})
+    with pytest.raises(ValueError):
+        await keeper.write("a", "c", "note", {"n": float("inf")})
     with pytest.raises(TypeError):
         await keeper.write("a", "c", "note", SECRET)  # type: ignore[arg-type]
     assert await keeper.pointers("c") == []
@@ -415,7 +424,17 @@ async def test_valid_json_that_is_not_a_stored_record_is_corrupt(db_path: Path) 
     cipher = XorCipher(1)
     async with make_keeper(db_path, cipher_for=lambda _: cipher) as k:
         pointer = await stored(k)
-        envelope = {"record_id": pointer.record_id, "compartment": "c", "value": [SECRET]}
+        with sqlite3.connect(db_path) as conn:
+            [created_at] = conn.execute("SELECT created_at FROM records").fetchone()
+        conn.close()
+        envelope = {
+            "record_id": pointer.record_id,
+            "compartment": "c",
+            "label": "note",
+            "created_at": created_at,
+            "created_by": "a",
+            "value": [SECRET],
+        }
         for payload in ([SECRET], {"text": SECRET}, SECRET, envelope):
             sealed = cipher.encrypt(json.dumps(payload).encode())
             sql(db_path, "UPDATE records SET sealed = ?", sealed)
@@ -515,7 +534,7 @@ async def test_an_owner_check_that_fails_is_a_denial_and_audited(db_path: Path) 
 async def test_prepare_release_of_a_missing_record_raises(keeper: Keeper) -> None:
     await stored(keeper)
     with pytest.raises(KeyError):
-        await keeper.prepare_release("a", "c", "nope", owner_turn_id="owner-1")
+        await keeper.prepare_release("a", "c", MISSING_ID, owner_turn_id="owner-1")
     assert (await keeper.audit())[0].allowed is False
 
 
@@ -726,6 +745,7 @@ async def test_leak_check_sees_nested_strings_and_skips_short_or_other_values(
 ) -> None:
     await keeper.grant("a", "c", "read_write", approved_by="owner")
     value = {"list": [{"deep": "nested-value"}], "short": "abcde", "n": 1234567, "blank": " " * 9}
+    assert not [k for k in value if len(k) >= 6]  # keys are checked too
     await keeper.write("a", "c", "first", value)
     await keeper.write("a", "c", "second", {"text": "nested-value"})
     assert await keeper.leak_check("a", "NESTED-VALUE") == ["first", "second"]
@@ -824,11 +844,11 @@ async def test_only_refusals_log_at_warning(keeper: Keeper) -> None:
         with pytest.raises(CompartmentDenied):
             await keeper.read("stranger", "c")
         with pytest.raises(KeyError):
-            await keeper.read("a", "c", record_id="nope")
+            await keeper.read("a", "c", record_id=MISSING_ID)
     finally:
         logger.remove(sink)
     assert len(warnings) == 2 and pointer.record_id not in warnings[0]
-    assert "stranger" in warnings[0] and "nope" in warnings[1]
+    assert "stranger" in warnings[0] and "no such record" in warnings[1]
 
 
 @given(value=st.text(min_size=1), key=st.text(min_size=1, max_size=5))
@@ -848,10 +868,13 @@ def test_a_records_repr_never_shows_its_value(value: str, key: str) -> None:
         assert "'r'" in shown
 
 
-def test_a_records_validation_error_does_not_echo_the_value() -> None:
+def test_a_records_validation_error_hides_the_value_only_from_its_text() -> None:
     with pytest.raises(ValidationError) as caught:
         Record(pointer="nope", value=SECRET)  # type: ignore[arg-type]
     assert SECRET not in str(caught.value)
+    # Documented limit: the structured forms still carry the input.
+    assert SECRET in repr(caught.value.errors())
+    assert SECRET in caught.value.json()
 
 
 def test_keeper_requires_a_cipher(db_path: Path) -> None:
@@ -866,3 +889,733 @@ def test_keeper_requires_an_owner_check(db_path: Path) -> None:
         Keeper(db_path, cipher_for=cipher_for)  # type: ignore[call-arg]
     with pytest.raises(TypeError):
         Keeper(db_path, cipher_for=cipher_for, is_owner_turn=None)  # type: ignore[arg-type]
+
+
+# Delete (I1)
+
+
+@pytest.mark.asyncio
+async def test_delete_removes_the_record_and_is_audited(keeper: Keeper) -> None:
+    pointer = await stored(keeper)
+    await keeper.delete("a", pointer.record_id)
+    assert await keeper.pointers("c") == []
+    assert await keeper.read("a", "c") == []
+    with pytest.raises(KeyError):
+        await keeper.read("a", "c", record_id=pointer.record_id)
+    deleted = [e for e in await keeper.audit() if e.action == "delete"]
+    assert [(e.actor, e.record_id, e.allowed) for e in deleted] == [("a", pointer.record_id, True)]
+    assert await keeper.leak_check("a", SECRET) == []
+
+
+@pytest.mark.parametrize("access", ["read", None])
+@pytest.mark.asyncio
+async def test_delete_needs_a_write_grant(keeper: Keeper, access: str | None) -> None:
+    pointer = await stored(keeper)
+    if access:
+        await keeper.grant("b", "c", access, approved_by="owner")  # type: ignore[arg-type]
+    with pytest.raises(CompartmentDenied):
+        await keeper.delete("b", pointer.record_id)
+    event = (await keeper.audit())[0]
+    assert (event.action, event.actor, event.compartment, event.record_id, event.allowed) == (
+        "delete",
+        "b",
+        "c",
+        pointer.record_id,
+        False,
+    )
+    assert await keeper.pointers("c") == [pointer]
+
+
+@pytest.mark.asyncio
+async def test_a_write_grant_elsewhere_does_not_allow_delete(keeper: Keeper) -> None:
+    pointer = await stored(keeper)
+    await keeper.grant("b", "other", "read_write", approved_by="owner")
+    with pytest.raises(CompartmentDenied):
+        await keeper.delete("b", pointer.record_id)
+
+
+@pytest.mark.asyncio
+async def test_delete_of_an_unknown_record_raises_and_is_audited(keeper: Keeper) -> None:
+    with pytest.raises(KeyError):
+        await keeper.delete("a", MISSING_ID)
+    event = (await keeper.audit())[0]
+    assert (event.action, event.record_id, event.allowed) == ("delete", None, False)
+
+
+@pytest.mark.asyncio
+async def test_delete_spends_open_tickets_on_the_record(keeper: Keeper) -> None:
+    pointer = await stored(keeper)
+    other = await keeper.write("a", "c", "other", {"t": "other-value"})
+    gone = await keeper.prepare_release("a", "c", pointer.record_id, owner_turn_id="owner-1")
+    kept = await keeper.prepare_release("a", "c", other.record_id, owner_turn_id="owner-1")
+    await keeper.delete("a", pointer.record_id)
+    with pytest.raises(TicketInvalid):
+        await keeper.redeem(gone.ticket_id, confirmed_by="me")
+    assert (await keeper.audit())[0].reason == "ticket spent"
+    assert (await keeper.redeem(kept.ticket_id, confirmed_by="me")).value == {"t": "other-value"}
+
+
+@pytest.mark.parametrize("checkpoint_first", [False, True])
+@pytest.mark.asyncio
+async def test_delete_leaves_no_bytes_in_the_file_or_wal(
+    keeper: Keeper, db_path: Path, checkpoint_first: bool
+) -> None:
+    label = "LABEL-TO-DISAPPEAR"
+    await keeper.grant("a", "c", "read_write", approved_by="owner")
+    pointer = await keeper.write("a", "c", label, {"t": SECRET})
+    kept = await keeper.write("a", "c", "KEPT-LABEL", {"t": "kept-value"})
+    with sqlite3.connect(db_path) as conn:
+        [sealed] = conn.execute(
+            "SELECT sealed FROM records WHERE record_id = ?", (pointer.record_id,)
+        ).fetchone()
+        if checkpoint_first:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    conn.close()
+    assert label.encode() in disk_bytes(db_path) and sealed in disk_bytes(db_path)
+
+    await keeper.delete("a", pointer.record_id)
+
+    on_disk = disk_bytes(db_path)
+    assert label.encode() not in on_disk
+    assert sealed not in on_disk
+    assert sealed[:32] not in on_disk
+    wal = db_path.with_name(db_path.name + "-wal")
+    assert not wal.exists() or wal.stat().st_size == 0
+    assert b"KEPT-LABEL" in on_disk
+    assert [r.pointer for r in await keeper.read("a", "c")] == [kept]
+
+
+@pytest.mark.asyncio
+async def test_the_connection_overwrites_freed_space(
+    db_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The keeper asks for it itself: some SQLite builds, Debian's included, default to on.
+    statements: list[str] = []
+    real_execute = keeper_module.aiosqlite.Connection.execute
+
+    def spying_execute(self: Any, sql: str, *args: Any, **kw: Any) -> Any:
+        statements.append(sql)
+        return real_execute(self, sql, *args, **kw)
+
+    monkeypatch.setattr(keeper_module.aiosqlite.Connection, "execute", spying_execute)
+    async with make_keeper(db_path) as k:
+        assert "PRAGMA secure_delete=ON" in statements
+        cur = await k._db.execute("PRAGMA secure_delete")  # type: ignore[union-attr]
+        assert tuple(await cur.fetchone()) == (1,)
+
+
+@pytest.mark.asyncio
+async def test_a_delete_that_cannot_purge_the_wal_raises(keeper: Keeper, db_path: Path) -> None:
+    pointer = await stored(keeper)
+    reader = sqlite3.connect(db_path, isolation_level=None)
+    reader.execute("BEGIN")
+    reader.execute("SELECT * FROM records").fetchall()
+    await keeper.write("a", "c", "newer", {"t": "newer-value"})
+    await keeper._db.execute("PRAGMA busy_timeout = 1")  # type: ignore[union-attr]
+    try:
+        with pytest.raises(RuntimeError) as caught:
+            await keeper.delete("a", pointer.record_id)
+        assert pointer.record_id in str(caught.value)
+    finally:
+        reader.execute("ROLLBACK")
+        reader.close()
+    assert [p.label for p in await keeper.pointers("c")] == ["newer"]
+
+
+# Malformed names (I2)
+
+MARK = "zqzqzq"
+BAD_NAMES = [
+    f"{MARK} with spaces",
+    f"../../{MARK}/passwd",
+    f"{MARK}\x00b",
+    f"{MARK} ",
+    f" {MARK}",
+    f"{MARK}\n",
+    MARK * 11,  # 66 characters
+    f"{MARK}\u00e9",
+    "",
+]
+
+
+def assert_refused_without_echo(
+    mark: str, error: BaseException, logs: list[str], events: list[AccessEvent], db_path: Path
+) -> None:
+    assert mark not in str(error)
+    assert mark not in "".join(logs)
+    assert mark not in repr(events)
+    assert mark.encode() not in disk_bytes(db_path)
+    assert events[0].reason == MALFORMED
+    assert events[0].allowed is False
+
+
+@pytest.mark.parametrize("bad", BAD_NAMES)
+@pytest.mark.parametrize(
+    "call",
+    [
+        pytest.param(lambda k, bad: k.read(bad, "c"), id="read-assistant"),
+        pytest.param(lambda k, bad: k.read("a", bad), id="read-compartment"),
+        pytest.param(lambda k, bad: k.write(bad, "c", "l", {"t": 1}), id="write-assistant"),
+        pytest.param(lambda k, bad: k.write("a", bad, "l", {"t": 1}), id="write-compartment"),
+        pytest.param(
+            lambda k, bad: k.prepare_release(bad, "c", MISSING_ID, owner_turn_id="owner-1"),
+            id="release-requester",
+        ),
+        pytest.param(
+            lambda k, bad: k.prepare_release("a", bad, MISSING_ID, owner_turn_id="owner-1"),
+            id="release-compartment",
+        ),
+        pytest.param(lambda k, bad: k.delete(bad, MISSING_ID), id="delete-actor"),
+        pytest.param(
+            lambda k, bad: k.grant(bad, "c", "read", approved_by="owner"), id="grant-assistant"
+        ),
+        pytest.param(
+            lambda k, bad: k.grant("a", bad, "read", approved_by="owner"), id="grant-compartment"
+        ),
+        pytest.param(lambda k, bad: k.revoke(bad, "c"), id="revoke-assistant"),
+        pytest.param(lambda k, bad: k.revoke("a", bad), id="revoke-compartment"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_malformed_name_is_refused_without_echo(
+    keeper: Keeper, db_path: Path, caplog_loguru: list[str], call: Any, bad: str
+) -> None:
+    with pytest.raises(CompartmentDenied) as caught:
+        await call(keeper, bad)
+    events = await keeper.audit()
+    assert_refused_without_echo(MARK, caught.value, caplog_loguru, events, db_path)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [SECRET, "secret with spaces 123", "ABCDEF" + "0" * 26, "f" * 31, "f" * 33, "f" * 32 + "\n"],
+)
+@pytest.mark.parametrize(
+    "call",
+    [
+        pytest.param(lambda k, bad: k.read("a", "c", record_id=bad), id="read"),
+        pytest.param(
+            lambda k, bad: k.prepare_release("a", "c", bad, owner_turn_id="owner-1"), id="release"
+        ),
+        pytest.param(lambda k, bad: k.delete("a", bad), id="delete"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_record_id_must_have_its_issued_shape(
+    keeper: Keeper, db_path: Path, caplog_loguru: list[str], call: Any, bad: str
+) -> None:
+    await stored(keeper)
+    with pytest.raises(CompartmentDenied) as caught:
+        await call(keeper, bad)
+    events = await keeper.audit()
+    # SECRET is stored encrypted, so it is not on disk either.
+    assert_refused_without_echo(bad.strip(), caught.value, caplog_loguru, events, db_path)
+    assert events[0].record_id is None
+
+
+@pytest.mark.asyncio
+async def test_a_malformed_name_nulls_only_the_malformed_fields(keeper: Keeper) -> None:
+    await keeper.grant("a", "c", "read", approved_by="owner")
+    with pytest.raises(CompartmentDenied):
+        await keeper.read("a", "not a name")
+    event = (await keeper.audit())[0]
+    assert (event.actor, event.action, event.compartment, event.record_id) == (
+        "a",
+        "read",
+        None,
+        None,
+    )
+    with pytest.raises(CompartmentDenied):
+        await keeper.read("not a name", "c")
+    event = (await keeper.audit())[0]
+    assert (event.actor, event.compartment) == (None, "c")
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        pytest.param(lambda k, s: k.read("a", s), id="read-compartment"),
+        pytest.param(lambda k, s: k.write("a", s, "l", {"t": 1}), id="write-compartment"),
+        pytest.param(
+            lambda k, s: k.prepare_release("a", s, MISSING_ID, owner_turn_id="owner-1"),
+            id="release-compartment",
+        ),
+        pytest.param(lambda k, s: k.revoke("a", s), id="revoke-compartment"),
+        pytest.param(lambda k, s: k.revoke(s, "c"), id="revoke-assistant"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_secret_shaped_like_a_name_is_not_recorded(
+    keeper: Keeper, db_path: Path, caplog_loguru: list[str], call: Any
+) -> None:
+    """SECRET passes the identifier grammar, so an unknown name must not be echoed either."""
+    await keeper.grant("a", "c", "read", approved_by="owner")
+    try:
+        await call(keeper, SECRET)
+    except CompartmentDenied as e:
+        assert SECRET not in str(e)
+    assert SECRET not in "".join(caplog_loguru)
+    assert SECRET not in repr(await keeper.audit())
+    assert SECRET.encode() not in disk_bytes(db_path)
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_record_id_is_not_echoed(keeper: Keeper, caplog_loguru: list[str]) -> None:
+    await stored(keeper)
+    secret_hex = "0123456789abcdef" * 2
+    for call in (
+        keeper.read("a", "c", record_id=secret_hex),
+        keeper.prepare_release("a", "c", secret_hex, owner_turn_id="owner-1"),
+        keeper.delete("a", secret_hex),
+    ):
+        with pytest.raises(KeyError) as caught:
+            await call
+        assert secret_hex not in str(caught.value)
+    with pytest.raises(CompartmentDenied):
+        await keeper.read("stranger", "c", record_id=secret_hex)
+    assert secret_hex not in "".join(caplog_loguru)
+    assert secret_hex not in repr(await keeper.audit())
+
+
+# Labels holding the secret (I3)
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        f"door {SECRET}",
+        SECRET,
+        SECRET.lower(),
+        "door  UNIQUE-SECRET-123 ",
+        "UNIQUE-SECRET-123".replace("-", "\uff0d"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_label_holding_the_secret_is_refused_without_echo(
+    keeper: Keeper, db_path: Path, caplog_loguru: list[str], label: str
+) -> None:
+    await keeper.grant("a", "c", "write", approved_by="owner")
+    with pytest.raises(CompartmentDenied) as caught:
+        await keeper.write("a", "c", label, {"t": SECRET})
+    assert SECRET not in str(caught.value) and label not in str(caught.value)
+    assert await keeper.pointers("c") == []
+    event = (await keeper.audit())[0]
+    assert (event.action, event.allowed) == ("write", False)
+    assert SECRET not in repr(event) and SECRET not in "".join(caplog_loguru)
+    assert SECRET.encode() not in disk_bytes(db_path)
+
+
+@pytest.mark.asyncio
+async def test_a_label_may_hold_a_short_value(keeper: Keeper) -> None:
+    await keeper.grant("a", "c", "write", approved_by="owner")
+    await keeper.write("a", "c", "abc note", {"t": "abc"})
+    assert [p.label for p in await keeper.pointers("c")] == ["abc note"]
+
+
+# Owner turn in the audit (I4)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_release_audits_a_well_formed_turn_id(keeper: Keeper) -> None:
+    pointer = await stored(keeper)
+    with pytest.raises(CompartmentDenied):
+        await keeper.prepare_release("a", "c", pointer.record_id, owner_turn_id="web-1")
+    assert "web-1" in (await keeper.audit())[0].reason
+    with pytest.raises(CompartmentDenied):
+        await keeper.prepare_release("b", "c", pointer.record_id, owner_turn_id="owner-1")
+    assert "owner-1" in (await keeper.audit())[0].reason
+    with pytest.raises(KeyError):
+        await keeper.prepare_release("a", "c", MISSING_ID, owner_turn_id="owner-1")
+    assert "owner-1" in (await keeper.audit())[0].reason
+
+
+@pytest.mark.asyncio
+async def test_a_refused_release_does_not_audit_a_malformed_turn_id(
+    keeper: Keeper, caplog_loguru: list[str]
+) -> None:
+    pointer = await stored(keeper)
+    turn = "turn id with a secret in it"
+    with pytest.raises(CompartmentDenied) as caught:
+        await keeper.prepare_release("a", "c", pointer.record_id, owner_turn_id=turn)
+    assert turn not in str(caught.value)
+    assert turn not in repr(await keeper.audit())
+    assert turn not in "".join(caplog_loguru)
+
+
+# Leak check normalization (I6)
+
+
+@pytest.mark.parametrize(
+    ("stored_text", "outgoing"),
+    [
+        pytest.param("meet at  the   old pier", "Meet at the old pier", id="stored-spacing"),
+        pytest.param("meet at the old pier", "meet  at\tthe old pier", id="outgoing-spacing"),
+        pytest.param("meet at the old pier", "meet at\n    the old\npier today", id="line-wrap"),
+        pytest.param(
+            unicodedata.normalize("NFC", "cr\u00e8me br\u00fbl\u00e9e"),
+            unicodedata.normalize("NFD", "cr\u00e8me br\u00fbl\u00e9e"),
+            id="nfc-stored-nfd-outgoing",
+        ),
+        pytest.param(
+            unicodedata.normalize("NFD", "cr\u00e8me br\u00fbl\u00e9e"),
+            unicodedata.normalize("NFC", "cr\u00e8me br\u00fbl\u00e9e"),
+            id="nfd-stored-nfc-outgoing",
+        ),
+        pytest.param("code 4417xk", "CODE \uff14\uff14\uff11\uff17XK", id="nfkc-fullwidth"),
+        pytest.param("stra\u00dfe zehn", "STRASSE ZEHN", id="casefold"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_leak_check_normalizes_both_sides(
+    keeper: Keeper, stored_text: str, outgoing: str
+) -> None:
+    await keeper.grant("a", "c", "read_write", approved_by="owner")
+    await keeper.write("a", "c", "note", {"t": stored_text})
+    assert await keeper.leak_check("a", outgoing) == ["note"]
+
+
+@pytest.mark.asyncio
+async def test_leak_check_also_checks_dict_keys(keeper: Keeper) -> None:
+    await keeper.grant("a", "c", "read_write", approved_by="owner")
+    await keeper.write("a", "c", "note", {"nested": [{"4417-XK": True}], "ab": 1})
+    assert await keeper.leak_check("a", "the 4417-xk one") == ["note"]
+    # A long ordinary key counts as well: part of the documented trade-off.
+    assert await keeper.leak_check("a", "this is nested") == ["note"]
+    assert await keeper.leak_check("a", "ab") == []
+
+
+@pytest.mark.asyncio
+async def test_leak_check_length_is_measured_after_normalizing(keeper: Keeper) -> None:
+    await keeper.grant("a", "c", "read_write", approved_by="owner")
+    await keeper.write("a", "c", "note", {"t": "a  b  c"})  # 7 raw, 5 normalized
+    assert await keeper.leak_check("a", "a b c") == []
+
+
+@pytest.mark.asyncio
+async def test_leak_check_passes_a_fragment_of_a_longer_value(keeper: Keeper) -> None:
+    """Documented limit: only the whole stored string matches."""
+    await keeper.grant("a", "c", "read_write", approved_by="owner")
+    await keeper.write("a", "c", "note", {"t": "the code is 4417-XK"})
+    assert await keeper.leak_check("a", "the code is 4417-XK") == ["note"]
+    assert await keeper.leak_check("a", "it is 4417-XK") == []
+
+
+@pytest.mark.asyncio
+async def test_leak_check_refuses_on_a_short_common_value(keeper: Keeper) -> None:
+    """Documented trade-off: a common word inside another word is still a hit."""
+    await keeper.grant("a", "c", "read_write", approved_by="owner")
+    await keeper.write("a", "c", "state", {"s": "active"})
+    assert await keeper.leak_check("a", "the plan is inactive") == ["state"]
+
+
+# Risks without a test (I8)
+
+
+@pytest.mark.asyncio
+async def test_a_row_moved_between_compartments_under_a_shared_key_is_corrupt(
+    db_path: Path,
+) -> None:
+    shared = AuthenticatedCipher(b"shared")
+    async with make_keeper(db_path, cipher_for=lambda _: shared) as k:
+        pointer = await stored(k)
+        await k.grant("a", "other", "read", approved_by="owner")
+        sql(db_path, "UPDATE records SET compartment = 'other'")
+        with pytest.raises(CompartmentCorrupt) as caught:
+            await k.read("a", "other")
+        assert_corrupt_error_is_clean(caught.value, pointer.record_id)
+
+
+@pytest.mark.parametrize("name", ["C", "c ", "%", "_", "*", "c%", "c_"])
+@pytest.mark.asyncio
+async def test_grants_match_a_compartment_exactly(keeper: Keeper, name: str) -> None:
+    await stored(keeper)
+    with pytest.raises(CompartmentDenied):
+        await keeper.read("a", name)
+    with pytest.raises(CompartmentDenied):
+        await keeper.write("a", name, "note", {"t": 1})
+
+
+@pytest.mark.parametrize("name", ["A", "a ", "%", "_", "*"])
+@pytest.mark.asyncio
+async def test_grants_match_an_assistant_exactly(keeper: Keeper, name: str) -> None:
+    await stored(keeper)
+    with pytest.raises(CompartmentDenied):
+        await keeper.read(name, "c")
+
+
+@pytest.mark.asyncio
+async def test_a_failed_open_closes_the_connection(
+    db_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path.write_bytes(b"this is not a database file" * 100)
+    closes: list[int] = []
+    real_close = keeper_module.aiosqlite.Connection.close
+
+    async def counting_close(self: Any) -> None:
+        closes.append(1)
+        await real_close(self)
+
+    monkeypatch.setattr(keeper_module.aiosqlite.Connection, "close", counting_close)
+    k = make_keeper(db_path)
+    with pytest.raises(sqlite3.DatabaseError):
+        await k.__aenter__()
+    assert closes == [1]
+    with pytest.raises(RuntimeError):
+        await k.grants_for("a")
+
+
+# Tickets die with their grant (M1)
+
+
+@pytest.mark.asyncio
+async def test_revoke_spends_open_tickets_so_a_regrant_cannot_revive_them(keeper: Keeper) -> None:
+    pointer = await stored(keeper)
+    ticket = await keeper.prepare_release("a", "c", pointer.record_id, owner_turn_id="owner-1")
+    await keeper.revoke("a", "c")
+    await keeper.grant("a", "c", "read_write", approved_by="owner")
+    with pytest.raises(TicketInvalid):
+        await keeper.redeem(ticket.ticket_id, confirmed_by="me")
+
+
+@pytest.mark.asyncio
+async def test_revoke_leaves_other_assistants_tickets_alone(keeper: Keeper) -> None:
+    pointer = await stored(keeper)
+    await keeper.grant("b", "c", "read", approved_by="owner")
+    ticket = await keeper.prepare_release("b", "c", pointer.record_id, owner_turn_id="owner-1")
+    await keeper.revoke("a", "c")
+    assert (await keeper.redeem(ticket.ticket_id, confirmed_by="me")).value == {"text": SECRET}
+
+
+@pytest.mark.asyncio
+async def test_a_downgrade_to_write_spends_open_tickets(keeper: Keeper) -> None:
+    pointer = await stored(keeper)
+    ticket = await keeper.prepare_release("a", "c", pointer.record_id, owner_turn_id="owner-1")
+    await keeper.grant("a", "c", "write", approved_by="owner")
+    await keeper.grant("a", "c", "read", approved_by="owner")
+    with pytest.raises(TicketInvalid):
+        await keeper.redeem(ticket.ticket_id, confirmed_by="me")
+
+
+# Integrity of the row (M2) and timestamps (M4)
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [
+        ("label", "another label"),
+        ("created_by", "somebody-else"),
+        ("created_at", "2020-01-01T00:00:00+00:00"),
+        ("created_at", "not a time"),
+        ("record_id", MISSING_ID),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_tampered_row_is_corrupt(
+    keeper: Keeper, db_path: Path, column: str, value: str
+) -> None:
+    await stored(keeper)
+    sql(db_path, f"UPDATE records SET {column} = ?", value)  # noqa: S608
+    with pytest.raises(CompartmentCorrupt) as caught:
+        await keeper.read("a", "c")
+    assert SECRET not in str(caught.value)
+    assert caught.value.__context__ is None
+    event = (await keeper.audit())[0]
+    assert (event.action, event.allowed, event.reason) == ("read", False, "corrupt record")
+
+
+@pytest.mark.asyncio
+async def test_a_bad_timestamp_in_pointers_names_the_record(keeper: Keeper, db_path: Path) -> None:
+    pointer = await stored(keeper)
+    sql(db_path, "UPDATE records SET created_at = 'not a time'")
+    with pytest.raises(CompartmentCorrupt) as caught:
+        await keeper.pointers("c")
+    assert pointer.record_id in str(caught.value)
+    assert caught.value.__context__ is None
+
+
+@pytest.mark.asyncio
+async def test_bad_timestamps_in_grants_and_audit_are_corrupt(
+    keeper: Keeper, db_path: Path
+) -> None:
+    await stored(keeper)
+    sql(db_path, "UPDATE grants SET at = 'not a time'")
+    with pytest.raises(CompartmentCorrupt):
+        await keeper.grants_for("a")
+    sql(db_path, "UPDATE audit SET at = 'not a time'")
+    with pytest.raises(CompartmentCorrupt):
+        await keeper.audit()
+
+
+@pytest.mark.parametrize("bad", ["not a time", "2026-11-08T12:00:00"])
+@pytest.mark.asyncio
+async def test_a_bad_ticket_timestamp_is_corrupt_and_audited(
+    keeper: Keeper, db_path: Path, bad: str
+) -> None:
+    pointer = await stored(keeper)
+    ticket = await keeper.prepare_release("a", "c", pointer.record_id, owner_turn_id="owner-1")
+    sql(db_path, "UPDATE tickets SET expires_at = ?", bad)
+    with pytest.raises(CompartmentCorrupt) as caught:
+        await keeper.redeem(ticket.ticket_id, confirmed_by="me")
+    assert pointer.record_id in str(caught.value)
+    event = (await keeper.audit())[0]
+    assert (event.action, event.allowed) == ("redeem", False)
+
+
+# Closing and opening (M7, M8, M10)
+
+
+@pytest.mark.asyncio
+async def test_close_lets_in_flight_work_finish(db_path: Path) -> None:
+    k = make_keeper(db_path)
+    await k.__aenter__()
+    await k.grant("a", "c", "read_write", approved_by="owner")
+    writes = [asyncio.create_task(k.write("a", "c", f"n{i}", {"i": i})) for i in range(5)]
+    await asyncio.sleep(0)
+    await k.__aexit__(None, None, None)
+    results = await asyncio.gather(*writes, return_exceptions=True)
+    assert all(isinstance(r, Pointer) for r in results), results
+    async with make_keeper(db_path) as again:
+        assert len(await again.pointers("c")) == 5
+
+
+@pytest.mark.asyncio
+async def test_work_queued_behind_a_close_raises_not_open(db_path: Path) -> None:
+    k = make_keeper(db_path)
+    await k.__aenter__()
+    closing = asyncio.create_task(k.__aexit__(None, None, None))
+    await asyncio.sleep(0)
+    late = asyncio.create_task(k.grants_for("a"))
+    await closing
+    with pytest.raises(RuntimeError, match="not open"):
+        await late
+
+
+@pytest.mark.asyncio
+async def test_first_open_retries_while_the_file_is_locked(
+    db_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(keeper_module, "_BUSY_TIMEOUT_S", 0.001)
+    holder = sqlite3.connect(db_path, isolation_level=None)
+    holder.execute("CREATE TABLE occupying (x)")
+    holder.execute("BEGIN EXCLUSIVE")
+    asyncio.get_running_loop().call_later(0.15, holder.execute, "COMMIT")
+    try:
+        async with make_keeper(db_path) as k:
+            assert await k.grants_for("a") == []
+    finally:
+        holder.close()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_first_opens_all_succeed(db_path: Path) -> None:
+    keepers = [make_keeper(db_path) for _ in range(8)]
+    await asyncio.gather(*(k.__aenter__() for k in keepers))
+    try:
+        for k in keepers:
+            assert await k.grants_for("a") == []
+    finally:
+        await asyncio.gather(*(k.__aexit__(None, None, None) for k in keepers))
+
+
+@pytest.mark.asyncio
+async def test_a_file_from_a_newer_version_is_refused_and_left_alone(db_path: Path) -> None:
+    sql(db_path, "PRAGMA user_version = 99")
+    k = make_keeper(db_path)
+    with pytest.raises(RuntimeError, match="99"):
+        await k.__aenter__()
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone() == (99,)
+        assert conn.execute("SELECT count(*) FROM sqlite_master").fetchone() == (0,)
+    conn.close()
+
+
+@pytest.mark.asyncio
+async def test_an_open_stamps_a_fresh_file_only(db_path: Path) -> None:
+    async with make_keeper(db_path):
+        pass
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone() == (keeper_module.SCHEMA_VERSION,)
+    conn.close()
+
+
+@pytest.mark.asyncio
+async def test_the_database_files_are_private(db_path: Path) -> None:
+    db_path.touch(mode=0o644)
+    db_path.chmod(0o644)
+    async with make_keeper(db_path) as k:
+        await stored(k)
+        assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
+        wal = db_path.with_name(db_path.name + "-wal")
+        assert stat.S_IMODE(wal.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {1: "x"},
+        {"nested": {2: "x"}},
+        {"list": [{None: "x"}]},
+        {True: "x"},
+        {"t": ("not", "json")},
+    ],
+)
+@pytest.mark.asyncio
+async def test_non_json_shapes_are_rejected_not_coerced(
+    keeper: Keeper, value: dict[Any, Any]
+) -> None:
+    await keeper.grant("a", "c", "read_write", approved_by="owner")
+    with pytest.raises(ValueError):
+        await keeper.write("a", "c", "note", value)
+    assert await keeper.pointers("c") == []
+
+
+@pytest.mark.asyncio
+async def test_cipher_failures_log_only_the_exception_type(
+    db_path: Path, caplog_loguru: list[str]
+) -> None:
+    class Loud:
+        def encrypt(self, data: bytes) -> bytes:
+            raise OverflowError(f"cannot encrypt {data!r}")
+
+        def decrypt(self, data: bytes) -> bytes:
+            raise ZeroDivisionError(f"cannot decrypt {SECRET}")
+
+    async with make_keeper(db_path) as k:
+        pointer = await stored(k)
+    async with make_keeper(db_path, cipher_for=lambda _: Loud()) as k:
+        with pytest.raises(RuntimeError):
+            await k.write("a", "c", "note", {"text": SECRET})
+        with pytest.raises(CompartmentCorrupt):
+            await k.read("a", "c")
+    logs = "".join(caplog_loguru)
+    assert "OverflowError" in logs and "ZeroDivisionError" in logs
+    assert pointer.record_id in logs
+    assert SECRET not in logs
+
+
+# Private refusal type (M9)
+
+
+@pytest.mark.asyncio
+async def test_a_stray_key_error_rolls_back(keeper: Keeper) -> None:
+    await stored(keeper)
+    before = len(await keeper.audit(limit=1000))
+    with pytest.raises(KeyError):
+        async with keeper._transaction() as db:
+            await db.execute(
+                "INSERT INTO audit (at, actor, action, allowed, reason)"
+                " VALUES ('x', 'x', 'x', 0, 'x')"
+            )
+            raise KeyError("a bug, not a refusal")
+    assert len(await keeper.audit(limit=1000)) == before
+
+
+@pytest.mark.asyncio
+async def test_redeem_refuses_when_the_grant_is_missing_however_it_went(
+    keeper: Keeper, db_path: Path
+) -> None:
+    pointer = await stored(keeper)
+    ticket = await keeper.prepare_release("a", "c", pointer.record_id, owner_turn_id="owner-1")
+    sql(db_path, "DELETE FROM grants")
+    with pytest.raises(TicketInvalid):
+        await keeper.redeem(ticket.ticket_id, confirmed_by="me")
