@@ -52,7 +52,7 @@ Hand-typed components for common UI patterns:
 - `ChecklistComponent` — items with a checked flag
 - `TimelineComponent` — dated events in order
 - `MapComponent` — markers, an optional center and a zoom level
-- `MediaComponent` — image, video or audio by URL
+- `MediaComponent` — image, video or audio by URL (`https://` only)
 
 ### Layer 2 — Declarative grammars
 
@@ -195,9 +195,9 @@ Views are events too: `ui.view.init` carries the full tree, `ui.view.delta` carr
 
 What a frontend can rely on when it renders views from the event stream (as emitted by `orqest.assistants`):
 
-- **Event shapes.** `ui.view.init`: `{"address", "view", "version", "seq", "tree"}`, where `tree` is `ResolvedView.tree` (a `layout` component whose `data.children` nests the rest). `ui.view.delta`: `{"address", "view", "version", "seq", "deltas"}`, where `deltas` is a list of `UIDeltaEvent` dicts with `op` `"replace"` (`path` = a top-level data key, `value` = its new value) or `"remove"` (`path` = the key to drop). `ui.view.escape_hatch`: `{"address", "view", "node_id"}`.
-- **Ordering with `seq`.** `seq` counts events per `(address, view)`, grows by one per event and never goes back within a process. An init starts a new base. Keep the last `seq` applied per view: drop an event whose `seq` is not larger (you already have it), let an init replace the tree, and apply a delta only when its `seq` is exactly last + 1. Any other delta (a gap) means you missed something: refetch the snapshot.
-- **Subscribe, then snapshot.** Subscribe to the stream first, then fetch the snapshot (`AssistantRuntime.render_view(address, name)` returns a `ViewSnapshot` with `resolved` and `seq`), then process buffered and new events with the rule above. A snapshot with `seq` 0 was never emitted; the next event for that view is an init.
+- **Event shapes.** `ui.view.init`: `{"address", "view", "version", "seq", "tree"}`, where `tree` is `ResolvedView.tree` (a `layout` component whose `data.children` nests the rest). `ui.view.delta`: `{"address", "view", "version", "seq", "deltas"}`, where `deltas` is a list of `UIDeltaEvent` dicts with `op` `"replace"` (`path` = a top-level data key, `value` = its new value) or `"remove"` (`path` = the key to drop). `ui.view.remove`: `{"address", "view", "seq"}`, sent when a view no longer exists (for example after a rollback): drop that view and its last `seq`. `ui.view.escape_hatch`: `{"address", "view", "node_id"}`.
+- **Ordering with `seq`.** `seq` counts events per `(address, view)`, grows by one per event and never goes back within a process. Seq restarts with the server process — reset your last seq on reconnect. An init starts a new base. Keep the last `seq` applied per view: drop an event whose `seq` is not larger (you already have it), let an init replace the tree, and apply a delta only when its `seq` is exactly last + 1. Any other delta (a gap) means you missed something: refetch the snapshot.
+- **Subscribe, then snapshot.** Subscribe to the stream first, then fetch the snapshot (`AssistantRuntime.render_view(address, name)` returns a `ViewSnapshot` with `resolved` and `seq`), then process buffered and new events with the rule above. A snapshot with `seq` 0 was never emitted; the next event for that view is an init. A snapshot may predate an event already delivered to you — keep that event and re-apply it by the seq rule.
 - **Applying deltas.** A delta targets the tree node whose `component_id` matches and replaces or removes one key of its `data`. It never touches a layout's `children`: structure changes always arrive as an init. A delta whose `component_id` is unknown, or whose `component_type` differs from that node's, means you are out of sync: refetch the snapshot (`apply_deltas` raising is the reference form of this signal).
 - **Layout.** Honour a layout's `direction` and `grid_columns` as intent. Ignore `gap` and `align`: the renderer owns spacing. Hints (`metadata["hints"]`) are presentation intent too.
 - **`version`.** Informational (the spec's version); ordering comes from `seq`.

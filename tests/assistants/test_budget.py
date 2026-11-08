@@ -221,6 +221,37 @@ def test_budget_validation():
     assert BUDGET_EXHAUSTED == "daily token budget exhausted"
 
 
+def test_budget_tz_directory_name_is_a_value_error():
+    """A tzdata directory ("Europe") raises IsADirectoryError inside ZoneInfo: still ValueError."""
+    with pytest.raises(ValueError, match="budget_tz"):
+        UsageLedger(None, "Europe")
+
+
+@pytest.mark.asyncio
+async def test_budget_block_warns_once_per_day(tmp_path):
+    warnings: list[str] = []
+    sink = logger.add(lambda m: warnings.append(str(m)), level="WARNING")
+    spender, clock = Spender(), Clock(T0)
+    try:
+        async with _rt(tmp_path, spender, clock, daily_token_budget=100) as rt:
+            await rt.create("swimming", _spec())
+            await rt.send("t", "swimming", "nudge", {})
+            assert await rt.tick() == 1
+            await rt.send("t", "swimming", "nudge", {})
+            for _ in range(3):
+                assert await rt._due_runnable(T0) == []
+            held = [w for w in warnings if "not run" in w]
+            assert len(held) == 1
+            clock.now = NEXT_DAY
+            assert await rt.tick() == 1  # runs, spends the new day's budget
+            await rt.send("t", "swimming", "nudge", {})
+            for _ in range(3):
+                assert await rt._due_runnable(NEXT_DAY) == []
+            assert len([w for w in warnings if "not run" in w]) == 2
+    finally:
+        logger.remove(sink)
+
+
 @pytest.mark.asyncio
 async def test_cancelled_run_is_still_charged(tmp_path):
     """A real cancellation charges what the run used, and the CancelledError propagates."""
@@ -244,11 +275,12 @@ async def test_cancelled_run_is_still_charged(tmp_path):
     async with rt:
         await rt.create("swimming", _spec())
         mid = await rt.send("t", "swimming", "nudge", {})
-        tick = asyncio.create_task(rt.tick())
+        worker = asyncio.create_task(rt._run_recipient("swimming", T0))
         await asyncio.wait_for(in_second_request.wait(), 2)
-        tick.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(tick, 2)
+        worker.cancel()
+        with pytest.raises(asyncio.CancelledError):  # a swallowed cancel would return instead
+            await asyncio.wait_for(worker, 2)
+        assert worker.cancelled()
         assert rt._budget.used("swimming", T0) == 75
         assert (await rt.inbox.get(mid)).status == "processing"  # recovered on next start
 

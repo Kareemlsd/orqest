@@ -45,7 +45,11 @@ class UsageLedger:
             raise ValueError("daily_token_budget must be >= 1 or None")
         try:
             self._tz = ZoneInfo(tz)
-        except (ZoneInfoNotFoundError, ValueError) as exc:
+        except (
+            ZoneInfoNotFoundError,
+            ValueError,
+            OSError,
+        ) as exc:  # OSError: e.g. a tzdata directory
             raise ValueError(f"unknown budget_tz {tz!r}") from exc
         self._default = default_budget
         self._used: dict[str, tuple[str, int]] = {}  # address -> (day, tokens)
@@ -71,6 +75,11 @@ class UsageLedger:
         if budget is not None and self.used(record.address, now) >= budget:
             return BUDGET_EXHAUSTED
         return None
+
+    def warn_key(self, address: str, reason: str | None, now: datetime) -> tuple[str, ...]:
+        """Key under which a blocked recipient is logged once: per day for the budget reason."""
+        day = self.day(now) if reason == BUDGET_EXHAUSTED else ""
+        return (address, reason or "", day)
 
     def exhausted_event(self, record: AssistantRecord, now: datetime) -> dict[str, Any] | None:
         """Data for ``assistant.budget.exhausted``, the first time per address per day.

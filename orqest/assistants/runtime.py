@@ -182,7 +182,7 @@ class AssistantRuntime:
         self._views: ViewStore | None = None
         self._handlers: dict[str, CodeHandler] = {}
         self._locks: dict[str, asyncio.Lock] = {}
-        self._warned_blockers: set[tuple[str, str]] = set()
+        self._warned_blockers: set[tuple[str, ...]] = set()
 
     async def __aenter__(self) -> Self:
         """Open the database and recover messages interrupted by a crash.
@@ -641,7 +641,7 @@ class AssistantRuntime:
         """Fire due wakes, then list the runnable recipients that have due messages.
 
         A due llm recipient blocked (see :meth:`_llm_blocker`) is skipped and
-        logged once per ``(address, reason)``.
+        logged once per ``(address, reason)`` (per day for the budget).
         """
         db, inbox, store = self._conn()
         async with transaction(db):
@@ -655,8 +655,9 @@ class AssistantRuntime:
                     await self._emit("assistant.budget.exhausted", r.address, exhausted)
                 reason = self._llm_blocker(r, now)
                 # Its messages wait until it can run; say so once, not every poll.
-                if reason is not None and (r.address, reason) not in self._warned_blockers:
-                    self._warned_blockers.add((r.address, reason))
+                key = self._budget.warn_key(r.address, reason, now)
+                if reason is not None and key not in self._warned_blockers:
+                    self._warned_blockers.add(key)
                     logger.warning("assistant {a} not run: {r}", a=r.address, r=reason)
         return [r.address for r in records if r is not None and self._runnable(r, now)]
 
@@ -667,7 +668,7 @@ class AssistantRuntime:
         return lock
 
     def _runnable(self, record: AssistantRecord | None, now: datetime) -> bool:
-        """Whether this runtime can run ``record`` now (active and has a driver)."""
+        """Whether ``record`` can run now: active, has a driver, llm not blocked or over budget."""
         if record is None or record.status != "active":
             return False
         if record.kind == "code":
