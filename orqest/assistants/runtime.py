@@ -18,7 +18,7 @@ from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.usage import RunUsage, UsageLimits
 
 from orqest.assistants._db import open_db, transaction
-from orqest.assistants.budget import BudgetExceeded, UsageLedger, run_limits
+from orqest.assistants.budget import BUDGET_EXHAUSTED, BudgetExceeded, UsageLedger, run_limits
 from orqest.assistants.context import (
     CodeHandler,
     WakeContext,
@@ -757,12 +757,26 @@ class AssistantRuntime:
         messages; tools reject other targets, and the commit re-checks. With
         a daily budget, the run's ``total_tokens_limit`` is what remains of
         it today (capped by the configured ``usage_limits``); a run stopped
-        by that limit raises :class:`~orqest.assistants.budget.BudgetExceeded`,
-        which releases the batch instead of failing it (see :meth:`_fail`).
+        by that limit is charged at once and, if the charge was stored, raises
+        :class:`~orqest.assistants.budget.BudgetExceeded`, which releases the
+        batch instead of failing it (see :meth:`_fail`). An unstored charge
+        cannot be relied on to hold the batch, so the attempt then counts.
         """
         factory, spec, address = self._factory, record.spec, record.address
         outputs: list[BaseModel] = []
         usage, names = RunUsage(), []  # usage accumulates in place, even if the run raises
+        charged: list[bool] = []  # [stored?] once the run's usage was charged
+
+        async def charge() -> bool:
+            """Charge the run's usage once; whether it was stored."""
+            if not charged:
+                try:
+                    await self._record_usage(address, usage)
+                    charged.append(True)
+                except Exception as exc:
+                    logger.warning("usage recording for {a} failed: {e!r}", a=address, e=exc)
+                    charged.append(False)
+            return charged[0]
 
         async def run(ctx: WakeContext) -> None:
             if factory is None or spec is None:  # excluded by _runnable; fail, never wedge
@@ -794,6 +808,7 @@ class AssistantRuntime:
                     budget_limit is not None
                     and usage.total_tokens > budget_limit
                     and budget_limit < (self._budget.budget_for(record) or 0)
+                    and await charge()  # stored: the budget blocker will hold the batch
                 ):
                     raise BudgetExceeded(
                         f"run used {usage.total_tokens} tokens; {budget_limit} were left"
@@ -806,10 +821,7 @@ class AssistantRuntime:
         try:
             completed = await self._execute(record, batch, run)
         finally:  # failed and cancelled runs are charged too; a CancelledError propagates
-            try:
-                await self._record_usage(address, usage)
-            except Exception as exc:
-                logger.warning("usage recording for {a} failed: {e!r}", a=address, e=exc)
+            await charge()
         if completed:
             await remember_run(self._memory, address, batch, outputs[0])
             data = usage_event_data(address, len(batch), names[0], usage)
@@ -975,7 +987,7 @@ class AssistantRuntime:
             logger.warning("assistant {a} run stopped: {e}", a=address, e=exc)
             async with transaction(db):
                 for msg in batch:
-                    await inbox.release(msg.id)
+                    await inbox.release(msg.id, note=f"held: {BUDGET_EXHAUSTED}")
             return
         error = f"{type(exc).__name__}: {exc}"
         now = self._clock()

@@ -8,7 +8,7 @@ from loguru import logger
 from pydantic import ValidationError
 from pydantic_ai.messages import ModelResponse, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.usage import RequestUsage, UsageLimits
+from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 
 from orqest.assistants import AssistantRuntime
 from orqest.assistants.budget import BUDGET_EXHAUSTED, UsageLedger, run_limits
@@ -151,7 +151,8 @@ async def test_record_usage_failure_does_not_fail_commit(tmp_path):
             mid = await rt.send("t", "swimming", "nudge", {})
             assert await rt.tick() == 1
             assert (await rt.inbox.get(mid)).status == "done"
-            assert rt._budget.used("swimming", T0) == 0  # nothing mirrored
+            # not stored, but mirrored in memory so the budget still holds in-process
+            assert rt._budget.used("swimming", T0) == 150
     finally:
         logger.remove(sink)
     assert any("usage recording for swimming failed" in w for w in warnings)
@@ -393,6 +394,7 @@ async def test_budget_binds_inside_a_run_and_holds_without_burning_attempts(tmp_
         assert (limits_used[1].request_limit, limits_used[1].tool_calls_limit) == (20, 40)
         msg = await rt.inbox.get(mid)
         assert (msg.status, msg.attempts) == ("pending", 0)  # the attempt is not counted
+        assert msg.last_error == "held: daily token budget exhausted"
         assert rt._budget.used("swimming", T0) == 1100  # the failed run is charged
         for _ in range(4):  # more ticks than max_attempts: held, never dead-lettered
             assert await rt.tick() == 0
@@ -410,6 +412,8 @@ async def test_budget_binds_inside_a_run_and_holds_without_burning_attempts(tmp_
 
 @pytest.mark.asyncio
 async def test_configured_request_limit_still_counts_an_attempt(tmp_path):
+    """With today's budget partly spent (so a budget stop would be released), a
+    configured request limit is still an ordinary, counted failure."""
     model, clock = TwoStep(per_request=10), Clock(T0)
     rt = AssistantRuntime(
         tmp_path / "r.db",
@@ -418,10 +422,11 @@ async def test_configured_request_limit_still_counts_an_attempt(tmp_path):
         model=FunctionModel(model.respond),
         clock=clock,
         usage_limits=UsageLimits(request_limit=1),
-        daily_token_budget=10_000,
+        daily_token_budget=1000,
     )
     async with rt:
         await rt.create("swimming", _spec())
+        await rt._record_usage("swimming", RunUsage(input_tokens=500))
         mid = await rt.send("t", "swimming", "nudge", {})
         assert await rt.tick() == 0
         msg = await rt.inbox.get(mid)
@@ -450,3 +455,32 @@ async def test_run_bigger_than_a_whole_days_budget_fails_like_any_run(tmp_path):
         assert (msg.status, msg.attempts) == ("failed", 1)
         assert "total_tokens_limit of 150" in msg.last_error
         assert rt._budget.used("swimming", T0) == 200
+
+
+@pytest.mark.asyncio
+async def test_budget_stop_counts_the_attempt_when_usage_cannot_be_recorded(tmp_path):
+    """Release relies on the charge to hold the message; unrecorded, the attempt counts."""
+    model, clock = TwoStep(per_request=400), Clock(T0)
+    rt = AssistantRuntime(
+        tmp_path / "r.db",
+        factory=AgentFactory(),
+        contracts=_contracts(),
+        model=FunctionModel(model.respond),
+        clock=clock,
+        max_attempts=5,
+        backoff_base_s=0.0,
+    )
+    async with rt:
+        await rt.create("swimming", _spec(daily_token_budget=1000))
+        await rt.send("t", "swimming", "nudge", {})
+        assert await rt.tick() == 1  # 800 of 1000 used
+        await rt._db.execute("DROP TABLE usage")  # the ledger write now fails
+        model.per_request = 150
+        mid = await rt.send("t", "swimming", "nudge", {})
+        for _ in range(6):
+            assert await rt.tick() == 0
+        assert model.runs == 2  # one paid run, then held by the in-memory mirror
+        msg = await rt.inbox.get(mid)
+        assert (msg.status, msg.attempts) == ("pending", 1)
+        assert "total_tokens_limit of 200" in msg.last_error
+        assert rt._budget.used("swimming", T0) == 1100

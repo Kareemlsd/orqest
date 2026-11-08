@@ -175,3 +175,13 @@ async def test_update_state_that_changes_nothing_says_so(tmp_path, patch):
     content, state = await _update_state_result(tmp_path, patch)
     assert content == UNCHANGED
     assert state == {"sessions_done": 0}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("old", "new"), [(1, True), (0, False), (1, 1.0)])
+async def test_update_state_compares_values_as_json(tmp_path, old, new):
+    content, state = await _update_state_result(
+        tmp_path, {"flag": new}, initial={"sessions_done": 0, "flag": old}
+    )
+    assert content == "updated: flag"
+    assert state["flag"] == new and type(state["flag"]) is type(new)

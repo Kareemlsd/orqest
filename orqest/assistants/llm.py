@@ -54,7 +54,6 @@ UNCHANGED = (
 )
 """``update_state``'s result for a patch that changes nothing."""
 
-_MISSING = object()
 
 MAX_TOOL_NAME_CHARS = 64
 """Longest tool name model providers accept."""
@@ -203,6 +202,13 @@ def check_contract_tools(contracts: list[Contract]) -> None:
         seen[name] = contract
 
 
+def _as_json(state: dict[str, Any], key: str) -> str | None:
+    """``state[key]`` as canonical JSON (so ``True`` differs from ``1``); ``None`` if absent."""
+    if key not in state:
+        return None
+    return json.dumps(state[key], sort_keys=True, separators=(",", ":"))
+
+
 def _error(exc: Exception) -> str:
     return f"ERROR: {exc}"
 
@@ -312,7 +318,7 @@ def build_runtime_tools(
         except ValueError as exc:  # StateValidationError
             return _error(exc)
         keys = dict.fromkeys([*patch, *before, *after])
-        changed = [k for k in keys if before.get(k, _MISSING) != after.get(k, _MISSING)]
+        changed = [k for k in keys if _as_json(before, k) != _as_json(after, k)]
         return f"updated: {', '.join(changed)}" if changed else UNCHANGED
 
     async def reply_to_message(message_id: str, message_type: str, payload: dict[str, Any]) -> str:

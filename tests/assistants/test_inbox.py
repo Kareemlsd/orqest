@@ -249,6 +249,12 @@ async def test_release_returns_claim_without_counting_the_attempt(tmp_path):
                 await inbox.release(mid)
             m = await inbox.get(mid)
             assert (m.status, m.attempts, m.available_at) == ("pending", 0, NOW)
+        assert m.last_error is None
+        async with transaction(db):
+            await inbox.claim("p", NOW)
+            await inbox.release(mid, note="held: budget")
+        m = await inbox.get(mid)
+        assert (m.status, m.attempts, m.last_error) == ("pending", 0, "held: budget")
         async with transaction(db):
             with pytest.raises(KeyError):
                 await inbox.release(mid)  # not processing

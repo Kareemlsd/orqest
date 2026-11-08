@@ -152,16 +152,24 @@ class UsageLedger:
     async def record(
         self, db: aiosqlite.Connection, address: str, now: datetime, usage: RunUsage
     ) -> None:
-        """Add ``usage``'s input + output tokens to ``address``'s day, in its own transaction."""
+        """Add ``usage``'s input + output tokens to ``address``'s day, in its own transaction.
+
+        If the write fails the tokens are still added to the in-memory mirror
+        (so the budget holds in this process) and the error propagates.
+        """
         tokens = usage.input_tokens + usage.output_tokens
         if not tokens:
             return
         day = self.day(now)
-        async with transaction(db):
-            rows = await db.execute_fetchall(
-                "INSERT INTO usage(address, day, tokens) VALUES (?, ?, ?)"
-                " ON CONFLICT(address, day) DO UPDATE SET tokens = tokens + excluded.tokens"
-                " RETURNING tokens",
-                (address, day, tokens),
-            )
-        self._used[address] = (day, rows[0]["tokens"])  # mirrored only once committed
+        try:
+            async with transaction(db):
+                rows = await db.execute_fetchall(
+                    "INSERT INTO usage(address, day, tokens) VALUES (?, ?, ?)"
+                    " ON CONFLICT(address, day) DO UPDATE SET tokens = tokens + excluded.tokens"
+                    " RETURNING tokens",
+                    (address, day, tokens),
+                )
+        except Exception:
+            self._used[address] = (day, self.used(address, now) + tokens)
+            raise
+        self._used[address] = (day, rows[0]["tokens"])
