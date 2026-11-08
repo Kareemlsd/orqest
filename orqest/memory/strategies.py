@@ -80,7 +80,23 @@ class RetrievalStrategy(Protocol):
         k: int,
         filters: MemoryFilter | None,
         fts_available: bool,
-    ) -> list[aiosqlite.Row]: ...
+    ) -> list[aiosqlite.Row]:
+        ...
+
+
+def lifecycle_conditions(filters: MemoryFilter | None) -> tuple[list[str], list[Any]]:
+    """Conditions on provenance and supersession (alias ``m``).
+
+    Superseded entries are hidden unless ``filters.include_superseded``.
+    """
+    conditions: list[str] = []
+    params: list[Any] = []
+    if filters is not None and filters.provenance is not None:
+        conditions.append("m.provenance = ?")
+        params.append(filters.provenance)
+    if filters is None or not filters.include_superseded:
+        conditions.append("m.superseded_by IS NULL")
+    return conditions, params
 
 
 def _apply_common_filters(
@@ -89,10 +105,9 @@ def _apply_common_filters(
     """Build SQL conditions/params for the filter fields shared across
     strategies. Strategy-specific filters (skill_name, skill_min_version)
     are applied by the strategy itself."""
-    conditions: list[str] = []
-    params: list[Any] = []
+    conditions, params = lifecycle_conditions(filters)
     if filters is None:
-        return ["m.superseded_by IS NULL"], params
+        return conditions, params
     if filters.memory_type is not None:
         conditions.append("m.memory_type = ?")
         params.append(filters.memory_type)
@@ -105,11 +120,6 @@ def _apply_common_filters(
     if filters.min_reliability is not None:
         conditions.append("m.reliability_score >= ?")
         params.append(filters.min_reliability)
-    if filters.provenance is not None:
-        conditions.append("m.provenance = ?")
-        params.append(filters.provenance)
-    if not filters.include_superseded:
-        conditions.append("m.superseded_by IS NULL")
     return conditions, params
 
 
@@ -141,10 +151,14 @@ class SemanticStrategy:
         conditions, params = _apply_common_filters(filters)
 
         if self._embedder is not None:
-            return await self._recall_by_embedding(db, query, k, conditions, params, self._embedder)
+            return await self._recall_by_embedding(
+                db, query, k, conditions, params, self._embedder
+            )
 
         if fts_available:
-            conditions.append("m.id IN (SELECT id FROM memories_fts WHERE content MATCH ?)")
+            conditions.append(
+                "m.id IN (SELECT id FROM memories_fts WHERE content MATCH ?)"
+            )
             params.append(f'"{query}"')
         else:
             conditions.append("m.content LIKE ?")
@@ -219,7 +233,9 @@ class EpisodicStrategy:
         conditions, params = _apply_common_filters(filters)
 
         if fts_available:
-            conditions.append("m.id IN (SELECT id FROM memories_fts WHERE content MATCH ?)")
+            conditions.append(
+                "m.id IN (SELECT id FROM memories_fts WHERE content MATCH ?)"
+            )
             params.append(f'"{query}"')
         else:
             conditions.append("m.content LIKE ?")
@@ -281,7 +297,9 @@ class ProceduralStrategy:
 
         # skill_name / skill_min_version
         if filters is not None and filters.skill_name is not None:
-            conditions.append("json_extract(m.structured_content, '$.name') = ?")
+            conditions.append(
+                "json_extract(m.structured_content, '$.name') = ?"
+            )
             params.append(filters.skill_name)
         if filters is not None and filters.skill_min_version is not None:
             conditions.append(
@@ -318,15 +336,17 @@ class ProceduralStrategy:
 
         # Fuzzy fallback: pull up to 20 procedural triggers, ask the
         # judge to pick matches, return those.
-        candidate_sql = """
+        life_conditions, life_params = lifecycle_conditions(filters)
+        candidate_where = " AND ".join(
+            ["m.memory_type = 'procedural'", "m.structured_content IS NOT NULL", *life_conditions]
+        )
+        candidate_sql = f"""
             SELECT * FROM memories m
-            WHERE m.memory_type = 'procedural'
-              AND m.structured_content IS NOT NULL
-              AND m.superseded_by IS NULL
+            WHERE {candidate_where}
             ORDER BY m.last_accessed DESC
             LIMIT 20
-        """
-        cursor = await db.execute(candidate_sql)
+        """  # noqa: S608
+        cursor = await db.execute(candidate_sql, life_params)
         candidates = list(await cursor.fetchall())
         if not candidates:
             return []

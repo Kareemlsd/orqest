@@ -195,6 +195,8 @@ class CorrigibleMemory(MemoryStore, Protocol):
         Raises:
             ProvenanceConflict: ``old`` was user-stated and ``new`` is inferred.
             KeyError: ``old_id`` is unknown.
+            ValueError: ``new.id`` equals ``old_id`` or is already stored,
+                ``new.superseded_by`` is set, or ``old`` is already superseded.
         """
         ...
 
@@ -203,5 +205,5 @@ class CorrigibleMemory(MemoryStore, Protocol):
         ...
 
     async def forget_all_versions(self, entry_id: str) -> int:
-        """Delete every version in the chain; return how many were deleted."""
+        """Delete every version connected to ``entry_id``; return how many were deleted."""
         ...
