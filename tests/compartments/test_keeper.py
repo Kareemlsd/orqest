@@ -1004,22 +1004,160 @@ async def test_the_connection_overwrites_freed_space(
         assert tuple(await cur.fetchone()) == (1,)
 
 
-@pytest.mark.asyncio
-async def test_a_delete_that_cannot_purge_the_wal_raises(keeper: Keeper, db_path: Path) -> None:
-    pointer = await stored(keeper)
+def hold_a_reader(db_path: Path) -> sqlite3.Connection:
+    """A connection on an old snapshot, which keeps the log from being truncated."""
     reader = sqlite3.connect(db_path, isolation_level=None)
     reader.execute("BEGIN")
     reader.execute("SELECT * FROM records").fetchall()
-    await keeper.write("a", "c", "newer", {"t": "newer-value"})
-    await keeper._db.execute("PRAGMA busy_timeout = 1")  # type: ignore[union-attr]
+    return reader
+
+
+def wal_size(db_path: Path) -> int:
+    wal = db_path.with_name(db_path.name + "-wal")
+    return wal.stat().st_size if wal.exists() else 0
+
+
+@pytest.mark.asyncio
+async def test_a_delete_with_a_busy_log_succeeds_and_says_the_purge_is_pending(
+    keeper: Keeper, db_path: Path
+) -> None:
+    warnings: list[str] = []
+    sink = logger.add(lambda m: warnings.append(str(m)), level="WARNING", format="{message}")
+    await keeper.grant("a", "c", "read_write", approved_by="owner")
+    pointer = await keeper.write("a", "c", "LABEL-TO-DISAPPEAR", {"t": SECRET})
+    reader = hold_a_reader(db_path)
     try:
-        with pytest.raises(RuntimeError) as caught:
-            await keeper.delete("a", pointer.record_id)
-        assert pointer.record_id in str(caught.value)
+        await keeper.delete("a", pointer.record_id)  # the row is gone: this must not raise
+        assert await keeper.pointers("c") == []
+        event = (await keeper.audit())[0]
+        assert (event.action, event.record_id, event.allowed) == (
+            "delete",
+            pointer.record_id,
+            True,
+        )
+        assert "purge pending" in event.reason
+        pending = [w for w in warnings if "purge pending" in w]
+        assert len(pending) == 1 and pointer.record_id in pending[0]
+        assert b"LABEL-TO-DISAPPEAR" in disk_bytes(db_path)  # honest: still there
     finally:
         reader.execute("ROLLBACK")
         reader.close()
-    assert [p.label for p in await keeper.pointers("c")] == ["newer"]
+        logger.remove(sink)
+    await keeper.write("a", "c", "later", {"t": "later-value"})
+    assert b"LABEL-TO-DISAPPEAR" not in disk_bytes(db_path)
+    assert wal_size(db_path) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_delete_never_raises_after_its_commit(
+    keeper: Keeper, db_path: Path, monkeypatch: pytest.MonkeyPatch, caplog_loguru: list[str]
+) -> None:
+    await keeper.grant("a", "c", "read_write", approved_by="owner")
+    pointer = await keeper.write("a", "c", "note", {"t": SECRET})
+    real_audit = keeper._audit
+
+    async def failing_audit(db: Any, attempt: Any, *, allowed: bool, reason: str) -> None:
+        if "purge pending" in reason:
+            raise sqlite3.OperationalError("database is locked")
+        await real_audit(db, attempt, allowed=allowed, reason=reason)
+
+    monkeypatch.setattr(keeper, "_audit", failing_audit)
+    reader = hold_a_reader(db_path)
+    try:
+        await keeper.delete("a", pointer.record_id)
+    finally:
+        reader.execute("ROLLBACK")
+        reader.close()
+    assert await keeper.pointers("c") == []
+    assert any(pointer.record_id in line and "OperationalError" in line for line in caplog_loguru)
+
+
+@pytest.mark.asyncio
+async def test_a_write_still_succeeds_and_stays_pending_while_the_reader_holds(
+    keeper: Keeper, db_path: Path
+) -> None:
+    await keeper.grant("a", "c", "read_write", approved_by="owner")
+    pointer = await keeper.write("a", "c", "LABEL-TO-DISAPPEAR", {"t": SECRET})
+    reader = hold_a_reader(db_path)
+    try:
+        await keeper.delete("a", pointer.record_id)
+        await keeper.write("a", "c", "later", {"t": "later-value"})
+        assert b"LABEL-TO-DISAPPEAR" in disk_bytes(db_path)
+    finally:
+        reader.execute("ROLLBACK")
+        reader.close()
+    await keeper.write("a", "c", "later still", {"t": "still-later-value"})
+    assert b"LABEL-TO-DISAPPEAR" not in disk_bytes(db_path)
+
+
+@pytest.mark.asyncio
+async def test_a_second_delete_of_a_gone_record_retries_the_purge(
+    keeper: Keeper, db_path: Path
+) -> None:
+    await keeper.grant("a", "c", "read_write", approved_by="owner")
+    pointer = await keeper.write("a", "c", "LABEL-TO-DISAPPEAR", {"t": SECRET})
+    reader = hold_a_reader(db_path)
+    await keeper.delete("a", pointer.record_id)
+    reader.execute("ROLLBACK")
+    reader.close()
+    with pytest.raises(KeyError):
+        await keeper.delete("a", pointer.record_id)
+    assert b"LABEL-TO-DISAPPEAR" not in disk_bytes(db_path)
+
+
+@pytest.mark.asyncio
+async def test_a_later_delete_purges_an_earlier_pending_one(keeper: Keeper, db_path: Path) -> None:
+    await keeper.grant("a", "c", "read_write", approved_by="owner")
+    first = await keeper.write("a", "c", "LABEL-TO-DISAPPEAR", {"t": SECRET})
+    second = await keeper.write("a", "c", "another", {"t": "another-value"})
+    reader = hold_a_reader(db_path)
+    await keeper.delete("a", first.record_id)
+    reader.execute("ROLLBACK")
+    reader.close()
+    await keeper.delete("a", second.record_id)
+    assert b"LABEL-TO-DISAPPEAR" not in disk_bytes(db_path)
+    assert "purge pending" not in (await keeper.audit())[0].reason
+
+
+@pytest.mark.asyncio
+async def test_opening_purges_what_an_earlier_keeper_left_pending(db_path: Path) -> None:
+    """The pending state lives in memory, so a crash must not strand the bytes."""
+    async with make_keeper(db_path) as first:
+        await first.grant("a", "c", "read_write", approved_by="owner")
+        pointer = await first.write("a", "c", "LABEL-TO-DISAPPEAR", {"t": SECRET})
+        reader = hold_a_reader(db_path)
+        await first.delete("a", pointer.record_id)
+        async with make_keeper(db_path):
+            # Still held: opening neither fails nor waits on the reader for long.
+            assert b"LABEL-TO-DISAPPEAR" in disk_bytes(db_path)
+        reader.execute("ROLLBACK")
+        reader.close()
+        async with make_keeper(db_path):
+            assert b"LABEL-TO-DISAPPEAR" not in disk_bytes(db_path)
+
+
+@pytest.mark.asyncio
+async def test_an_ordinary_write_does_not_truncate_the_log(keeper: Keeper, db_path: Path) -> None:
+    await stored(keeper)
+    assert wal_size(db_path) > 0
+
+
+@pytest.mark.asyncio
+async def test_a_busy_log_does_not_hold_up_the_keeper_for_long(
+    keeper: Keeper, db_path: Path
+) -> None:
+    await keeper.grant("a", "c", "read_write", approved_by="owner")
+    pointer = await keeper.write("a", "c", "note", {"t": SECRET})
+    reader = hold_a_reader(db_path)
+    try:
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        await keeper.delete("a", pointer.record_id)
+        await keeper.write("a", "c", "later", {"t": "later-value"})
+        assert loop.time() - started < keeper_module._BUSY_TIMEOUT_S / 2
+    finally:
+        reader.execute("ROLLBACK")
+        reader.close()
 
 
 # Malformed names (I2)
@@ -1619,3 +1757,133 @@ async def test_redeem_refuses_when_the_grant_is_missing_however_it_went(
     sql(db_path, "DELETE FROM grants")
     with pytest.raises(TicketInvalid):
         await keeper.redeem(ticket.ticket_id, confirmed_by="me")
+
+
+# Labels are checked against values only (round 2)
+
+
+@pytest.mark.asyncio
+async def test_a_label_may_name_a_key_of_its_value(keeper: Keeper) -> None:
+    await keeper.grant("a", "c", "read_write", approved_by="owner")
+    await keeper.write("a", "c", "reading log", {"reading": 120})
+    assert [p.label for p in await keeper.pointers("c")] == ["reading log"]
+    assert await keeper.leak_check("a", "the reading was fine") == [
+        "reading log"
+    ]  # keys count here
+
+
+# Tickets are spent one at a time (round 2)
+
+
+@pytest.mark.asyncio
+async def test_redeeming_one_of_two_open_tickets_spends_only_that_one(keeper: Keeper) -> None:
+    pointer = await stored(keeper)
+    first = await keeper.prepare_release("a", "c", pointer.record_id, owner_turn_id="owner-1")
+    second = await keeper.prepare_release("a", "c", pointer.record_id, owner_turn_id="owner-2")
+    assert (await keeper.redeem(first.ticket_id, confirmed_by="me")).value == {"text": SECRET}
+    assert (await keeper.redeem(second.ticket_id, confirmed_by="me")).value == {"text": SECRET}
+    with pytest.raises(TicketInvalid):
+        await keeper.redeem(first.ticket_id, confirmed_by="me")
+
+
+@pytest.mark.asyncio
+async def test_revoke_leaves_tickets_on_another_compartment_alone(keeper: Keeper) -> None:
+    await stored(keeper, "c")
+    other = await stored(keeper, "other")
+    ticket = await keeper.prepare_release("a", "other", other.record_id, owner_turn_id="owner-1")
+    await keeper.revoke("a", "c")
+    assert (await keeper.redeem(ticket.ticket_id, confirmed_by="me")).value == {"text": SECRET}
+
+
+@pytest.mark.asyncio
+async def test_replacing_read_with_read_write_keeps_tickets(keeper: Keeper) -> None:
+    pointer = await stored(keeper)
+    await keeper.grant("a", "c", "read", approved_by="owner")
+    ticket = await keeper.prepare_release("a", "c", pointer.record_id, owner_turn_id="owner-1")
+    await keeper.grant("a", "c", "read_write", approved_by="owner")
+    assert (await keeper.redeem(ticket.ticket_id, confirmed_by="me")).value == {"text": SECRET}
+
+
+# What the audit keeps and what it blanks (round 2)
+
+
+@pytest.mark.asyncio
+async def test_a_record_id_from_another_compartment_is_blanked_in_the_audit(
+    keeper: Keeper,
+) -> None:
+    other = await stored(keeper, "other", "b")
+    await keeper.grant("a", "c", "read", approved_by="owner")
+    with pytest.raises(KeyError):
+        await keeper.read("a", "c", record_id=other.record_id)
+    event = (await keeper.audit())[0]
+    assert (event.compartment, event.record_id) == ("c", None)
+
+
+@pytest.mark.asyncio
+async def test_a_ticket_refused_after_a_delete_keeps_its_record_in_the_audit(
+    keeper: Keeper,
+) -> None:
+    """The keeper issued these ids itself, so they are not something a caller typed."""
+    pointer = await stored(keeper)
+    ticket = await keeper.prepare_release("a", "c", pointer.record_id, owner_turn_id="owner-1")
+    await keeper.delete("a", pointer.record_id)
+    await keeper.revoke("a", "c")
+    with pytest.raises(TicketInvalid):
+        await keeper.redeem(ticket.ticket_id, confirmed_by="me")
+    event = (await keeper.audit())[0]
+    assert (event.action, event.compartment, event.record_id, event.allowed) == (
+        "redeem",
+        "c",
+        pointer.record_id,
+        False,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_malformed_actor_leaves_the_well_formed_fields_in_the_audit(
+    keeper: Keeper,
+) -> None:
+    pointer = await stored(keeper)
+    with pytest.raises(CompartmentDenied):
+        await keeper.delete("not a name", pointer.record_id)
+    event = (await keeper.audit())[0]
+    assert (event.actor, event.action, event.record_id) == (None, "delete", pointer.record_id)
+    with pytest.raises(CompartmentDenied):
+        await keeper.read("not a name", "c", record_id=pointer.record_id)
+    event = (await keeper.audit())[0]
+    assert (event.actor, event.compartment, event.record_id) == (None, "c", pointer.record_id)
+    with pytest.raises(CompartmentDenied):
+        await keeper.read("a", "not a name", record_id=pointer.record_id)
+    event = (await keeper.audit())[0]
+    assert (event.actor, event.compartment, event.record_id) == ("a", None, pointer.record_id)
+
+
+# Lookups refuse malformed names too (round 2)
+
+
+@pytest.mark.parametrize("bad", BAD_NAMES)
+@pytest.mark.parametrize(
+    ("action", "call"),
+    [
+        pytest.param("leak_check", lambda k, bad: k.leak_check(bad, "text"), id="leak_check"),
+        pytest.param("grants_for", lambda k, bad: k.grants_for(bad), id="grants_for"),
+        pytest.param("pointers", lambda k, bad: k.pointers(bad), id="pointers"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_lookup_refuses_a_malformed_name_rather_than_reading_as_clean(
+    keeper: Keeper, db_path: Path, caplog_loguru: list[str], action: str, call: Any, bad: str
+) -> None:
+    with pytest.raises(CompartmentDenied) as caught:
+        await call(keeper, bad)
+    events = await keeper.audit()
+    assert_refused_without_echo(MARK, caught.value, caplog_loguru, events, db_path)
+    assert events[0].action == action
+
+
+@pytest.mark.asyncio
+async def test_a_lookup_with_a_well_formed_name_still_reads_as_empty(keeper: Keeper) -> None:
+    assert await keeper.leak_check("stranger", "text") == []
+    assert await keeper.grants_for("stranger") == []
+    assert await keeper.pointers("nothing-here") == []
+    assert await keeper.audit() == []

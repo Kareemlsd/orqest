@@ -104,3 +104,10 @@ async def test_executor_rejects_traversal_agent_id(tmp_path) -> None:
     )
     assert result.success is False
     assert "invalid agent_id" in result.error
+
+
+@pytest.mark.parametrize("name", ["alice\n", "alice\r\n", "\nalice", "alice\nbob"])
+def test_rejects_a_newline_anywhere(name: str) -> None:
+    assert not is_valid_identifier(name)
+    with pytest.raises(ValueError):
+        check_identifier(name, kind="test")

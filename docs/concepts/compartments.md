@@ -64,23 +64,23 @@ asyncio.run(main())
 
 ## What the keeper takes on trust
 
-The keeper enforces grants against the names it is given, and takes every actor name on trust: it cannot tell who is really calling. It does not verify `approved_by` or `confirmed_by`. The ticket id is a bearer credential: whoever holds it can redeem it. So the application must verify the owner first and only then call `redeem`, `grant` and `revoke`; those three and `audit` must never be model tools, and actor names must come from the runtime, never from a model's arguments.
+The keeper enforces grants against the names it is given, and takes every actor name on trust: it cannot tell who is really calling. It does not verify `approved_by` or `confirmed_by`, and both reach the audit trail and the logs as given, so pass an identity there and never a credential. The ticket id is a bearer credential: whoever holds it can redeem it. So the application must verify the owner first and only then call `redeem`, `grant` and `revoke`; those three and `audit` must never be model tools, and actor names must come from the runtime, never from a model's arguments.
 
 ## Encryption
 
 `cipher_for(compartment)` returns a `Cipher` (`encrypt(bytes) -> bytes`, `decrypt(bytes) -> bytes`). It is required: there is no plaintext mode, and the battery brings no cryptography dependency of its own. **The cipher must be authenticated**: `decrypt` must raise on a wrong key or altered bytes. `cryptography.fernet.Fernet` fits as it is. **Each compartment should have its own key**, so that one key opens one compartment. A cipher that fails, or returns its input unchanged, fails the write with `RuntimeError`.
 
-What is encrypted is the JSON of the value together with the record's id, compartment, label, author and time, so altering any of those columns, or moving a row or ciphertext elsewhere, raises `CompartmentCorrupt`, even when compartments share a key.
+What is encrypted is the JSON of the value together with the record's id, compartment, label, author and time, so altering any of those columns, or moving a row or ciphertext elsewhere, raises `CompartmentCorrupt`, even when compartments share a key. Only a read through the cipher (`read`, `redeem`, `leak_check`) can detect this. `pointers()` never decrypts, so it shows an altered label as stored.
 
 **What this does not cover:** deleting a whole row, restoring an older copy of the file, and the grants, tickets and audit tables, none of which are encrypted or authenticated. Someone who can write to the file can give themselves a grant; only the values stay out of reach without the key.
 
-**Labels are plaintext by design, and so are grants, actors and the audit trail.** `pointers()` shows labels without a grant, and the leak check returns them. A label holding a string from its own value (see [Leak check](#leak-check) for what counts) is refused, but a label can still give away a secret in other words: write "door note", not "the side door code". The file is created with mode 0600, and SQLite gives its log the same mode.
+**Labels are plaintext by design, and so are grants, actors and the audit trail.** `pointers()` shows labels without a grant, and the leak check returns them. A label holding a string value from its own record is refused (dict keys don't count, so `{"reading": 120}` can be labelled "reading log"), but a label can still give away a secret in other words: write "door note", not "the side door code". The file is created with mode 0600, and SQLite gives its log the same mode.
 
 ## Names
 
 Assistant and compartment names must fit the identifier grammar: start with a letter or digit, then letters, digits, `_` or `-`, at most 64 characters. Grants match them exactly. A record id must have the shape the keeper issues (32 lowercase hex characters).
 
-A malformed name may be something a caller typed by mistake, a secret included, so it is refused with `CompartmentDenied` without being repeated: the error says only "malformed name", and the audit event has that reason with the malformed fields `NULL`. A well-formed compartment or record id that does not exist gets the same treatment in the audit and logs. An actor name is recorded as given when it is well formed, since recording who tried is the point of the audit.
+A malformed name may be something a caller typed by mistake, a secret included, so it is refused with `CompartmentDenied` without being repeated: the error says only "malformed name", and the audit event has that reason with the malformed fields `NULL`. `grants_for`, `pointers` and `leak_check` refuse one too, so an empty result always means a real name with nothing to show. A well-formed compartment or record id that does not exist gets the same treatment in the audit and logs. An actor name is recorded as given when it is well formed, since recording who tried is the point of the audit.
 
 ## Grants and working access
 
@@ -96,7 +96,7 @@ A grant names one assistant, one compartment and an access level (`read`, `write
 
 `delete(actor, record_id)` needs a write grant on the record's compartment. It spends any open ticket on the record, overwrites the freed space (`secure_delete`) and truncates the write-ahead log, so the label and ciphertext are gone from the file and the log. The audit trail keeps the record's id, which says nothing about its content.
 
-If another connection keeps the log from being truncated, `delete` raises `RuntimeError` naming the record. The record is already deleted, and its bytes leave the log at the next checkpoint, which the last connection to close also performs. Backups and earlier copies of the file are out of the keeper's reach.
+Another connection reading the file can keep the log from being truncated. `delete` still returns, because the row is gone, but its bytes stay in the log until the next truncating checkpoint: a later `delete` (one that finds no such record included), the next `write`, the next keeper opened on the file, or the last connection closing. An ordinary checkpoint does not remove them. A warning names the record, and a second audit event says the purge is pending; no event marks it finished. Backups and earlier copies of the file are out of the keeper's reach.
 
 ## Release
 
@@ -223,15 +223,15 @@ Every failure raises. Unlike memory, which is best-effort, nothing here is swall
 
 | Error | When |
 |---|---|
-| `CompartmentDenied` (a `PermissionError`) | No grant of the needed kind, not an owner turn, a malformed name, or a label holding a string from its value |
+| `CompartmentDenied` (a `PermissionError`) | No grant of the needed kind, not an owner turn, a malformed name, or a label holding a string value from its record |
 | `TicketInvalid` (a `PermissionError`) | A ticket that cannot be redeemed |
 | `CompartmentCorrupt` (a `RuntimeError`) | A record cannot be decrypted intact (wrong key, altered or truncated data), or a stored timestamp cannot be read. Names the record. One corrupt record fails the whole `read`, and `leak_check` raises too |
 | `KeyError` | The record is not there, or not in this compartment |
 | `ValueError` / `TypeError` | A blank label or approver, a bad limit, an unknown access level, a value that is not a strict-JSON dict with string keys |
-| `RuntimeError` | A cipher that fails or does not encrypt, a `delete` whose log could not be truncated, a closed keeper, or a file from a newer schema version, which is left as it is |
+| `RuntimeError` | A cipher that fails or does not encrypt, a closed keeper, or a file from a newer schema version, which is left as it is |
 | `sqlite3.OperationalError` | The database itself failed, for example another process held it past the busy timeout (5 s). No value is returned without its audit row |
 
-`audit(compartment=None, limit=100)` returns attempts newest first: who, what, when, whether it was allowed, and why. Each refusal is committed in the transaction that decides it, before the error reaches the caller. An event with no known compartment, such as a malformed name or an unknown ticket, shows only in the unfiltered list. `pointers()` is not audited: it has no actor and touches no value. Spent tickets and audit rows are never pruned, so both tables grow for the life of the file.
+`audit(compartment=None, limit=100)` returns attempts newest first: who, what, when, whether it was allowed, and why. Each refusal is committed in the transaction that decides it, before the error reaches the caller. An event with no known compartment, such as a malformed name or an unknown ticket, shows only in the unfiltered list. A successful `pointers()` or `grants_for()` is not audited: neither has an actor to name or touches a value. Spent tickets and audit rows are never pruned, so both tables grow for the life of the file.
 
 Logs name records and actors. Values, labels and ticket ids stay out of logs and of error text, and a cipher failure logs only the exception's type.
 

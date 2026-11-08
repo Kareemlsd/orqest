@@ -129,10 +129,12 @@ class AccessEvent(_Model):
             assistant losing the grant. ``None`` if the name was malformed, or for a
             ``revoke`` that removed nothing.
         action: ``grant``, ``revoke``, ``read``, ``write``, ``delete``,
-            ``prepare_release``, ``redeem`` or ``leak_check``.
+            ``prepare_release``, ``redeem`` or ``leak_check``, or ``grants_for`` or
+            ``pointers`` for a lookup refused over a malformed name.
         compartment: The compartment. ``None`` if the name was malformed or unknown,
             or for an unknown ticket.
-        record_id: The record, when the attempt concerned one that exists.
+        record_id: The record, when the attempt concerned one that exists or one
+            named on the keeper's own ticket.
         allowed: Whether it went ahead. A ``leak_check`` event is a hit, so it
             reads as not allowed.
         reason: Why, in the keeper's own words. Never contains a value.
