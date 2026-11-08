@@ -90,6 +90,7 @@ orqest/
 │   ├── artifacts.py         # ArtifactStore — lifecycle over views: show / update / pin / dismiss / expire / delete, frozen snapshots, search
 │   ├── live_views.py        # LiveViews (ui.view.init/delta emission, escape-hatch signal) + SafeViewContext
 │   ├── budget.py            # UsageLedger — per-assistant daily token budget (holds messages; resets in budget_tz)
+│   ├── spend.py             # SpendCap + SpendLedger + SpendSummary — daily spend cap across assistants (priority/reserve; holds llm messages; may overshoot by one run)
 │   ├── workers.py           # supervise() — run_forever's per-address worker supervisor
 │   ├── runtime.py           # AssistantRuntime — transactional outbox, tick(), run_forever(), lifecycle
 │   └── _db.py               # aiosqlite open + serialised transaction()

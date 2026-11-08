@@ -8,10 +8,12 @@ from orqest.assistants.messages import Message
 from orqest.assistants.runtime import AssistantRuntime, UnknownRecipient
 from orqest.assistants.schedule import Wake, next_fire
 from orqest.assistants.spec import AssistantSpec, ContractRef
+from orqest.assistants.spend import SPEND_EXHAUSTED, SpendCap, SpendSummary
 from orqest.assistants.store import AssistantRecord
 from orqest.assistants.views import ViewValidationError
 
 __all__ = [
+    "SPEND_EXHAUSTED",
     "ArtifactMeta",
     "AssistantRecord",
     "AssistantRuntime",
@@ -22,6 +24,8 @@ __all__ = [
     "ContractRegistry",
     "ContractViolation",
     "Message",
+    "SpendCap",
+    "SpendSummary",
     "StateValidationError",
     "UnknownArtifact",
     "UnknownRecipient",

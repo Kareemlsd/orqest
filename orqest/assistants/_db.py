@@ -97,6 +97,12 @@ CREATE TABLE IF NOT EXISTS usage (
     tokens INTEGER NOT NULL,
     PRIMARY KEY(address, day)
 );
+CREATE TABLE IF NOT EXISTS spend (
+    day TEXT NOT NULL,
+    address TEXT NOT NULL,
+    amount REAL NOT NULL,
+    PRIMARY KEY(day, address)
+);
 """
 
 
