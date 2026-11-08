@@ -59,34 +59,34 @@ async def test_default_provenance_is_inferred() -> None:
 
 @pytest.mark.asyncio
 async def test_recall_excludes_superseded(store: LocalMemoryStore) -> None:
-    old = await store.store(entry("swims twice a week"))
-    new = await store.supersede(old, entry("swims three times a week"))
-    got = await store.recall("swims")
+    old = await store.store(entry("deploys twice a week"))
+    new = await store.supersede(old, entry("deploys three times a week"))
+    got = await store.recall("deploys")
     assert [e.id for e in got] == [new]
 
 
 @pytest.mark.asyncio
 async def test_include_superseded_returns_it(store: LocalMemoryStore) -> None:
-    old = await store.store(entry("swims twice a week"))
-    new = await store.supersede(old, entry("swims weekly"))
-    got = await store.recall("swims", filters=MemoryFilter(include_superseded=True))
+    old = await store.store(entry("deploys twice a week"))
+    new = await store.supersede(old, entry("deploys weekly"))
+    got = await store.recall("deploys", filters=MemoryFilter(include_superseded=True))
     assert {e.id for e in got} == {old, new}
     assert next(e for e in got if e.id == old).superseded_by == new
 
 
 @pytest.mark.asyncio
 async def test_inference_cannot_supersede_stated(store: LocalMemoryStore) -> None:
-    stated = await store.store(entry("swims twice a week", provenance="user_stated"))
+    stated = await store.store(entry("deploys twice a week", provenance="user_stated"))
     with pytest.raises(ProvenanceConflict):
-        await store.supersede(stated, entry("swims weekly", provenance="inferred"))
-    assert (await store.recall("swims"))[0].id == stated
+        await store.supersede(stated, entry("deploys weekly", provenance="inferred"))
+    assert (await store.recall("deploys"))[0].id == stated
 
 
 @pytest.mark.asyncio
 async def test_stated_can_supersede_stated(store: LocalMemoryStore) -> None:
-    old = await store.store(entry("swims twice", provenance="user_stated"))
-    new = await store.supersede(old, entry("swims thrice", provenance="user_stated"))
-    assert [e.id for e in await store.recall("swims")] == [new]
+    old = await store.store(entry("deploys twice", provenance="user_stated"))
+    new = await store.supersede(old, entry("deploys thrice", provenance="user_stated"))
+    assert [e.id for e in await store.recall("deploys")] == [new]
 
 
 @pytest.mark.asyncio
@@ -491,3 +491,81 @@ async def test_reopening_migrated_database_keeps_working(tmp_path: Path) -> None
         assert await _raw_ids(second) == (set(), [])
     finally:
         await second.close()
+
+
+# The words really leave the file
+
+
+def _file_bytes(tmp_path: Path) -> bytes:
+    return b"".join(f.read_bytes() for f in tmp_path.glob("c.db*"))
+
+
+@pytest.fixture
+def sqlite_build_without_secure_delete(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every new connection starts with the off setting python.org and Homebrew builds use."""
+    import aiosqlite
+
+    connect = aiosqlite.connect
+
+    async def off(*args, **kwargs):
+        db = await connect(*args, **kwargs)
+        await db.execute("PRAGMA secure_delete=OFF")
+        return db
+
+    monkeypatch.setattr(aiosqlite, "connect", off)
+
+
+@pytest.mark.asyncio
+async def test_forget_all_versions_leaves_no_word_in_the_file(
+    tmp_path: Path, sqlite_build_without_secure_delete: None
+) -> None:
+    store = LocalMemoryStore(tmp_path / "c.db")
+    old = await store.store(entry("the code is ZEBRAQUARTZ9921 ok", provenance="user_stated"))
+    new = await store.supersede(
+        old, entry("the code is OTHERSECRET7741 now", provenance="user_stated")
+    )
+    for i in range(30):
+        await store.store(entry(f"filler number {i}"))
+    assert b"zebraquartz9921" in _file_bytes(tmp_path)  # the index holds the folded word
+
+    assert await store.forget_all_versions(new) == 2
+    held = _file_bytes(tmp_path)
+    for word in (b"ZEBRAQUARTZ9921", b"zebraquartz9921", b"OTHERSECRET7741", b"othersecret7741"):
+        assert word not in held
+    assert await store.recall("filler") != []
+    assert await store.recall("zebraquartz9921") == []
+    await store.close()
+    for word in (b"zebraquartz9921", b"ZEBRAQUARTZ9921"):
+        assert word not in _file_bytes(tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_forget_all_versions_leaves_no_word_in_a_wal_file(tmp_path: Path) -> None:
+    path = tmp_path / "c.db"
+    store = LocalMemoryStore(path)
+    db = await store._ensure_db()
+    await db.execute("PRAGMA journal_mode=WAL")
+    old = await store.store(entry("the code is ZEBRAQUARTZ9921 ok"))
+    assert await store.forget_all_versions(old) == 1
+    assert b"zebraquartz9921" not in _file_bytes(tmp_path)
+    assert b"ZEBRAQUARTZ9921" not in _file_bytes(tmp_path)
+    await store.close()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_index_rewrite_still_forgets(tmp_path: Path, monkeypatch) -> None:
+    store = LocalMemoryStore(tmp_path / "c.db")
+    old = await store.store(entry("the code is ZEBRAQUARTZ9921 ok"))
+    db = await store._ensure_db()
+    execute = db.execute
+
+    def failing(sql: str, *args):
+        if "optimize" in sql:
+            raise sqlite3.OperationalError("database is locked")
+        return execute(sql, *args)
+
+    monkeypatch.setattr(db, "execute", failing)
+    assert await store.forget_all_versions(old) == 1  # best-effort: the rows are gone
+    monkeypatch.undo()
+    assert await store.count() == 0
+    await store.close()

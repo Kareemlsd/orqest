@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import sqlite3
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from datetime import UTC, datetime
@@ -18,9 +17,9 @@ from pydantic import BaseModel
 from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.usage import RunUsage, UsageLimits
 
+from orqest._sqlite import truncate_wal
 from orqest.assistants._db import _lock_for, open_db, transaction
 from orqest.assistants.artifacts import (
-    ARTIFACT_VIEW_PREFIX,
     MAX_PROMPT_ARTIFACTS,
     ArtifactChange,
     ArtifactMeta,
@@ -54,7 +53,7 @@ from orqest.assistants.schedule import Wake
 from orqest.assistants.scheduler import Scheduler
 from orqest.assistants.spec import AssistantSpec
 from orqest.assistants.store import AssistantRecord, AssistantStatus, AssistantStore
-from orqest.assistants.views import ViewStore
+from orqest.assistants.views import ARTIFACT_VIEW_PREFIX, ViewStore
 from orqest.assistants.workers import log_crash, supervise
 from orqest.memory.store import MemoryStore
 from orqest.observability.events import AgentEvent
@@ -88,8 +87,14 @@ _CRASH_LOGGED = "_orqest_crash_logged"
 """Attribute marking an exception :meth:`AssistantRuntime._logged_and_bare` has logged."""
 
 
-PURGE_WAIT_S = 0.1
-"""How long a truncating checkpoint waits for other connections."""
+def _bare(exc: Exception) -> Exception:
+    """``exc`` with no traceback or chain, ready to re-raise ``from None``.
+
+    ``object.__setattr__``, because a frozen dataclass exception refuses plain assignment.
+    """
+    object.__setattr__(exc, "__context__", None)
+    object.__setattr__(exc, "__cause__", None)
+    return exc.with_traceback(None)
 
 
 def _utc_now() -> datetime:
@@ -100,9 +105,11 @@ class AssistantRuntime:
     """Runs durable assistants over one SQLite database.
 
     Every processed message is either fully committed (state change, outgoing
-    messages, scheduled wakes, published views and the message's completion in
-    one transaction) or leaves no trace beyond a retry/failure record. Use as
-    an async context manager.
+    messages, scheduled wakes, published views, artifact changes and the message's
+    completion in one transaction) or leaves no trace beyond a retry/failure record.
+    The exception is a keeper's compartment tools: they act on the keeper's own file at
+    once, so a run that fails afterwards keeps what they did. Use as an async context
+    manager.
 
     Args:
         db_path: SQLite database file (created if missing).
@@ -244,7 +251,7 @@ class AssistantRuntime:
             raise
         for msg in dead:
             await self._emit_dead(msg.recipient, msg, msg.last_error or "")
-        await self._truncate_wal()  # a purge a previous run left pending
+        await truncate_wal(self._db)  # a purge a previous run left pending; one try
         return self
 
     async def __aexit__(self, *exc_info: object) -> None:
@@ -411,7 +418,7 @@ class AssistantRuntime:
         async with self._lock_for(address):
             # Artifacts freeze against the state they are retired with, resolved
             # outside the transaction because the view-context builder may be slow.
-            context = await self._resolution_context(address) if status == "retired" else {}
+            context = await self._retiring_context(address) if status == "retired" else {}
             async with transaction(db):
                 record = await self._active_record(store, address)
                 if record.status == status:
@@ -427,6 +434,23 @@ class AssistantRuntime:
             self._view_svc.forget(address)
             await self._emit_artifacts(dismissed)
         await self._emit_lifecycle(address, action, record.version)
+
+    async def _retiring_context(self, address: str) -> dict[str, Any]:
+        """The context ``address``'s live artifacts freeze against; ``{}`` if it has none.
+
+        Called with the address lock held, so the builder runs as the address's own run:
+        a lifecycle call on it gets ``RuntimeError`` instead of waiting on that lock.
+        """
+        db, _, _ = self._conn()
+        async with transaction(db):
+            rows = await self._artifact_store().list(status={"active", "pinned"}, address=address)
+        if all(row.frozen for row in rows):
+            return {}
+        token = _CURRENT_RUN.set((self, address))
+        try:
+            return await self._resolution_context(address)
+        finally:
+            _CURRENT_RUN.reset(token)
 
     async def pause(self, address: str) -> None:
         """Stop processing an assistant until :meth:`resume`.
@@ -592,14 +616,18 @@ class AssistantRuntime:
             self._contracts.validate(recipient, message_type, payload)
             return await inbox.enqueue(msg)
 
-    async def is_owner_turn(self, message_id: str, owner_senders: frozenset[str]) -> bool:
+    async def is_owner_turn(
+        self, message_id: str, owner_senders: frozenset[str] | None = None
+    ) -> bool:
         """Whether ``message_id`` is the owner's turn in progress.
 
         What to wire into :class:`~orqest.compartments.Keeper`'s ``is_owner_turn``.
-        True only for an existing message whose sender is in ``owner_senders`` and
-        that an assistant is processing right now, so neither a message already
-        handled nor one still waiting counts.
+        True only for an existing message whose sender is in ``owner_senders`` (by
+        default the constructor's) and that an assistant is processing right now, so
+        neither a message already handled nor one still waiting counts.
         """
+        if owner_senders is None:
+            owner_senders = self._owner_senders
         db, inbox, _ = self._conn()
         async with transaction(db):
             message = await inbox.get(message_id)
@@ -689,25 +717,23 @@ class AssistantRuntime:
         The truncation waits only briefly. If another connection keeps the log in use,
         the call still succeeds, because the row is gone, but the text stays in the log:
         a warning names the artifact, and the truncation is retried on every poll
-        (``tick()`` / ``run_forever``) and at open until it succeeds.
+        (``tick()`` / ``run_forever``) until it succeeds, and once at the next open.
+
+        A retired assistant's screens aren't emitted again: only ``ui.artifact.delete``.
 
         Raises:
             UnknownArtifact: If the assistant has no such artifact.
             RuntimeError: If called from inside this assistant's own run.
         """
         self._check_not_own_run(address, "delete an artifact of")
-        db, _, _ = self._conn()
+        db, _, store = self._conn()
         async with self._lock_for(address):
-            previous = await self._secure_delete_setting(db)
-            await db.execute("PRAGMA secure_delete=ON")
-            try:
-                async with transaction(db):
-                    meta = await self._artifact_store().get(address, artifact_id)
-                    if meta is None:
-                        raise UnknownArtifact(artifact_id)
-                    await self._artifact_store().delete(address, artifact_id)
-            finally:
-                await db.execute(f"PRAGMA secure_delete={previous}")
+            async with transaction(db):
+                meta = await self._artifact_store().get(address, artifact_id)
+                if meta is None:
+                    raise UnknownArtifact(artifact_id)
+                await self._artifact_store().delete(address, artifact_id)
+                status = await store.get_status(address)
             if not await self._truncate_wal():
                 logger.warning(
                     "artifact {i!r} of {a!r} deleted; purge pending: its text stays in the"
@@ -715,36 +741,19 @@ class AssistantRuntime:
                     i=artifact_id,
                     a=address,
                 )
-            await self._emit_views(address, [])
+            if status != "retired":
+                await self._emit_views(address, [])
         await self._emit_artifacts([ArtifactChange(event_type="ui.artifact.delete", meta=meta)])
 
-    @staticmethod
-    async def _secure_delete_setting(db: aiosqlite.Connection) -> int:
-        cur = await db.execute("PRAGMA secure_delete")
-        row = await cur.fetchone()
-        return int(row[0]) if row is not None else 0
-
     async def _truncate_wal(self) -> bool:
-        """Truncate the write-ahead log; ``True`` if it emptied. Sets the pending flag.
+        """Truncate the write-ahead log for a delete; whether it emptied.
 
-        Waits only briefly for other connections (a restored busy timeout), and never
-        runs inside another task's transaction on this connection.
+        Notes whether a purge is still pending, and never runs inside another task's
+        transaction on this connection.
         """
         db, _, _ = self._conn()
         async with _lock_for(db):
-            row = None
-            try:
-                cur = await db.execute("PRAGMA busy_timeout")
-                previous = int((await cur.fetchone())[0])
-                await db.execute(f"PRAGMA busy_timeout = {int(PURGE_WAIT_S * 1000)}")
-                try:
-                    cur = await db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                    row = await cur.fetchone()
-                finally:
-                    await db.execute(f"PRAGMA busy_timeout = {previous}")
-            except sqlite3.Error:
-                pass
-        done = row is not None and row[0] == 0
+            done = await truncate_wal(db)
         self._purge_pending = not done
         return done
 
@@ -1041,8 +1050,8 @@ class AssistantRuntime:
                     # which a logger with diagnose=True would print. So they go, after
                     # the log has the location if _execute did not log this.
                     if not getattr(exc, _CRASH_LOGGED, False):
-                        log_crash(f"run of {address!r} failed", exc, redact=True)
-                    raise exc.with_traceback(None) from None
+                        log_crash(f"run of {address!r} failed", exc)
+                    raise _bare(exc) from None
         finally:
             _CURRENT_RUN.reset(token)
 
@@ -1315,15 +1324,23 @@ class AssistantRuntime:
         resolution with ``seq`` 0; see
         :meth:`~orqest.assistants.live_views.ViewService.render`.
 
+        A name with the artifact prefix gets a frozen artifact's snapshot or a live
+        artifact's view, and never a fallback view of the raw state.
+
         Raises:
-            UnknownRecipient: If the assistant is missing or retired.
+            UnknownRecipient: If the assistant is missing or retired, and the name is not
+                that of a frozen artifact.
+            UnknownArtifact: If the name has the artifact prefix and no such artifact can
+                be shown (unknown, deleted, or its view or snapshot can't be decoded).
             ValueError: If no view is stored and ``name`` is not a valid view name.
         """
         db, _, store = self._conn()
+        prefix = ARTIFACT_VIEW_PREFIX
+        artifact_id = name.removeprefix(prefix) if name.startswith(prefix) else None
         async with transaction(db):
             frozen = (
-                await self._artifact_store().snapshot(address, name[len(ARTIFACT_VIEW_PREFIX) :])
-                if name.startswith(ARTIFACT_VIEW_PREFIX)
+                await self._artifact_store().snapshot(address, artifact_id)
+                if artifact_id is not None
                 else None
             )
             if frozen is None:
@@ -1331,6 +1348,8 @@ class AssistantRuntime:
                 spec = await self._view_store().get(address, name)
         if frozen is not None:
             return ViewSnapshot(resolved=frozen, seq=0)
+        if artifact_id is not None and spec is None:
+            raise UnknownArtifact(artifact_id)
         return await self._view_svc.render(record, name, spec)
 
     async def list_views(self, address: str) -> list[str]:
@@ -1367,17 +1386,18 @@ class AssistantRuntime:
     def _logged_and_bare(self, what: str, exc: Exception) -> Exception:
         """Log ``exc`` and return it with nothing behind it, ready to re-raise ``from None``.
 
-        Only for a runtime with a keeper; its callers re-raise untouched without one. A
-        battery someone doesn't use changes nothing for them. A database failure while recording a run leaves the runtime through the
+        Only for a runtime with a keeper; its callers re-raise untouched without one, so
+        a battery someone doesn't use changes nothing for them.
+
+        A database failure while recording a run leaves the runtime through the
         application's own error handling, and a logger there with loguru's default
         ``diagnose=True`` would print the values on each traceback line: tool arguments,
         state. So its frames and chain, which hold the run's own failure, stop here. They
         go to the log as redacted text (see :func:`log_crash`).
         """
-        log_crash(what, exc, redact=True)
-        setattr(exc, _CRASH_LOGGED, True)
-        exc.__context__ = exc.__cause__ = None
-        return exc.with_traceback(None)
+        log_crash(what, exc)
+        object.__setattr__(exc, _CRASH_LOGGED, True)  # as in :func:`_bare`
+        return _bare(exc)
 
     async def _fail_bare(self, address: str, batch: list[Message], exc: BaseException) -> None:
         """:meth:`_fail`, but a failure to record it leaves as in :meth:`_logged_and_bare`."""

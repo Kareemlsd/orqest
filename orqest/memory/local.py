@@ -14,6 +14,7 @@ Memory operations are best-effort: errors are logged, never raised to the caller
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -22,6 +23,7 @@ from typing import Any
 import aiosqlite
 from loguru import logger
 
+from orqest._sqlite import truncate_wal
 from orqest.memory.config import MemoryConfig, PerKindConfig
 from orqest.memory.store import MemoryEntry, MemoryFilter, ProvenanceConflict
 from orqest.memory.strategies import (
@@ -122,9 +124,7 @@ class LocalMemoryStore:
         """
         self._config = config or MemoryConfig()
         self._embedder = embedder
-        resolved_path = (
-            db_path if db_path is not None else self._config.local_db_path
-        )
+        resolved_path = db_path if db_path is not None else self._config.local_db_path
         self._db_path = Path(resolved_path).expanduser()
         self._db: aiosqlite.Connection | None = None
         self._fts_available: bool = False
@@ -164,6 +164,8 @@ class LocalMemoryStore:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._db = await aiosqlite.connect(str(self._db_path))
         self._db.row_factory = aiosqlite.Row
+        # A deleted row's bytes are zeroed whatever the SQLite build's default.
+        await self._db.execute("PRAGMA secure_delete = ON")
         # INSERT OR REPLACE must fire the delete trigger or the replaced row
         # stays searchable in the FTS index.
         await self._db.execute("PRAGMA recursive_triggers = ON")
@@ -227,9 +229,9 @@ class LocalMemoryStore:
                 existing = await cursor.fetchone()
                 superseded_by = entry.superseded_by
                 if existing is not None:
-                    if (
-                        existing["provenance"] == "user_stated"
-                        and entry.provenance not in ("user_stated", "verified")
+                    if existing["provenance"] == "user_stated" and entry.provenance not in (
+                        "user_stated",
+                        "verified",
                     ):
                         logger.warning(
                             "Refusing to overwrite user-stated memory {id} with {p} content",
@@ -383,17 +385,22 @@ class LocalMemoryStore:
 
         def depth_of(i: str, trail: frozenset[str] = frozenset()) -> int:
             if i not in depth:
-                depth[i] = (
-                    1 + max((depth_of(p, trail | {i}) for p in preds[i] if p not in trail), default=-1)
+                depth[i] = 1 + max(
+                    (depth_of(p, trail | {i}) for p in preds[i] if p not in trail), default=-1
                 )
             return depth[i]
 
         return sorted(entries, key=lambda e: (depth_of(e.id), e.created_at))
 
     async def forget_all_versions(self, entry_id: str) -> int:
-        """Delete every version connected to ``entry_id`` (and its search index rows).
+        """Delete every version connected to ``entry_id``, and its words from the file.
 
-        Returns the number deleted; ``0`` for an unknown id. Raises on failure.
+        The deleted rows' bytes are zeroed, the search index is rewritten (until then it
+        keeps the deleted words in its segments) and any write-ahead log truncated. The
+        rewrite costs time in proportion to the index. If it or the truncation fails, the
+        rows stay deleted: a warning says the words may remain in the file.
+
+        Returns the number deleted; ``0`` for an unknown id. Raises if the delete fails.
         """
         db = await self._ensure_db()
         async with self._write_lock:
@@ -407,7 +414,22 @@ class LocalMemoryStore:
             except BaseException:
                 await db.rollback()
                 raise
+            await self._purge_words(db)
         return deleted
+
+    async def _purge_words(self, db: aiosqlite.Connection) -> None:
+        """Take deleted words out of the search index and the log (hold the lock)."""
+        purged = True
+        if self._fts_available:
+            try:
+                await db.execute("INSERT INTO memories_fts(memories_fts) VALUES('optimize')")
+                await db.commit()
+            except Exception:
+                purged = False
+                with contextlib.suppress(Exception):
+                    await db.rollback()
+        if not await truncate_wal(db) or not purged:
+            logger.warning("Forgotten memory words may remain in {p}", p=self._db_path)
 
     @staticmethod
     async def _delete_rows(db: aiosqlite.Connection, ids: list[str]) -> int:
@@ -531,9 +553,7 @@ class LocalMemoryStore:
         except Exception:
             logger.warning("Failed to forget memory {id}", id=entry_id)
 
-    async def update_reliability(
-        self, entry_id: str, *, success: bool
-    ) -> None:
+    async def update_reliability(self, entry_id: str, *, success: bool) -> None:
         """Decay an entry's reliability on a failed-recall report.
 
         ``success`` is a no-op — reliability only decays. On failure the
@@ -555,8 +575,7 @@ class LocalMemoryStore:
                     return
                 policy = self._policy_for(row["memory_type"])
                 await db.execute(
-                    "UPDATE memories SET reliability_score = reliability_score * ? "
-                    "WHERE id = ?",
+                    "UPDATE memories SET reliability_score = reliability_score * ? WHERE id = ?",
                     (policy.decay_on_failure, entry_id),
                 )
                 # Prune entries that have decayed below the reliability floor.
@@ -567,9 +586,7 @@ class LocalMemoryStore:
                 await self._delete_rows(db, [r["id"] for r in await cursor.fetchall()])
                 await db.commit()
         except Exception:
-            logger.warning(
-                "Failed to update reliability for {id}", id=entry_id
-            )
+            logger.warning("Failed to update reliability for {id}", id=entry_id)
 
     async def prune_expired(self) -> int:
         """Delete entries older than their per-kind ``ttl_days``.
@@ -649,9 +666,7 @@ class LocalMemoryStore:
             rows = await cursor.fetchall()
             return [_row_to_entry(row) for row in rows]
         except Exception:
-            logger.warning(
-                "list_recent failed (memory_type={mt!r})", mt=memory_type
-            )
+            logger.warning("list_recent failed (memory_type={mt!r})", mt=memory_type)
             return []
 
     async def close(self) -> None:

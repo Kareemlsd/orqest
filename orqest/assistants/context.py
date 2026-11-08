@@ -13,7 +13,6 @@ from jsonschema import Draft202012Validator
 from pydantic_core import PydanticSerializationError
 
 from orqest.assistants.artifacts import (
-    ARTIFACT_VIEW_PREFIX,
     MAX_EXPIRY_S,
     ArtifactShow,
     check_artifact_id,
@@ -23,7 +22,7 @@ from orqest.assistants.artifacts import (
 from orqest.assistants.contracts import ContractRegistry
 from orqest.assistants.messages import Message
 from orqest.assistants.schedule import Wake
-from orqest.assistants.views import ViewValidationError
+from orqest.assistants.views import ARTIFACT_VIEW_PREFIX, ViewValidationError
 from orqest.sandbox._identifiers import check_identifier
 from orqest.ui.registry import ComponentRegistry, default_registry
 from orqest.ui.view import (
@@ -332,8 +331,9 @@ class WakeContext:
         The tree is validated like :meth:`publish_view` and becomes the view
         ``art-<artifact_id>``. Showing an id again in one wake replaces the earlier
         show (one version bump); showing a dismissed or expired artifact makes it
-        active again. A pinned artifact stays pinned. An id owned by another
-        assistant fails the commit.
+        active again. A pinned artifact stays pinned, and a show of one the owner kept
+        frozen is ignored. An id with no artifact that names one of this assistant's
+        views fails the commit.
 
         Returns:
             One warning per binding that does not resolve.
@@ -395,10 +395,11 @@ class WakeContext:
     def _view_breaks(self, before: dict[str, Any], changed: Iterable[str]) -> list[str]:
         """Problems a state change from ``before`` to the working state adds to views.
 
-        Checks the stored views and those published or shown as artifacts in this wake (which
-        replace stored ones of the same name; stored artifact views are
-        not checked, since one may have frozen since the claim), skipping any view with no
-        binding into ``state`` or one of the ``changed`` top-level keys. Each
+        Checks the views stored at claim time, live artifacts' included (a frozen artifact
+        has no view, so it isn't among them; one that expires during the wake may still be
+        reported), and those published or shown as artifacts in this wake, which replace
+        stored ones of the same name. Skips any view with no binding into ``state`` or one
+        of the ``changed`` top-level keys. Each
         checked view is resolved against the base context with ``"state"``
         set to ``before`` and then to the working state, as it renders; a
         problem is reported only if it is new after the change.
@@ -407,10 +408,7 @@ class WakeContext:
             ``"<view>/<node id>: <problem>"`` per new problem, by view name.
         """
         changed = set(changed)
-        # Stored artifact views are left out: one may have frozen since the claim, and
-        # "fixing" a screen that is no longer live would bring it back.
-        stored = {n: v for n, v in self._stored_views.items() if not n.startswith("art-")}
-        views = {**stored, **self._views}
+        views = {**self._stored_views, **self._views}
         for artifact_id, shown in self._artifacts.items():
             name = view_name_for(artifact_id)
             if shown is None:

@@ -23,13 +23,10 @@ from loguru import logger
 from pydantic import BaseModel, Field, ValidationError
 
 from orqest.assistants._db import from_iso, to_iso
-from orqest.assistants.views import ViewStore
+from orqest.assistants.views import ARTIFACT_VIEW_PREFIX, ViewStore
 from orqest.sandbox._identifiers import check_identifier
 from orqest.ui.registry import ComponentRegistry
-from orqest.ui.view import ResolvedView, ViewNode, ViewSpec, fallback_view, resolve_view
-
-ARTIFACT_VIEW_PREFIX = "art-"
-"""Views with this prefix belong to artifacts; ``publish_view`` refuses the names."""
+from orqest.ui.view import ResolvedView, ViewNode, ViewSpec, resolve_view
 
 MAX_ARTIFACT_ID_CHARS = 64 - len(ARTIFACT_VIEW_PREFIX)
 """Longest id: the view name ``art-<id>`` must itself be a valid identifier."""
@@ -342,9 +339,10 @@ class ArtifactStore:
         """Commit a wake's buffered shows (``ArtifactShow``) and dismissals (``None``).
 
         A dismissal freezes the artifact against ``context`` and does nothing to a
-        pinned or already frozen one. A show of a pinned frozen one is ignored (the owner kept what they saw). A show makes it live and active again (a pinned
-        one stays pinned); its deadline is ``expires_in_s`` from ``now``, or the one it
-        has if it is live and the show gives none.
+        pinned or already frozen one. A show of a pinned frozen one is ignored, because
+        the owner kept what they saw. Any other show makes the artifact live and active
+        again (a pinned one stays pinned); its deadline is ``expires_in_s`` from ``now``,
+        or the one it has if it is live and the show gives none.
 
         Raises:
             ArtifactViewCollision: If an id with no row names a view of ``address``.
@@ -419,11 +417,16 @@ class ArtifactStore:
     ) -> None:
         """Resolve ``row``'s tree against ``context``, keep it as the snapshot and remove the view.
 
-        Sets ``status``. Does nothing to the snapshot of an already frozen artifact.
+        Sets ``status``. Does nothing to the snapshot of an already frozen artifact. A view
+        that is missing or can't be decoded freezes as an empty layout: never a fallback
+        view, which would copy the raw state into the snapshot.
         """
         if not row.frozen:
             spec = await self._views.get(row.address, row.view_name)
-            resolved = resolve_view(spec or fallback_view(row.view_name), self._registry, context)
+            if spec is None:
+                empty = ViewNode(id="root", component_type="layout")
+                spec = ViewSpec(name=row.view_name, root=empty)
+            resolved = resolve_view(spec, self._registry, context)
             await self._db.execute(
                 "UPDATE artifacts SET snapshot=? WHERE address=? AND artifact_id=?",
                 (resolved.model_dump_json(), row.address, row.artifact_id),
@@ -495,13 +498,12 @@ class ArtifactStore:
         await self.freeze(row, "expired", now, context)
         return row.model_copy(update={"status": "expired", "frozen": True, "updated_at": now})
 
-    async def delete(self, address: str, artifact_id: str) -> bool:
-        """Remove the row, its snapshot and its view; whether there was a row."""
-        cur = await self._db.execute(
+    async def delete(self, address: str, artifact_id: str) -> None:
+        """Remove the row, its snapshot and its view."""
+        await self._db.execute(
             "DELETE FROM artifacts WHERE address=? AND artifact_id=?", (address, artifact_id)
         )
         await self._views.delete(address, view_name_for(artifact_id))
-        return cur.rowcount > 0
 
     async def _set_status(
         self, address: str, artifact_id: str, status: ArtifactStatus, now: datetime

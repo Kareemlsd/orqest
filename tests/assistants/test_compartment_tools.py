@@ -9,6 +9,7 @@ import tempfile
 import traceback
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -1383,7 +1384,7 @@ def _chained() -> Exception:
 
 
 def test_a_redacted_crash_log_has_frames_and_types_for_the_whole_chain(default_sink):
-    log_crash("it broke", _chained(), redact=True)
+    log_crash("it broke", _chained())
     text = "".join(default_sink)
     assert SECRET not in text
     for name in ("it broke", "OperationalError: disk I/O error", "KeyError", "ValueError"):
@@ -1402,17 +1403,84 @@ def test_a_redacted_crash_log_has_frames_and_types_for_the_whole_chain(default_s
     ],
 )
 def test_a_redacted_crash_log_keeps_only_database_and_os_text(default_sink, exc, kept):
-    log_crash("it broke", exc, redact=True)
+    log_crash("it broke", exc)
     text = "".join(default_sink)
     assert type(exc).__name__ in text
     assert (str(exc) in text) is kept
 
 
-def test_a_crash_log_without_a_keeper_keeps_its_full_text(default_sink):
-    log_crash("it broke", _chained())
-    text = "".join(default_sink)
-    assert SECRET in text
-    assert "disk I/O error" in text
+@pytest.mark.asyncio
+async def test_without_a_keeper_a_second_crash_logs_the_exception_object():
+    records: list[dict[str, Any]] = []
+    sink = logger.add(lambda m: records.append(m.record), level="ERROR")
+
+    async def crash(text: str) -> int:
+        raise ValueError(text)
+
+    tasks = [asyncio.create_task(crash(text)) for text in ("one", "two")]
+    await asyncio.wait(tasks)
+    try:
+        with pytest.raises(ValueError):
+            _reap([("first", tasks[0]), ("second", tasks[1])])
+    finally:
+        logger.remove(sink)
+    [record] = records
+    assert record["message"] == "worker 'second' also crashed: ValueError('two')"
+    assert record["exception"].value is tasks[1].exception()
+
+
+@pytest.mark.asyncio
+async def test_without_a_keeper_a_failure_while_stopping_logs_the_exception_object():
+    records: list[dict[str, Any]] = []
+    sink = logger.add(lambda m: records.append(m.record), level="ERROR")
+
+    async def stubborn() -> int:
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            raise ValueError("late") from None
+        return 0
+
+    task = asyncio.create_task(stubborn())
+    await asyncio.sleep(0)
+    try:
+        await _cancel_and_wait({"slow": task})
+    finally:
+        logger.remove(sink)
+    [record] = records
+    assert record["message"] == "worker 'slow' failed while stopping: ValueError('late')"
+    assert record["exception"].value is task.exception()
+
+
+@dataclass(frozen=True)
+class FrozenFailure(Exception):
+    """A frozen dataclass exception refuses attribute assignment."""
+
+    code: int = 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [ValueError, FrozenFailure])
+async def test_with_a_keeper_a_failure_leaves_a_run_with_nothing_behind_it(
+    tmp_path, monkeypatch, default_sink, failure
+):
+    async with world(tmp_path, Scripted()) as (rt, _keeper):
+
+        async def crash(*_: Any, **__: Any) -> int:
+            try:
+                raise KeyError(SECRET)
+            except KeyError:
+                raise failure() from None
+
+        monkeypatch.setattr(rt, "_process_llm", crash)
+        await rt.send("friend", "a", "nudge", {})
+        with pytest.raises(failure) as caught:
+            await rt.tick()
+    exc = caught.value
+    assert exc.__context__ is None
+    assert exc.__cause__ is None
+    assert SECRET not in "".join(default_sink)
+    assert "run of 'a' failed" in "".join(default_sink)
 
 
 @pytest.mark.asyncio
@@ -1781,19 +1849,22 @@ async def test_a_value_new_to_state_is_refused_even_if_state_holds_it(tmp_path, 
 @pytest.mark.parametrize(
     ("patch", "after"),
     [
-        ({SECRET: 2}, {SECRET: 2, "deep": {"salary": 1}}),
-        ({"deep": {"salary": 2}}, {SECRET: 1, "deep": {"salary": 2}}),
-        ({"salary": 3}, {SECRET: 1, "deep": {"salary": 1}, "salary": 3}),  # held, if deeper
+        ({SECRET: 2}, {SECRET: 2, "deep": {"quarterly": 1}}),
+        ({"deep": {"quarterly": 2}}, {SECRET: 1, "deep": {"quarterly": 2}}),
+        (
+            {"quarterly": 3},
+            {SECRET: 1, "deep": {"quarterly": 1}, "quarterly": 3},
+        ),  # held, if deeper
     ],
 )
 @pytest.mark.asyncio
 async def test_a_key_state_already_holds_can_be_updated(tmp_path, patch, after):
-    initial = {SECRET: 1, "deep": {"salary": 1}}
+    initial = {SECRET: 1, "deep": {"quarterly": 1}}
     script = Scripted([[("update_state", {"patch": patch})]])
     async with world(tmp_path, script) as (rt, keeper):
         await rt.create("b", _spec().model_copy(update={"initial_state": initial}))
         await keeper.grant("b", "c", "read_write", approved_by="owner")
-        await keeper.write("b", "c", "note", {"t": SECRET, "category": "salary"})
+        await keeper.write("b", "c", "note", {"t": SECRET, "category": "quarterly"})
         await rt.send("friend", "b", "nudge", {})
         assert await rt.tick() == 1
         assert (await rt.get("b")).state == after
@@ -1802,10 +1873,10 @@ async def test_a_key_state_already_holds_can_be_updated(tmp_path, patch, after):
 @pytest.mark.parametrize(
     "patch",
     [
-        {"salary": 1},  # a new key equal to a stored value
-        {"deep": {"salary": 1}},
+        {"quarterly": 1},  # a new key equal to a stored value
+        {"deep": {"quarterly": 1}},
         {"held": SECRET},  # a held key does not excuse a new value
-        {"held": {"salary": 1}},
+        {"held": {"quarterly": 1}},
     ],
 )
 @pytest.mark.asyncio
@@ -1815,7 +1886,7 @@ async def test_a_new_key_or_a_new_value_under_a_held_key_is_refused(tmp_path, pa
     async with world(tmp_path, script) as (rt, keeper):
         await rt.create("b", _spec().model_copy(update={"initial_state": initial}))
         await keeper.grant("b", "c", "read_write", approved_by="owner")
-        await keeper.write("b", "c", "note", {"t": SECRET, "category": "salary"})
+        await keeper.write("b", "c", "note", {"t": SECRET, "category": "quarterly"})
         await rt.send("friend", "b", "nudge", {})
         assert await rt.tick() == 1
         assert (await rt.get("b")).state == initial
@@ -1889,14 +1960,14 @@ async def test_a_stored_value_in_a_nodes_values_is_refused(tmp_path, call):
 @pytest.mark.asyncio
 async def test_a_binding_path_is_not_text(tmp_path):
     # It names a state key, so a model could not rephrase it.
-    child = {"id": "t", "component_type": "stat_tile", "bindings": {"value": "state.salary"}}
+    child = {"id": "t", "component_type": "stat_tile", "bindings": {"value": "state.quarterly"}}
     child["data"] = {"label": "Pay"}
     root = {"id": "root", "component_type": "layout", "children": [child]}
     script = Scripted([[("publish_view", {"name": "page", "root": root})]])
     async with world(tmp_path, script) as (rt, keeper):
-        await rt.create("b", _spec().model_copy(update={"initial_state": {"salary": "high"}}))
+        await rt.create("b", _spec().model_copy(update={"initial_state": {"quarterly": "high"}}))
         await keeper.grant("b", "c", "read_write", approved_by="owner")
-        await keeper.write("b", "c", "note", {"category": "salary"})
+        await keeper.write("b", "c", "note", {"category": "quarterly"})
         await rt.send("friend", "b", "nudge", {})
         assert await rt.tick() == 1
         assert await rt.list_views("b") == ["page"], script.results("publish_view")

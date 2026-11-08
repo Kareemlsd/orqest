@@ -52,7 +52,7 @@ def bare_ctx():
     from orqest.assistants.context import WakeContext
 
     return WakeContext(
-        address="coach", now=T0, state={}, state_schema=None, contracts=ContractRegistry()
+        address="helper", now=T0, state={}, state_schema=None, contracts=ContractRegistry()
     )
 
 
@@ -117,11 +117,11 @@ class Env:
         self.events: list[tuple[str, dict]] = []
         bus.subscribe_all(lambda e: self.events.append((e.event_type, e.data)))
 
-    async def dismiss(self, id="plan", address="coach") -> None:
+    async def dismiss(self, id="plan", address="helper") -> None:
         await self.rt.send("app", address, "dismiss", {"id": id})
         await self.rt.tick()
 
-    async def show(self, id="plan", address="coach", **payload) -> None:
+    async def show(self, id="plan", address="helper", **payload) -> None:
         await self.rt.send("app", address, "show", {"id": id, **payload})
         await self.rt.tick()
 
@@ -133,7 +133,7 @@ class Env:
 async def env(tmp_path):
     clock, bus, shower = Clock(), EventBus(), Shower()
     async with AssistantRuntime(tmp_path / "r.db", clock=clock, bus=bus) as rt:
-        await rt.register_code("coach", shower)
+        await rt.register_code("helper", shower)
         await rt.register_code("other", Shower())
         yield Env(rt, clock, bus, shower)
 
@@ -146,7 +146,7 @@ def rt(env):
 async def test_show_creates_active_artifact_and_emits(env):
     await env.show(expires_in_s=60, allowed_actions=["done"], source_refs=["s1"])
     [meta] = await env.rt.list_artifacts()
-    assert (meta.artifact_id, meta.address, meta.view_name) == ("plan", "coach", "art-plan")
+    assert (meta.artifact_id, meta.address, meta.view_name) == ("plan", "helper", "art-plan")
     assert (meta.status, meta.version, meta.title) == ("active", 1, "Plan")
     assert meta.expires_at == T0 + timedelta(seconds=60) and meta.freshness == T0
     assert meta.allowed_actions == ["done"] and meta.source_refs == ["s1"]
@@ -155,8 +155,8 @@ async def test_show_creates_active_artifact_and_emits(env):
     assert [d for t, d in env.events if t == "ui.artifact.show"] == [
         {"artifact_id": "plan", "version": 1, "status": "active"}
     ]
-    assert await env.rt.list_views("coach") == ["art-plan"]
-    assert "hello" in tree_text(await env.rt.render_view("coach", "art-plan"))
+    assert await env.rt.list_views("helper") == ["art-plan"]
+    assert "hello" in tree_text(await env.rt.render_view("helper", "art-plan"))
 
 
 async def test_show_same_id_updates_and_bumps_version(env):
@@ -165,46 +165,46 @@ async def test_show_same_id_updates_and_bumps_version(env):
     [meta] = await env.rt.list_artifacts()
     assert (meta.version, meta.title, meta.created_at, meta.updated_at) == (2, "Plan v2", T0, T0)
     assert env.kinds() == ["ui.artifact.show", "ui.artifact.update"]
-    view = await env.rt._view_store().get("coach", "art-plan")
+    view = await env.rt._view_store().get("helper", "art-plan")
     assert view.version == 2
 
 
 async def test_same_id_twice_in_one_wake_last_wins_one_bump(env):
     await env.show()
-    await env.rt.send("app", "coach", "twice", {})
+    await env.rt.send("app", "helper", "twice", {})
     await env.rt.tick()
     [meta] = await env.rt.list_artifacts()
     assert meta.version == 2
-    view = await env.rt._view_store().get("coach", "art-plan")
+    view = await env.rt._view_store().get("helper", "art-plan")
     assert view.root.children[0].data["items"][0]["label"] == "second"
 
 
 async def test_dismiss_keeps_it_searchable_but_not_active(env):
     await env.show(title="Evening review")
-    await env.rt.send("app", "coach", "dismiss", {"id": "plan"})
+    await env.rt.send("app", "helper", "dismiss", {"id": "plan"})
     await env.rt.tick()
     assert await env.rt.list_artifacts(status={"active", "pinned"}) == []
     [found] = await env.rt.search_artifacts("evening")
     assert found.status == "dismissed" and found.version == 1
     assert env.kinds() == ["ui.artifact.show", "ui.artifact.dismiss"]
-    snap = await env.rt.render_view("coach", "art-plan")  # from its snapshot
+    snap = await env.rt.render_view("helper", "art-plan")  # from its snapshot
     assert "hello" in tree_text(snap)
-    assert await env.rt.list_views("coach") == []
-    assert await env.rt._view_store().get("coach", "art-plan") is None
+    assert await env.rt.list_views("helper") == []
+    assert await env.rt._view_store().get("helper", "art-plan") is None
 
 
 async def test_dismissing_twice_or_unknown_emits_nothing(env):
     await env.show()
     for _ in range(2):
-        await env.rt.send("app", "coach", "dismiss", {"id": "plan"})
-    await env.rt.send("app", "coach", "dismiss", {"id": "nope"})
+        await env.rt.send("app", "helper", "dismiss", {"id": "plan"})
+    await env.rt.send("app", "helper", "dismiss", {"id": "nope"})
     await env.rt.tick()
     assert env.kinds() == ["ui.artifact.show", "ui.artifact.dismiss"]
 
 
 async def test_dismissed_shown_again_becomes_active_with_a_new_version(env):
     await env.show()
-    await env.rt.send("app", "coach", "dismiss", {"id": "plan"})
+    await env.rt.send("app", "helper", "dismiss", {"id": "plan"})
     await env.rt.tick()
     await env.show()
     [meta] = await env.rt.list_artifacts()
@@ -223,8 +223,8 @@ async def test_expiry_marks_it_expired_and_emits_once(env):
     assert meta.status == "expired"
     assert env.kinds() == ["ui.artifact.show", "ui.artifact.expire"]
     assert await env.rt.search_artifacts("plan")
-    assert "hello" in tree_text(await env.rt.render_view("coach", "art-plan"))
-    assert await env.rt.list_views("coach") == []
+    assert "hello" in tree_text(await env.rt.render_view("helper", "art-plan"))
+    assert await env.rt.list_views("helper") == []
 
 
 async def test_expiry_removes_the_live_view(env):
@@ -252,8 +252,8 @@ async def test_expiry_in_run_forever(tmp_path):
     seen = []
     bus.subscribe("ui.artifact.expire", lambda e: seen.append(e.data))
     async with AssistantRuntime(tmp_path / "r.db", clock=clock, bus=bus) as rt:
-        await rt.register_code("coach", Shower())
-        await rt.send("app", "coach", "show", {"id": "plan", "expires_in_s": 5})
+        await rt.register_code("helper", Shower())
+        await rt.send("app", "helper", "show", {"id": "plan", "expires_in_s": 5})
         await rt.tick()
         clock.advance(seconds=6)
         task = asyncio.create_task(rt.run_forever(poll_interval_s=0.01))
@@ -268,7 +268,7 @@ async def test_expiry_in_run_forever(tmp_path):
 
 async def test_pinned_never_expires(env):
     await env.show(expires_in_s=60)
-    pinned = await env.rt.pin_artifact("coach", "plan", True)
+    pinned = await env.rt.pin_artifact("helper", "plan", True)
     assert pinned.status == "pinned"
     env.clock.advance(days=30)
     await env.rt.tick()
@@ -279,7 +279,7 @@ async def test_pinned_never_expires(env):
 
 async def test_pinned_artifact_updated_stays_pinned(env):
     await env.show()
-    await env.rt.pin_artifact("coach", "plan", True)
+    await env.rt.pin_artifact("helper", "plan", True)
     await env.show(text="newer")
     [meta] = await env.rt.list_artifacts()
     assert (meta.status, meta.version) == ("pinned", 2)
@@ -288,41 +288,41 @@ async def test_pinned_artifact_updated_stays_pinned(env):
 
 async def test_pin_is_idempotent_and_unpin_returns_to_active(env):
     await env.show()
-    await env.rt.pin_artifact("coach", "plan", True)
-    await env.rt.pin_artifact("coach", "plan", True)
-    assert (await env.rt.pin_artifact("coach", "plan", False)).status == "active"
+    await env.rt.pin_artifact("helper", "plan", True)
+    await env.rt.pin_artifact("helper", "plan", True)
+    assert (await env.rt.pin_artifact("helper", "plan", False)).status == "active"
     assert env.kinds() == ["ui.artifact.show", "ui.artifact.pin", "ui.artifact.pin"]
 
 
 async def test_unpin_of_an_unpinned_artifact_is_a_no_op(env):
     await env.show()
-    meta = await env.rt.pin_artifact("coach", "plan", False)
+    meta = await env.rt.pin_artifact("helper", "plan", False)
     assert meta.status == "active"
     assert env.kinds() == ["ui.artifact.show"]
 
 
 async def test_pin_unknown_raises(env):
     with pytest.raises(UnknownArtifact):
-        await env.rt.pin_artifact("coach", "nope", True)
+        await env.rt.pin_artifact("helper", "nope", True)
 
 
 async def test_pin_a_dismissed_screen_keeps_its_snapshot(env):
     await env.show()
     await env.dismiss()
-    pinned = await env.rt.pin_artifact("coach", "plan", True)
+    pinned = await env.rt.pin_artifact("helper", "plan", True)
     assert (pinned.status, pinned.frozen) == ("pinned", True)
     assert "ui.artifact.pin" in env.kinds()
-    assert "hello" in tree_text(await env.rt.render_view("coach", "art-plan"))
-    assert await env.rt.list_views("coach") == []
-    assert (await env.rt.pin_artifact("coach", "plan", False)).status == "dismissed"
+    assert "hello" in tree_text(await env.rt.render_view("helper", "art-plan"))
+    assert await env.rt.list_views("helper") == []
+    assert (await env.rt.pin_artifact("helper", "plan", False)).status == "dismissed"
 
 
 async def test_pin_an_expired_screen_works_with_no_live_assistant(env):
     await env.show(expires_in_s=1)
     env.clock.advance(seconds=5)
     await env.rt.tick()
-    await env.rt.retire("coach")
-    assert (await env.rt.pin_artifact("coach", "plan", True)).status == "pinned"
+    await env.rt.retire("helper")
+    assert (await env.rt.pin_artifact("helper", "plan", True)).status == "pinned"
     env.clock.advance(days=5)
     await env.rt.tick()
     assert (await env.rt.list_artifacts())[0].status == "pinned"
@@ -330,11 +330,11 @@ async def test_pin_an_expired_screen_works_with_no_live_assistant(env):
 
 async def test_unpinning_a_live_one_brings_its_old_deadline_back(env):
     await env.show(expires_in_s=60)
-    await env.rt.pin_artifact("coach", "plan", True)
+    await env.rt.pin_artifact("helper", "plan", True)
     env.clock.advance(days=1)
     await env.rt.tick()
     assert (await env.rt.list_artifacts())[0].status == "pinned"
-    assert (await env.rt.pin_artifact("coach", "plan", False)).status == "active"
+    assert (await env.rt.pin_artifact("helper", "plan", False)).status == "active"
     await env.rt.tick()  # its deadline passed long ago
     assert (await env.rt.list_artifacts())[0].status == "expired"
     assert env.kinds().count("ui.artifact.expire") == 1
@@ -342,12 +342,12 @@ async def test_unpinning_a_live_one_brings_its_old_deadline_back(env):
 
 async def test_a_model_cannot_dismiss_a_pinned_artifact(env):
     await env.show()
-    await env.rt.pin_artifact("coach", "plan", True)
+    await env.rt.pin_artifact("helper", "plan", True)
     await env.dismiss()
     [meta] = await env.rt.list_artifacts()
     assert (meta.status, meta.frozen) == ("pinned", False)
     assert "ui.artifact.dismiss" not in env.kinds()
-    assert await env.rt.list_views("coach") == ["art-plan"]
+    assert await env.rt.list_views("helper") == ["art-plan"]
 
 
 async def test_expired_stays_expired_after_a_restart(tmp_path):
@@ -356,8 +356,8 @@ async def test_expired_stays_expired_after_a_restart(tmp_path):
     bus.subscribe_all(lambda e: events.append(e.event_type))
     path = tmp_path / "r.db"
     async with AssistantRuntime(path, clock=clock, bus=bus) as rt:
-        await rt.register_code("coach", Shower())
-        await rt.send("app", "coach", "show", {"id": "plan", "expires_in_s": 60})
+        await rt.register_code("helper", Shower())
+        await rt.send("app", "helper", "show", {"id": "plan", "expires_in_s": 60})
         await rt.tick()
         clock.advance(seconds=61)
         await rt.tick()
@@ -385,34 +385,34 @@ async def test_expiry_emission_failure_never_breaks_a_tick(env):
 async def test_action_not_allowed_is_refused(env):
     await env.show(allowed_actions=["done"])
     with pytest.raises(ValueError, match="not allowed"):
-        await env.rt.artifact_action("coach", "plan", "delete", {}, sender="app")
-    assert await env.rt.inbox.list(recipient="coach", status="pending") == []
+        await env.rt.artifact_action("helper", "plan", "delete", {}, sender="app")
+    assert await env.rt.inbox.list(recipient="helper", status="pending") == []
 
 
 async def test_action_unknown_or_off_screen_is_refused(env):
     with pytest.raises(UnknownArtifact):
-        await env.rt.artifact_action("coach", "nope", "done", {}, sender="app")
+        await env.rt.artifact_action("helper", "nope", "done", {}, sender="app")
     await env.show(allowed_actions=["done"], expires_in_s=1)
     env.clock.advance(seconds=2)
     await env.rt.tick()
     with pytest.raises(ValueError, match="expired"):
-        await env.rt.artifact_action("coach", "plan", "done", {}, sender="app")
+        await env.rt.artifact_action("helper", "plan", "done", {}, sender="app")
 
 
 async def test_allowed_action_reaches_the_assistant(env):
     await env.show(allowed_actions=["done"])
-    mid = await env.rt.artifact_action("coach", "plan", "done", {"n": 1}, sender="app")
+    mid = await env.rt.artifact_action("helper", "plan", "done", {"n": 1}, sender="app")
     message = await env.rt.inbox.get(mid)
-    assert (message.sender, message.recipient, message.type) == ("app", "coach", "ui.action")
+    assert (message.sender, message.recipient, message.type) == ("app", "helper", "ui.action")
     await env.rt.tick()
     assert env.shower.actions == [{"artifact_id": "plan", "action": "done", "value": {"n": 1}}]
 
 
 async def test_failed_run_shows_no_artifact(env):
-    await env.rt.send("app", "coach", "boom", {})
+    await env.rt.send("app", "helper", "boom", {})
     await env.rt.tick()
     assert await env.rt.list_artifacts() == []
-    assert await env.rt.list_views("coach") == []
+    assert await env.rt.list_views("helper") == []
     assert env.kinds() == []
 
 
@@ -424,7 +424,7 @@ async def test_invalid_tree_is_refused_like_publish_view(env):
     from orqest.assistants.contracts import ContractRegistry
 
     ctx = WakeContext(
-        address="coach", now=T0, state={}, state_schema=None, contracts=ContractRegistry()
+        address="helper", now=T0, state={}, state_schema=None, contracts=ContractRegistry()
     )
     with pytest.raises(ViewValidationError, match="hologram"):
         ctx.show_artifact("plan", intent="i", title="t", a11y_label="a", root=bad)
@@ -437,7 +437,7 @@ async def test_bad_ids_are_refused(env, bad):
     from orqest.assistants.contracts import ContractRegistry
 
     ctx = WakeContext(
-        address="coach", now=T0, state={}, state_schema=None, contracts=ContractRegistry()
+        address="helper", now=T0, state={}, state_schema=None, contracts=ContractRegistry()
     )
     with pytest.raises(ValueError):
         ctx.show_artifact(bad, intent="i", title="t", a11y_label="a", root=tree())
@@ -455,21 +455,21 @@ async def test_search_matches_title_and_intent(env):
 
 
 async def test_two_addresses_can_use_the_same_id(env):
-    await env.show("plan", address="coach", text="one")
+    await env.show("plan", address="helper", text="one")
     await env.show("plan", address="other", text="two")
     metas = {m.address: m for m in await env.rt.list_artifacts()}
-    assert {a: m.version for a, m in metas.items()} == {"coach": 1, "other": 1}
-    assert "one" in tree_text(await env.rt.render_view("coach", "art-plan"))
+    assert {a: m.version for a, m in metas.items()} == {"helper": 1, "other": 1}
+    assert "one" in tree_text(await env.rt.render_view("helper", "art-plan"))
     assert "two" in tree_text(await env.rt.render_view("other", "art-plan"))
     await env.rt.pin_artifact("other", "plan", True)
     assert {m.address: m.status for m in await env.rt.list_artifacts()} == {
-        "coach": "active",
+        "helper": "active",
         "other": "pinned",
     }
-    await env.rt.retire("coach")
+    await env.rt.retire("helper")
     await env.show("plan", address="other", text="three")  # unaffected by the other's retirement
     versions = {m.address: m.version for m in await env.rt.list_artifacts()}
-    assert versions == {"coach": 1, "other": 2}
+    assert versions == {"helper": 1, "other": 2}
 
 
 async def test_publish_view_cannot_write_artifact_views(env):
@@ -478,7 +478,7 @@ async def test_publish_view_cannot_write_artifact_views(env):
     from orqest.ui.view import ViewSpec
 
     ctx = WakeContext(
-        address="coach", now=T0, state={}, state_schema=None, contracts=ContractRegistry()
+        address="helper", now=T0, state={}, state_schema=None, contracts=ContractRegistry()
     )
     with pytest.raises(ViewValidationError, match="reserved"):
         ctx.publish_view(ViewSpec(name="art-plan", root=tree()))
@@ -489,10 +489,10 @@ async def test_artifact_id_cannot_take_over_an_existing_view(env):
     from orqest.ui.view import ViewSpec
 
     async with transaction(env.rt._db):
-        await env.rt._view_store().put("coach", ViewSpec(name="art-plan", root=tree()))
+        await env.rt._view_store().put("helper", ViewSpec(name="art-plan", root=tree()))
     await env.show("plan")
     assert await env.rt.list_artifacts() == []
-    view = await env.rt._view_store().get("coach", "art-plan")
+    view = await env.rt._view_store().get("helper", "art-plan")
     assert view.root.children[0].data["items"][0]["label"] == "hello"
 
 
@@ -554,13 +554,13 @@ async def test_llm_show_artifact_result_and_refusals(tmp_path):
 async def test_llm_can_use_an_id_another_assistant_has(tmp_path):
     script = Script([("show_artifact", SHOW)])
     async with _runtime(tmp_path, script) as rt:
-        await rt.register_code("coach", Shower())
-        await rt.send("app", "coach", "show", {"id": "plan"})
+        await rt.register_code("briefer", Shower())
+        await rt.send("app", "briefer", "show", {"id": "plan"})
         await rt.tick()
         await rt.create("helper", _spec(allowed_contracts=[]))
         await rt.send("t", "helper", "nudge", {})
         await rt.tick()
-        assert sorted(m.address for m in await rt.list_artifacts()) == ["coach", "helper"]
+        assert sorted(m.address for m in await rt.list_artifacts()) == ["briefer", "helper"]
     assert [r.content for r in script.returns] == ["shown: plan"]
 
 
@@ -639,8 +639,8 @@ async def test_a_hung_subscriber_cannot_stall_expiry(tmp_path):
         await hang.wait()
 
     async with AssistantRuntime(tmp_path / "r.db", clock=clock, bus=bus, run_timeout_s=0.2) as rt:
-        await rt.register_code("coach", Shower())
-        await rt.send("app", "coach", "show", {"id": "plan", "expires_in_s": 1})
+        await rt.register_code("helper", Shower())
+        await rt.send("app", "helper", "show", {"id": "plan", "expires_in_s": 1})
         await rt.tick()
         bus.subscribe("ui.artifact.expire", stuck)
         clock.advance(seconds=2)
@@ -657,8 +657,8 @@ async def test_a_cancelled_subscriber_does_not_end_the_loop(tmp_path, event):
         raise asyncio.CancelledError()
 
     async with AssistantRuntime(tmp_path / "r.db", clock=clock, bus=bus) as rt:
-        await rt.register_code("coach", Shower())
-        await rt.send("app", "coach", "show", {"id": "plan", "expires_in_s": 1})
+        await rt.register_code("helper", Shower())
+        await rt.send("app", "helper", "show", {"id": "plan", "expires_in_s": 1})
         await rt.tick()
         bus.subscribe(event, cancelled)
         if event == "ui.artifact.expire":
@@ -670,9 +670,9 @@ async def test_a_cancelled_subscriber_does_not_end_the_loop(tmp_path, event):
             await asyncio.gather(task, return_exceptions=True)
             assert (await rt.list_artifacts())[0].status == "expired"
         elif event == "ui.artifact.pin":
-            await rt.pin_artifact("coach", "plan", True)
+            await rt.pin_artifact("helper", "plan", True)
         else:
-            await rt.delete_artifact("coach", "plan")
+            await rt.delete_artifact("helper", "plan")
             assert await rt.list_artifacts() == []
 
 
@@ -725,8 +725,8 @@ async def test_the_deadline_counts_from_commit_not_from_wake_start(tmp_path):
             )
 
     async with AssistantRuntime(tmp_path / "r.db", clock=clock) as rt:
-        await rt.register_code("coach", Slow())
-        await rt.send("app", "coach", "go", {})
+        await rt.register_code("helper", Slow())
+        await rt.send("app", "helper", "go", {})
         await rt.tick()
         [meta] = await rt.list_artifacts()
         assert (meta.status, meta.expires_at) == ("active", clock.now + timedelta(seconds=60))
@@ -770,22 +770,25 @@ async def test_search_is_bounded(env):
 async def test_action_value_must_be_a_dict(env):
     await env.show(allowed_actions=["done"])
     with pytest.raises(TypeError):
-        await env.rt.artifact_action("coach", "plan", "done", ["x"], sender="app")
+        await env.rt.artifact_action("helper", "plan", "done", ["x"], sender="app")
 
 
 async def test_action_respects_the_assistants_contracts(tmp_path):
     contracts = ContractRegistry()
     contracts.register(
         Contract(
-            address="coach", message_type="show", payload_schema={"type": "object"}, description="d"
+            address="helper",
+            message_type="show",
+            payload_schema={"type": "object"},
+            description="d",
         )
     )
     async with AssistantRuntime(tmp_path / "r.db", clock=Clock(), contracts=contracts) as rt:
-        await rt.register_code("coach", Shower())
-        await rt.send("app", "coach", "show", {"id": "plan", "allowed_actions": ["done"]})
+        await rt.register_code("helper", Shower())
+        await rt.send("app", "helper", "show", {"id": "plan", "allowed_actions": ["done"]})
         await rt.tick()
         with pytest.raises(ContractViolation):
-            await rt.artifact_action("coach", "plan", "done", {}, sender="app")
+            await rt.artifact_action("helper", "plan", "done", {}, sender="app")
 
 
 async def test_a_corrupt_row_is_skipped_and_logged_once(env):
@@ -824,7 +827,7 @@ async def test_a_frozen_artifact_costs_a_commit_nothing(env):
     for i in range(5):
         await env.show(f"t{i}")
         await env.dismiss(f"t{i}")
-    assert await env.rt.list_views("coach") == []
+    assert await env.rt.list_views("helper") == []
     cur = await env.rt._db.execute("SELECT COUNT(*) FROM views")
     assert (await cur.fetchone())[0] == 0
     cur = await env.rt._db.execute("SELECT COUNT(*) FROM artifacts WHERE snapshot IS NOT NULL")
@@ -835,10 +838,10 @@ async def test_reshow_of_a_frozen_artifact_goes_live_again(env):
     await env.show(text="old")
     await env.dismiss()
     await env.show(text="new")
-    assert await env.rt.list_views("coach") == ["art-plan"]
+    assert await env.rt.list_views("helper") == ["art-plan"]
     cur = await env.rt._db.execute("SELECT snapshot FROM artifacts")
     assert (await cur.fetchone())[0] is None
-    assert "new" in tree_text(await env.rt.render_view("coach", "art-plan"))
+    assert "new" in tree_text(await env.rt.render_view("helper", "art-plan"))
 
 
 async def test_snapshot_is_resolved_against_state_when_frozen(tmp_path):
@@ -865,16 +868,16 @@ async def test_snapshot_is_resolved_against_state_when_frozen(tmp_path):
                 ctx.dismiss_artifact("plan")
 
     async with AssistantRuntime(tmp_path / "r.db", clock=clock) as rt:
-        await rt.register_code("coach", Bound(), initial_state={}, state_schema={"type": "object"})
-        await rt.send("app", "coach", "show", {})
+        await rt.register_code("helper", Bound(), initial_state={}, state_schema={"type": "object"})
+        await rt.send("app", "helper", "show", {})
         await rt.tick()
-        await rt.send("app", "coach", "dismiss", {})
+        await rt.send("app", "helper", "dismiss", {})
         await rt.tick()
-        text = tree_text(await rt.render_view("coach", "art-plan"))
+        text = tree_text(await rt.render_view("helper", "art-plan"))
         assert "changed later" in text  # as of the moment it was frozen
-        await rt.send("app", "coach", "noop", {})
+        await rt.send("app", "helper", "noop", {})
         await rt.tick()
-        assert "changed later" in tree_text(await rt.render_view("coach", "art-plan"))
+        assert "changed later" in tree_text(await rt.render_view("helper", "art-plan"))
 
 
 # Retire and delete
@@ -883,22 +886,22 @@ async def test_snapshot_is_resolved_against_state_when_frozen(tmp_path):
 async def test_retire_freezes_artifacts_and_keeps_them_renderable(env):
     await env.show("a")
     await env.show("b")
-    await env.rt.pin_artifact("coach", "b", True)
+    await env.rt.pin_artifact("helper", "b", True)
     await env.show("c", address="other")
-    await env.rt.retire("coach")
-    by_id = {m.artifact_id: m for m in await env.rt.list_artifacts() if m.address == "coach"}
+    await env.rt.retire("helper")
+    by_id = {m.artifact_id: m for m in await env.rt.list_artifacts() if m.address == "helper"}
     assert (by_id["a"].status, by_id["a"].frozen) == ("dismissed", True)
     assert (by_id["b"].status, by_id["b"].frozen) == ("pinned", True)
     assert [m.status for m in await env.rt.list_artifacts() if m.address == "other"] == ["active"]
     assert [d for t, d in env.events if t == "ui.artifact.dismiss"] == [
         {"artifact_id": "a", "version": 1, "status": "dismissed"}
     ]
-    assert "hello" in tree_text(await env.rt.render_view("coach", "art-a"))
-    assert "hello" in tree_text(await env.rt.render_view("coach", "art-b"))
-    assert [m.artifact_id for m in await env.rt.search_artifacts("plan") if m.address == "coach"]
+    assert "hello" in tree_text(await env.rt.render_view("helper", "art-a"))
+    assert "hello" in tree_text(await env.rt.render_view("helper", "art-b"))
+    assert [m.artifact_id for m in await env.rt.search_artifacts("plan") if m.address == "helper"]
     with pytest.raises(ValueError, match="no longer on screen"):
-        await env.rt.artifact_action("coach", "b", "done", {}, sender="app")
-    cur = await env.rt._db.execute("SELECT COUNT(*) FROM views WHERE address='coach'")
+        await env.rt.artifact_action("helper", "b", "done", {}, sender="app")
+    cur = await env.rt._db.execute("SELECT COUNT(*) FROM views WHERE address='helper'")
     assert (await cur.fetchone())[0] == 0
 
 
@@ -909,13 +912,13 @@ async def test_delete_removes_the_text_for_real(tmp_path):
     bus.subscribe("ui.artifact.delete", lambda e: seen.append((e.agent_name, e.data)))
     path = tmp_path / "r.db"
     async with AssistantRuntime(path, clock=clock, bus=bus) as rt:
-        await rt.register_code("coach", Shower())
+        await rt.register_code("helper", Shower())
         await rt.register_code("sec", Fixed(secret))
         await rt.send("app", "sec", "show", {})
         await rt.tick()
         await rt.send("app", "sec", "dismiss", {})
         await rt.tick()
-        await rt.send("app", "coach", "show", {"id": "keep", "title": "other"})
+        await rt.send("app", "helper", "show", {"id": "keep", "title": "other"})
         await rt.tick()
         with pytest.raises(UnknownArtifact):
             await rt.delete_artifact("sec", "nope")
@@ -929,8 +932,8 @@ async def test_delete_removes_the_text_for_real(tmp_path):
 
 async def test_delete_of_a_live_artifact_removes_its_view(env):
     await env.show()
-    await env.rt.delete_artifact("coach", "plan")
-    assert await env.rt.list_views("coach") == []
+    await env.rt.delete_artifact("helper", "plan")
+    assert await env.rt.list_views("helper") == []
 
 
 # Rollback leaves artifacts alone
@@ -986,9 +989,9 @@ async def test_prompt_artifact_list_is_bounded(env):
 
     for i in range(MAX_PROMPT_ARTIFACTS + 5):
         await env.show(f"t{i}", title=f"title {i}")
-    metas = await env.rt._artifact_store().list(address="coach")
+    metas = await env.rt._artifact_store().list(address="helper")
     assert len(metas) == MAX_PROMPT_ARTIFACTS + 5
-    record = await env.rt.get("coach")
+    record = await env.rt.get("helper")
     prompt = render_wake_prompt(
         record,
         [],
@@ -1097,59 +1100,44 @@ async def test_delete_with_a_held_reader_returns_fast_warns_and_purges_later(tmp
         logger.remove(sink)
 
 
-async def test_opening_retries_a_pending_purge(tmp_path, monkeypatch):
-    calls = []
-    original = AssistantRuntime._truncate_wal
-
-    async def counting(self):
-        calls.append(1)
-        return await original(self)
-
-    monkeypatch.setattr(AssistantRuntime, "_truncate_wal", counting)
-    async with AssistantRuntime(tmp_path / "r.db", clock=Clock()):
-        assert calls == [1]
-
-
-@pytest.mark.parametrize("setting", [0, 1])
-async def test_delete_restores_secure_delete_and_busy_timeout(env, setting):
+async def test_delete_restores_the_busy_timeout(env):
     await env.show()
     db = env.rt._conn()[0]
-    await db.execute(f"PRAGMA secure_delete={setting}")
-    await env.rt.delete_artifact("coach", "plan")
-    assert (await (await db.execute("PRAGMA secure_delete")).fetchone())[0] == setting
-    assert (await (await db.execute("PRAGMA busy_timeout")).fetchone())[0] == 5000
+    before = (await (await db.execute("PRAGMA busy_timeout")).fetchone())[0]
+    await env.rt.delete_artifact("helper", "plan")
+    assert (await (await db.execute("PRAGMA busy_timeout")).fetchone())[0] == before
 
 
 async def test_a_model_show_on_a_kept_screen_is_refused_and_ignored(tmp_path):
     script = Script([("show_artifact", {**SHOW, "root": root("model rewrite")})])
     async with _runtime(tmp_path, script) as rt:
-        await rt.register_code("coach", Shower())
-        await rt.send("app", "coach", "show", {"id": "plan"})
+        await rt.register_code("briefer", Shower())
+        await rt.send("app", "briefer", "show", {"id": "plan"})
         await rt.tick()
-        await rt.send("app", "coach", "dismiss", {"id": "plan"})
+        await rt.send("app", "briefer", "dismiss", {"id": "plan"})
         await rt.tick()
-        await rt.pin_artifact("coach", "plan", True)
+        await rt.pin_artifact("briefer", "plan", True)
         # the tool refuses
         await rt.create("helper", _spec(allowed_contracts=[]))
-        await rt.register_code("coach2", Shower())
-        assert "hello" in tree_text(await rt.render_view("coach", "art-plan"))
+        await rt.register_code("briefer2", Shower())
+        assert "hello" in tree_text(await rt.render_view("briefer", "art-plan"))
         # code path: the commit ignores it
         lines = []
         sink = logger.add(lambda m: lines.append(str(m)), level="INFO")
         try:
-            await rt.send("app", "coach", "show", {"id": "plan", "text": "rewrite"})
+            await rt.send("app", "briefer", "show", {"id": "plan", "text": "rewrite"})
             await rt.tick()
         finally:
             logger.remove(sink)
         [meta] = await rt.list_artifacts()
         assert (meta.status, meta.frozen, meta.version) == ("pinned", True, 1)
-        assert "hello" in tree_text(await rt.render_view("coach", "art-plan"))
+        assert "hello" in tree_text(await rt.render_view("briefer", "art-plan"))
         assert any("ignored" in ln for ln in lines)
         # a pinned live one can still be updated
-        await rt.send("app", "coach", "show", {"id": "live"})
+        await rt.send("app", "briefer", "show", {"id": "live"})
         await rt.tick()
-        await rt.pin_artifact("coach", "live", True)
-        await rt.send("app", "coach", "show", {"id": "live", "text": "newer"})
+        await rt.pin_artifact("briefer", "live", True)
+        await rt.send("app", "briefer", "show", {"id": "live", "text": "newer"})
         await rt.tick()
         got = {m.artifact_id: m for m in await rt.list_artifacts()}
         assert (got["live"].status, got["live"].version) == ("pinned", 2)
@@ -1193,9 +1181,9 @@ async def test_one_bound_for_a_whole_batch_of_events(tmp_path):
         async with AssistantRuntime(
             tmp_path / "r.db", clock=clock, bus=bus, run_timeout_s=0.3
         ) as rt:
-            await rt.register_code("coach", Shower())
+            await rt.register_code("helper", Shower())
             for i in range(6):
-                await rt.send("app", "coach", "show", {"id": f"t{i}", "expires_in_s": 1})
+                await rt.send("app", "helper", "show", {"id": f"t{i}", "expires_in_s": 1})
             await rt.tick()
             clock.advance(seconds=5)
             t0 = time.monotonic()
@@ -1214,7 +1202,7 @@ async def test_an_idle_poll_opens_no_write_transaction(env):
     assert not [s for s in stmts if "BEGIN" in s]
 
 
-async def test_update_state_ignores_stored_artifact_views_that_may_have_frozen():
+async def test_update_state_reports_stored_views_of_live_artifacts():
     from orqest.assistants.context import WakeContext
     from orqest.ui.view import ViewSpec
 
@@ -1226,7 +1214,7 @@ async def test_update_state_ignores_stored_artifact_views_that_may_have_frozen()
     good = [{"id": "a", "label": "x", "checked": False}]
     stored = [ViewSpec(name="art-plan", root=bound), ViewSpec(name="today", root=bound)]
     ctx = WakeContext(
-        address="coach",
+        address="helper",
         now=T0,
         state={"items": good},
         state_schema=None,
@@ -1236,10 +1224,359 @@ async def test_update_state_ignores_stored_artifact_views_that_may_have_frozen()
     before = ctx.state
     ctx.update_state({"items": "not a list"})
     breaks = ctx._view_breaks(before, ["items"])
-    assert [b.split("/")[0] for b in breaks] == ["today"]
-    # shown in this wake, it is checked
+    assert [b.split("/")[0] for b in breaks] == ["art-plan", "today"]
+    # shown in this wake, it is checked too
     ctx.update_state({"items": good})
     ctx.show_artifact("plan", intent="i", title="t", a11y_label="a", root=bound)
     before = ctx.state
     ctx.update_state({"items": "not a list"})
     assert "art-plan" in [b.split("/")[0] for b in ctx._view_breaks(before, ["items"])]
+
+
+# Final fix wave
+
+
+def _sql(path, query: str, *args) -> list[tuple]:
+    import sqlite3
+
+    conn = sqlite3.connect(path)
+    try:
+        rows = conn.execute(query, args).fetchall()
+        conn.commit()
+        return rows
+    finally:
+        conn.close()
+
+
+class Stateful:
+    """Holds private text in its state and shows a screen that doesn't bind it."""
+
+    async def handle(self, m, ctx):
+        if m.type == "show":
+            ctx.update_state({"private": "STATE-SENTINEL-TEXT"})
+            ctx.show_artifact("plan", intent="i", title="t", a11y_label="a", root=tree())
+        else:
+            ctx.dismiss_artifact("plan")
+
+
+async def test_render_view_of_a_deleted_or_unknown_artifact_never_shows_raw_state(tmp_path):
+    async with AssistantRuntime(tmp_path / "r.db", clock=Clock()) as rt:
+        await rt.register_code("helper", Stateful())
+        await rt.send("app", "helper", "show", {})
+        await rt.tick()
+        assert "STATE-SENTINEL-TEXT" not in tree_text(await rt.render_view("helper", "art-plan"))
+        await rt.delete_artifact("helper", "plan")
+        with pytest.raises(UnknownArtifact):
+            await rt.render_view("helper", "art-plan")
+        with pytest.raises(UnknownArtifact):
+            await rt.render_view("helper", "art-never-was")
+        # An ordinary name keeps its fallback.
+        assert "STATE-SENTINEL-TEXT" in tree_text(await rt.render_view("helper", "main"))
+
+
+async def test_render_view_of_an_undecodable_live_artifact_never_shows_raw_state(tmp_path):
+    path = tmp_path / "r.db"
+    async with AssistantRuntime(path, clock=Clock()) as rt:
+        await rt.register_code("helper", Stateful())
+        await rt.send("app", "helper", "show", {})
+        await rt.tick()
+        _sql(path, "UPDATE views SET spec_json='not json' WHERE name='art-plan'")
+        with pytest.raises(UnknownArtifact):
+            await rt.render_view("helper", "art-plan")
+
+
+async def test_render_view_of_a_frozen_artifact_with_a_bad_snapshot_never_shows_raw_state(
+    tmp_path,
+):
+    path = tmp_path / "r.db"
+    async with AssistantRuntime(path, clock=Clock()) as rt:
+        await rt.register_code("helper", Stateful())
+        await rt.send("app", "helper", "show", {})
+        await rt.tick()
+        await rt.send("app", "helper", "dismiss", {})
+        await rt.tick()
+        _sql(path, "UPDATE artifacts SET snapshot='not json'")
+        with pytest.raises(UnknownArtifact):
+            await rt.render_view("helper", "art-plan")
+
+
+@pytest.mark.parametrize("damage", ["UPDATE views SET spec_json='not json'", "DELETE FROM views"])
+async def test_a_freeze_with_no_usable_view_keeps_an_empty_layout_not_the_state(tmp_path, damage):
+    path = tmp_path / "r.db"
+    async with AssistantRuntime(path, clock=Clock()) as rt:
+        await rt.register_code("helper", Stateful())
+        await rt.send("app", "helper", "show", {})
+        await rt.tick()
+        _sql(path, damage)
+        await rt.send("app", "helper", "dismiss", {})
+        await rt.tick()
+        snap = await rt.render_view("helper", "art-plan")
+        assert "STATE-SENTINEL-TEXT" not in tree_text(snap)
+        assert snap.resolved.tree["component_type"] == "layout"
+        assert snap.resolved.tree.get("children", []) == []
+        [(raw,)] = _sql(path, "SELECT snapshot FROM artifacts")
+        assert "STATE-SENTINEL-TEXT" not in raw
+
+
+@pytest.fixture
+def sqlite_build_without_secure_delete(monkeypatch):
+    """Every new connection starts with the off setting python.org and Homebrew builds use."""
+    import aiosqlite
+
+    connect = aiosqlite.connect
+
+    async def off(*args, **kwargs):
+        db = await connect(*args, **kwargs)
+        await db.execute("PRAGMA secure_delete=OFF")
+        return db
+
+    monkeypatch.setattr(aiosqlite, "connect", off)
+
+
+async def test_secure_delete_is_on_from_the_open(tmp_path, sqlite_build_without_secure_delete):
+    from orqest.assistants._db import open_db
+
+    db = await open_db(tmp_path / "r.db")
+    try:
+        assert (await (await db.execute("PRAGMA secure_delete")).fetchone())[0] == 1
+    finally:
+        await db.close()
+
+
+TEXTS = {
+    "old": "OLDTEXT-ZEBRA-1111",
+    "new": "NEWTEXT-QUARTZ-2222",
+    "a": "AAAATEXT-ZEBRA-1111",
+    "b": "BBBBTEXT-ZEBRA-2222",
+}
+
+
+class Versioned:
+    """``show`` puts ``TEXTS[payload['text']]`` on screen, so messages never hold the text."""
+
+    async def handle(self, m, ctx):
+        if m.type == "show":
+            text = TEXTS[m.payload["text"]]
+            ctx.show_artifact("plan", intent="i", title="t", a11y_label="a", root=tree(text))
+        else:
+            ctx.dismiss_artifact("plan")
+
+
+@pytest.mark.parametrize("then", ["nothing", "update", "dismiss"])
+async def test_delete_leaves_no_old_text_whatever_the_screen_went_through(
+    tmp_path, then, sqlite_build_without_secure_delete
+):
+    async with AssistantRuntime(tmp_path / "r.db", clock=Clock()) as rt:
+        await rt.register_code("helper", Versioned())
+        await rt.send("app", "helper", "show", {"text": "old"})
+        await rt.tick()
+        await rt._truncate_wal()
+        if then == "update":
+            await rt.send("app", "helper", "show", {"text": "new"})
+            await rt.tick()
+        elif then == "dismiss":
+            await rt.send("app", "helper", "dismiss", {})
+            await rt.tick()
+        await rt._truncate_wal()
+        await rt.delete_artifact("helper", "plan")
+        assert not _files_hold(tmp_path, TEXTS["old"])
+
+
+async def test_two_concurrent_deletes_both_leave_nothing(
+    tmp_path, sqlite_build_without_secure_delete
+):
+    async with AssistantRuntime(tmp_path / "r.db", clock=Clock()) as rt:
+        for name in ("a", "b"):
+            await rt.register_code(name, Versioned())
+            await rt.send("app", name, "show", {"text": name})
+        await rt.tick()
+        await rt._truncate_wal()
+        await asyncio.gather(rt.delete_artifact("a", "plan"), rt.delete_artifact("b", "plan"))
+        assert not _files_hold(tmp_path, TEXTS["a"])
+        assert not _files_hold(tmp_path, TEXTS["b"])
+
+
+async def test_delete_on_a_retired_assistant_does_not_bring_its_screens_back(tmp_path):
+    bus = EventBus()
+    events: list[str] = []
+    bus.subscribe_all(lambda e: events.append(e.event_type))
+    script = Scripted(
+        [[("show_artifact", SHOW), ("publish_view", {"name": "page", "root": root()})]]
+    )
+    async with world(tmp_path, script, bus=bus, default_views=("main",)) as (rt, _keeper):
+        await wake(rt)
+        await rt.retire("a")
+        events.clear()
+        await rt.delete_artifact("a", SHOW["artifact_id"])
+    assert events == ["ui.artifact.delete"]
+
+
+async def test_retiring_with_nothing_to_freeze_does_not_call_the_view_context(tmp_path):
+    calls = []
+
+    async def builder(record):
+        calls.append(record.address)
+        return {}
+
+    async with AssistantRuntime(tmp_path / "r.db", clock=Clock(), view_context=builder) as rt:
+        await rt.register_code("empty", Shower())
+        await rt.retire("empty")
+        assert calls == []
+        await rt.register_code("frozen", Shower())
+        await rt.send("app", "frozen", "show", {"id": "plan"})
+        await rt.tick()
+        await rt.send("app", "frozen", "dismiss", {"id": "plan"})
+        await rt.tick()
+        calls.clear()
+        await rt.retire("frozen")
+        assert calls == []
+
+
+async def test_a_builder_refreshing_during_a_retire_is_refused_at_once(tmp_path):
+    import time
+
+    runtimes: list[AssistantRuntime] = []
+    outcomes: list[str] = []
+
+    async def builder(record):
+        try:
+            await runtimes[0].refresh_views(record.address)
+            outcomes.append("refreshed")
+        except RuntimeError:
+            outcomes.append("refused")
+        return {}
+
+    rt = AssistantRuntime(
+        tmp_path / "r.db", clock=Clock(), view_context=builder, view_context_timeout_s=3.0
+    )
+    runtimes.append(rt)
+    async with rt:
+        await rt.register_code("helper", Shower())
+        await rt.send("app", "helper", "show", {"id": "plan"})
+        await rt.tick()
+        outcomes.clear()
+        started = time.monotonic()
+        await rt.retire("helper")
+        assert time.monotonic() - started < 2
+    assert outcomes == ["refused"]
+
+
+async def test_opening_with_a_busy_reader_sets_no_pending_purge(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "r.db"
+    async with AssistantRuntime(path, clock=Clock()) as rt:
+        await rt.register_code("helper", Shower())
+    reader = _held_reader(path)
+    try:
+        writer = sqlite3.connect(path)
+        writer.execute("CREATE TABLE IF NOT EXISTS z(a)")
+        writer.execute("INSERT INTO z VALUES (1)")
+        writer.commit()
+        writer.close()
+        calls = []
+        async with AssistantRuntime(path, clock=Clock()) as rt:
+            assert not rt._purge_pending
+            original = rt._truncate_wal
+
+            async def counting():
+                calls.append(1)
+                return await original()
+
+            rt._truncate_wal = counting  # type: ignore[method-assign]
+            await rt.tick()
+        assert calls == []  # a poll has nothing to retry
+    finally:
+        reader.close()
+
+
+async def test_opening_truncates_a_log_a_previous_run_left(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "r.db"
+    async with AssistantRuntime(path, clock=Clock()):
+        pass
+    other = sqlite3.connect(path)  # keeps the log from being removed at its close
+    try:
+        other.execute("PRAGMA wal_autocheckpoint=0")
+        other.execute("CREATE TABLE z(a)")
+        other.execute("INSERT INTO z VALUES ('LEFT-IN-THE-LOG')")
+        other.commit()
+        assert (tmp_path / "r.db-wal").stat().st_size > 0
+        async with AssistantRuntime(path, clock=Clock()):
+            assert (tmp_path / "r.db-wal").stat().st_size == 0
+    finally:
+        other.close()
+
+
+async def test_show_and_dismiss_in_one_response_end_dismissed(tmp_path):
+    dismiss = ("dismiss_artifact", {"artifact_id": SHOW["artifact_id"]})
+    script = Scripted([[("show_artifact", SHOW)]])
+    async with world(tmp_path, script) as (rt, keeper):
+        await stored(keeper)  # the read grant makes show_artifact wait on the keeper
+        await wake(rt)
+        script.steps = [[("show_artifact", {**SHOW, "title": "Newer"}), dismiss]]
+        await wake(rt)
+        [meta] = await rt.list_artifacts()
+        assert meta.status == "dismissed"
+        assert meta.frozen
+
+
+async def test_a_live_artifact_broken_by_a_later_wake_is_reported(tmp_path):
+    bound = {
+        "id": "root",
+        "component_type": "layout",
+        "children": [
+            {"id": "l", "component_type": "checklist", "bindings": {"items": "state.items"}}
+        ],
+    }
+    good = [{"id": "a", "label": "x", "checked": False}]
+    script = Scripted(
+        [
+            [("update_state", {"patch": {"items": good}})],
+            [("show_artifact", {**SHOW, "root": bound})],
+        ]
+    )
+    async with world(tmp_path, script) as (rt, _keeper):
+        await wake(rt)
+        script.steps = [[("update_state", {"patch": {"items": "not a list"}})]]
+        await wake(rt)
+    assert "view problems: art-plan/l" in script.results("update_state")[-1]
+
+
+async def test_a_frozen_artifact_is_not_reported_by_a_later_wake(tmp_path):
+    bound = {
+        "id": "root",
+        "component_type": "layout",
+        "children": [
+            {"id": "l", "component_type": "checklist", "bindings": {"items": "state.items"}}
+        ],
+    }
+    good = [{"id": "a", "label": "x", "checked": False}]
+    script = Scripted(
+        [
+            [("update_state", {"patch": {"items": good}})],
+            [("show_artifact", {**SHOW, "root": bound})],
+            [("dismiss_artifact", {"artifact_id": SHOW["artifact_id"]})],
+        ]
+    )
+    async with world(tmp_path, script) as (rt, _keeper):
+        await wake(rt)
+        script.steps = [[("update_state", {"patch": {"items": "not a list"}})]]
+        await wake(rt)
+    assert "view problems" not in script.results("update_state")[-1]
+
+
+async def test_is_owner_turn_defaults_to_the_constructors_senders(tmp_path):
+    seen: dict[str, bool] = {}
+    box: list = []
+
+    async def check() -> None:
+        rt, message = box
+        seen["default"] = await rt.is_owner_turn(message)
+        seen["explicit"] = await rt.is_owner_turn(message, frozenset({"someone"}))
+
+    async with world(tmp_path, Scripted(before={1: check})) as (rt, _keeper):
+        box.extend([rt, await rt.send("owner", "a", "nudge", {})])
+        await rt.tick()
+    assert seen == {"default": True, "explicit": False}

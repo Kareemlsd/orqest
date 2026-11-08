@@ -14,27 +14,29 @@ FindRunnable = Callable[[datetime], Awaitable[list[str]]]
 RunRecipient = Callable[[str, datetime], Awaitable[int]]
 
 
-def log_crash(what: str, exc: BaseException, *, redact: bool = False) -> None:
-    """Log ``exc`` at ERROR with its traceback as text.
+def log_crash(what: str, exc: BaseException) -> None:
+    """Log ``exc`` at ERROR for a runtime with a keeper: no values, only where it happened.
 
-    Not ``logger.opt(exception=exc)``: a sink with loguru's default ``diagnose=True``
-    prints the values of the variables on every traceback line, and a run's frames
-    hold tool arguments and state. Text has no variables, but it does have each
-    exception's message, and a message can carry a value: pydantic's
+    Only frames and exception types for the whole chain, with a message only for
+    ``sqlite3.Error`` and ``OSError``, whose text holds no stored values. Not
+    ``logger.opt(exception=exc)``: a sink with loguru's default ``diagnose=True`` prints the
+    values of the variables on every traceback line, and a run's frames hold tool arguments
+    and state. And not the exception's text, which can carry a value: pydantic's
     ``input_value=...``, a provider's echo.
 
     Args:
         what: What went wrong, in the caller's words.
         exc: The exception.
-        redact: For a runtime with a keeper: only frames and exception types for the
-            whole chain, with a message only for ``sqlite3.Error`` and ``OSError``,
-            whose text holds no stored values.
     """
-    logger.error("{}:\n{}", what, _redacted(exc) if redact else _full(exc))
+    logger.error("{}:\n{}", what, _redacted(exc))
 
 
-def _full(exc: BaseException) -> str:
-    return "".join(traceback.format_exception(exc))
+def _log_worker(address: str, what: str, exc: BaseException, *, redact: bool) -> None:
+    """Log a worker's crash: with ``redact`` (a keeper) by :func:`log_crash`."""
+    if redact:
+        log_crash(f"worker {address!r} {what}", exc)
+    else:
+        logger.opt(exception=exc).error(f"worker {{a!r}} {what}: {{e!r}}", a=address, e=exc)
 
 
 def _redacted(exc: BaseException) -> str:
@@ -77,8 +79,8 @@ async def supervise(
     A worker that ends cancelled while the supervisor itself is not being
     cancelled (e.g. a ``CancelledError`` escaping a bus subscriber) is a
     crash, not a stop. Every crash beyond the one raised, and any exception
-    a worker raises while being cancelled, is logged at ERROR, by :func:`log_crash`
-    with ``redact``.
+    a worker raises while being cancelled, is logged at ERROR: by :func:`log_crash` with
+    ``redact``, else with the exception attached.
 
     Raises:
         RuntimeError: A worker was cancelled unexpectedly (fatal).
@@ -116,7 +118,7 @@ def _reap(finished: list[tuple[str, asyncio.Task[int]]], *, redact: bool = False
     if not crashes:
         return sum(t.result() for _, t in finished)
     for address, exc in crashes[1:]:
-        log_crash(f"worker {address!r} also crashed", exc, redact=redact)
+        _log_worker(address, "also crashed", exc, redact=redact)
     raise crashes[0][1]
 
 
@@ -152,6 +154,6 @@ async def _cancel_and_wait(workers: dict[str, asyncio.Task[int]], *, redact: boo
             recancelled = True  # keep waiting: no worker may outlive the supervisor
     for address, t in workers.items():
         if not t.cancelled() and (exc := t.exception()) is not None:
-            log_crash(f"worker {address!r} failed while stopping", exc, redact=redact)
+            _log_worker(address, "failed while stopping", exc, redact=redact)
     if recancelled:
         raise asyncio.CancelledError

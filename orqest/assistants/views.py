@@ -8,6 +8,9 @@ from loguru import logger
 from orqest.assistants._db import to_iso
 from orqest.ui.view import ViewSpec
 
+ARTIFACT_VIEW_PREFIX = "art-"
+"""Views with this prefix belong to artifacts; ``publish_view`` refuses the names."""
+
 
 class ViewValidationError(ValueError):
     """A published view has structural problems (unknown block type, invalid data).
@@ -83,15 +86,15 @@ class ViewStore:
         await self._db.execute(
             "INSERT INTO view_versions (address, version, name, spec_json)"
             " SELECT address, ?, name, spec_json FROM views"
-            " WHERE address=? AND substr(name, 1, 4) != 'art-'",
-            (version, address),
+            " WHERE address=? AND substr(name, 1, ?) != ?",
+            (version, address, len(ARTIFACT_VIEW_PREFIX), ARTIFACT_VIEW_PREFIX),
         )
 
     async def restore(self, address: str, version: int) -> bool:
         """Replace ``address``'s current views with ``version``'s snapshot.
 
-        Undecodable snapshot rows are dropped (logged once), so they are not restored. Returns ``False``
-        and changes nothing when no decodable row exists for ``version``.
+        Undecodable snapshot rows are dropped (logged once), so they are not restored.
+        Returns ``False`` and changes nothing when no decodable row exists for ``version``.
         """
         cur = await self._db.execute(
             "SELECT address, name, spec_json FROM view_versions"
@@ -103,10 +106,11 @@ class ViewStore:
         if not specs:
             return False
         await self._db.execute(
-            "DELETE FROM views WHERE address=? AND substr(name, 1, 4) != 'art-'", (address,)
+            "DELETE FROM views WHERE address=? AND substr(name, 1, ?) != ?",
+            (address, len(ARTIFACT_VIEW_PREFIX), ARTIFACT_VIEW_PREFIX),
         )
         for spec in specs:
-            if spec.name.startswith("art-"):
+            if spec.name.startswith(ARTIFACT_VIEW_PREFIX):
                 continue
             await self.put(address, spec)
         return True

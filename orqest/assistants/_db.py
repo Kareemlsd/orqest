@@ -125,13 +125,15 @@ open creates them on existing files."""
 async def open_db(path: str | Path) -> aiosqlite.Connection:
     """Open (creating if needed) the assistants database.
 
-    Enables WAL, uses ``aiosqlite.Row`` rows, disables implicit transactions
+    Enables WAL and ``secure_delete`` (so a deleted row's bytes are zeroed whatever the
+    SQLite build's default), uses ``aiosqlite.Row`` rows, disables implicit transactions
     so :func:`transaction` controls them explicitly, and stamps
     ``PRAGMA user_version`` with :data:`SCHEMA_VERSION`.
     Idempotent: safe to reopen an existing file.
     """
     db = await aiosqlite.connect(str(path), isolation_level=None)
     db.row_factory = aiosqlite.Row
+    await db.execute("PRAGMA secure_delete=ON")
     await db.execute("PRAGMA journal_mode=WAL")
     await db.executescript(_SCHEMA)
     await db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")

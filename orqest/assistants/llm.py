@@ -275,10 +275,10 @@ def outgoing_text(payload: Any, *, keys: bool = True) -> str:
     """Everything ``payload`` says, as one text for :meth:`Keeper.leak_check`.
 
     Every decoded string, dict key (unless ``keys`` is off) and ``str()`` of any other
-    value but ``None``, one per line, in document order. Not the payload's JSON: ``json.dumps`` escapes
-    non-ASCII, quotes and newlines, so a real value would not match. A newline
-    normalizes to a space, so a value split on whitespace across neighbouring list
-    items still matches.
+    value but ``None``, one per line, in document order. Not the payload's JSON:
+    ``json.dumps`` escapes non-ASCII, quotes and newlines, so a real value would not
+    match. A newline normalizes to a space, so a value split on whitespace across
+    neighbouring list items still matches.
     """
     pieces: list[str] = []
     stack = [payload]
@@ -563,7 +563,8 @@ def build_runtime_tools(
     Returns:
         ``update_state``, ``reply_to_message``, ``schedule_wake``,
         ``publish_view``, ``show_artifact``, ``dismiss_artifact``, ``describe_blocks``,
-        one tool per allowed contract and the compartment tools ``grants`` allow (see :func:`_compartment_tools`).
+        one tool per allowed contract and the compartment tools ``grants`` allow (see
+        :func:`_compartment_tools`).
 
     Raises:
         LookupError: If an allowed contract is not in ``contracts``.
@@ -588,9 +589,13 @@ def build_runtime_tools(
     :data:`MAX_VIEW_PROBLEM_CHARS` characters. Problems are compared by
     message, so the check is approximate (see ``docs/concepts/assistants.md``).
 
-    With a read grant, ``update_state``, ``publish_view``, ``show_artifact``, ``reply_to_message``, a
-    contract tool or a ``compartment_write`` label holding a stored value is refused
-    with :data:`LEAK_REFUSED` and nothing changes, or with :data:`LEAK_UNCHECKED` if
+    ``show_artifact`` and ``dismiss_artifact`` are sequential tools, so a response holding
+    either runs its calls in order, and a show followed by a dismissal ends dismissed.
+
+    With a read grant, ``update_state``, ``publish_view``, ``show_artifact``,
+    ``reply_to_message``, a contract tool or a ``compartment_write`` label holding a
+    stored value is refused with :data:`LEAK_REFUSED` and nothing changes, or with
+    :data:`LEAK_UNCHECKED` if
     the keeper refuses the check or a stored record cannot be read. Any other keeper
     failure there fails the run, so nothing is kept. See
     ``docs/concepts/compartments.md`` for what the check does not cover.
@@ -794,8 +799,8 @@ def build_runtime_tools(
         Tool(reply_to_message),
         Tool(schedule_wake),
         Tool(publish_view),
-        Tool(show_artifact),
-        Tool(dismiss_artifact),
+        Tool(show_artifact, sequential=True),
+        Tool(dismiss_artifact, sequential=True),
         Tool(describe_blocks),
     ]
     for ref in spec.allowed_contracts if spec is not None else []:

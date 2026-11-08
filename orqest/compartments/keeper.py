@@ -19,6 +19,7 @@ from uuid import uuid4
 import aiosqlite
 from loguru import logger
 
+from orqest._sqlite import truncate_wal
 from orqest.compartments.models import (
     Access,
     AccessEvent,
@@ -85,7 +86,6 @@ _RECORD_ID = re.compile(r"[0-9a-f]{32}")
 # What the ciphertext vouches for, beside the value.
 _BOUND_COLUMNS = ("record_id", "compartment", "label", "created_at", "created_by")
 _BUSY_TIMEOUT_S = 5.0
-_TRUNCATE_WAIT_S = 0.1  # short: a held reader must not stall every call behind the keeper's lock
 _OPEN_RETRY_DELAYS_S = (0.05, 0.1, 0.2, 0.4, 0.8, 1.6)
 
 
@@ -707,6 +707,11 @@ class Keeper:
     async def redeem(self, ticket_id: str, *, confirmed_by: str) -> Record:
         """Release a record. The caller must send it to the screen, never to a model.
 
+        The application's own authenticated endpoint returns the value in its response,
+        and nowhere else. It must never go into a view, artifact, state or message: all
+        of them persist, and ``render_view`` serves a view or an artifact's snapshot with
+        no ticket and no passkey. Orqest has no release event, so this is on the caller.
+
         The ticket id is a bearer credential and ``confirmed_by`` is taken on trust:
         the keeper verifies neither who holds the id nor who confirmed. The
         application must verify the owner first, and call this only from its own
@@ -1009,16 +1014,7 @@ class Keeper:
             db = self._db
             if db is None:
                 return False
-            row = None
-            try:
-                await db.execute(f"PRAGMA busy_timeout = {int(_TRUNCATE_WAIT_S * 1000)}")
-                cur = await db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                row = await cur.fetchone()
-            except sqlite3.Error:
-                pass
-            finally:
-                await db.execute(f"PRAGMA busy_timeout = {int(_BUSY_TIMEOUT_S * 1000)}")
-            done = row is not None and row[0] == 0
+            done = await truncate_wal(db)
             self._purge_pending = not done
             return done
 
