@@ -5,6 +5,7 @@ from pydantic_ai.usage import UsageLimits
 
 from orqest.assistants import AssistantRuntime
 from orqest.autonomy.factory import AgentFactory
+from orqest.healing import FallbackModel
 from orqest.observability import EventBus
 from tests.assistants.test_runtime_llm import Script, _contracts, _runtime, _spec
 
@@ -154,3 +155,30 @@ async def test_failed_run_is_charged_and_record_failure_is_swallowed(tmp_path):
         await rt.send("t", "swimming", "nudge", {})
         assert await rt.tick() == 0
     assert calls == [("swimming", 3)]
+
+
+async def _completed_model(tmp_path, model) -> str:
+    bus = EventBus()
+    seen = []
+    bus.subscribe("assistant.run.completed", lambda e: seen.append(e) or None)
+    async with _runtime(tmp_path, Script(), bus=bus, model_for=lambda r, b: model) as rt:
+        await rt.create("swimming", _spec())
+        await rt.send("t", "swimming", "nudge", {})
+        assert await rt.tick() == 1
+    [event] = seen
+    return event.data["model"]
+
+
+@pytest.mark.asyncio
+async def test_usage_event_model_is_function_model_name(tmp_path):
+    assert await _completed_model(tmp_path, _model(Script(), "model-a")) == "model-a"
+
+
+@pytest.mark.asyncio
+async def test_usage_event_model_is_the_model_that_answered(tmp_path):
+    def down(messages, info: AgentInfo) -> ModelResponse:
+        raise RuntimeError("primary down")
+
+    model = FallbackModel([FunctionModel(down, model_name="primary"), _model(Script(), "backup")])
+    assert model.model_name == "fallback(primary,backup)"
+    assert await _completed_model(tmp_path, model) == "backup"

@@ -16,6 +16,9 @@ from orqest.autonomy.factory import AgentFactory
 from orqest.autonomy.spec import AgentSpec
 from orqest.observability import EventBus
 from orqest.ui.view import ViewNode, ViewSpec
+from tests.assistants.test_runtime_llm import Script
+from tests.assistants.test_runtime_llm import _runtime as llm_runtime
+from tests.assistants.test_runtime_llm import _spec as llm_spec
 
 T0 = datetime(2026, 11, 9, 12, 0, tzinfo=UTC)
 
@@ -145,22 +148,19 @@ async def test_builder_lifecycle_call_during_rollback_or_refresh_emission_raises
         assert (await rt.get("coach")).status == "paused"
 
 
-# --- default_views: fallback screens -------------------------------------------------
+# --- default_views: fallback screens (llm assistants only) ---------------------------
+
+TEXT_ROOT = {
+    "id": "root",
+    "component_type": "layout",
+    "children": [{"id": "t", "component_type": "text", "data": {"content": "hi"}}],
+}
 
 
 class _Plain:
     async def handle(self, m, ctx):
         if m.type == "publish":
-            ctx.publish_view(
-                ViewSpec(
-                    name="page",
-                    root=ViewNode(
-                        id="root",
-                        component_type="layout",
-                        children=[ViewNode(id="t", component_type="text", data={"content": "hi"})],
-                    ),
-                )
-            )
+            ctx.publish_view(ViewSpec.model_validate({"name": "page", "root": TEXT_ROOT}))
         else:
             ctx.update_state(m.payload)
 
@@ -171,59 +171,84 @@ def _events(bus: EventBus) -> list:
     return seen
 
 
-async def _step(rt: AssistantRuntime, kind: str, payload: dict | None = None) -> None:
-    await rt.send("t", "coach", kind, payload or {})
-    assert await rt.tick() == 1
+def _llm_runtime(tmp_path, script: Script, **kw) -> AssistantRuntime:
+    return llm_runtime(tmp_path, script, default_views=("card", "page"), **kw)
+
+
+async def _llm_step(rt: AssistantRuntime, script: Script, calls: list) -> None:
+    script.calls = calls
+    await rt.send("t", "swimming", "nudge", {})
+    assert await asyncio.wait_for(rt.tick(), 2) == 1
+
+
+def _patch(n: int) -> list:
+    return [("update_state", {"patch": {"sessions_done": n}})]
 
 
 @pytest.mark.asyncio
-async def test_default_views_emit_fallback_for_viewless_assistant(tmp_path):
-    bus = EventBus()
+async def test_default_views_emit_fallback_for_viewless_llm_assistant(tmp_path):
+    bus, script = EventBus(), Script()
     seen = _events(bus)
-    async with AssistantRuntime(
-        tmp_path / "r.db", clock=lambda: T0, bus=bus, default_views=("card", "page")
-    ) as rt:
-        await rt.register_code("coach", _Plain(), initial_state={"n": 1})
-        await _step(rt, "set", {"n": 2})
+    async with _llm_runtime(tmp_path, script, bus=bus) as rt:
+        await rt.create("swimming", llm_spec(allowed_contracts=[]))
+        await _llm_step(rt, script, _patch(1))
         inits = {e.data["view"]: e for e in seen if e.event_type == "ui.view.init"}
         assert set(inits) == {"card", "page"} and len(seen) == 2
         kids = inits["page"].data["tree"]["data"]["children"]
         assert [c["component_type"] for c in kids] == ["json_viewer"]
         seen.clear()
-        await _step(rt, "set", {"n": 3})
+        await _llm_step(rt, script, _patch(2))
         assert {e.event_type for e in seen} == {"ui.view.delta"} and len(seen) == 2
 
 
 @pytest.mark.asyncio
 async def test_published_view_replaces_fallback(tmp_path):
-    bus = EventBus()
+    bus, script = EventBus(), Script()
     seen = _events(bus)
-    async with AssistantRuntime(
-        tmp_path / "r.db", clock=lambda: T0, bus=bus, default_views=("card", "page")
-    ) as rt:
-        await rt.register_code("coach", _Plain(), initial_state={"n": 1})
-        await _step(rt, "set", {"n": 2})
+    async with _llm_runtime(tmp_path, script, bus=bus) as rt:
+        await rt.create("swimming", llm_spec(allowed_contracts=[]))
+        await _llm_step(rt, script, _patch(1))
         seen.clear()
-        await _step(rt, "publish")
+        await _llm_step(rt, script, [("publish_view", {"name": "page", "root": TEXT_ROOT})])
         [event] = [e for e in seen if e.data["view"] == "page"]
         assert event.event_type == "ui.view.init"
         assert all(e.data["view"] != "card" for e in seen)  # card unchanged: no event
-        snap = await rt.render_view("coach", "page")
+        snap = await rt.render_view("swimming", "page")
         assert snap.resolved.tree["data"]["children"][0]["component_type"] == "text"
 
 
 @pytest.mark.asyncio
-async def test_list_views_includes_defaults(tmp_path):
-    async with AssistantRuntime(
-        tmp_path / "r.db", clock=lambda: T0, default_views=("card", "page")
-    ) as rt:
+async def test_list_views_includes_defaults_for_llm_assistants_only(tmp_path):
+    script = Script()
+    async with _llm_runtime(tmp_path, script) as rt:
+        await rt.create("swimming", llm_spec(allowed_contracts=[]))
+        assert await rt.list_views("swimming") == ["card", "page"]
         await rt.register_code("coach", _Plain(), initial_state={})
-        assert await rt.list_views("coach") == ["card", "page"]
-        await _step(rt, "publish")
-        assert await rt.list_views("coach") == ["card", "page"]
-        async with AssistantRuntime(tmp_path / "s.db", clock=lambda: T0) as bare:
-            await bare.register_code("coach", _Plain(), initial_state={})
-            assert await bare.list_views("coach") == []
+        assert await rt.list_views("coach") == []
+        await rt.send("t", "coach", "publish", {})
+        assert await asyncio.wait_for(rt.tick(), 2) == 1
+        assert await rt.list_views("coach") == ["page"]  # stored views still work
+
+
+@pytest.mark.asyncio
+async def test_code_assistant_gets_no_default_views(tmp_path):
+    bus = EventBus()
+    seen = _events(bus)
+    async with AssistantRuntime(
+        tmp_path / "r.db", clock=lambda: T0, bus=bus, default_views=("home",)
+    ) as rt:
+        await rt.register_code("planner", _Plain(), initial_state={"token": "secret-oauth"})
+        await rt.send("t", "planner", "set", {"n": 1})
+        assert await asyncio.wait_for(rt.tick(), 2) == 1
+        assert seen == []  # no fallback screen leaks a code service's state
+        await rt.send("t", "planner", "publish", {})
+        assert await asyncio.wait_for(rt.tick(), 2) == 1
+        assert [(e.event_type, e.data["view"]) for e in seen] == [("ui.view.init", "page")]
+
+
+def test_invalid_default_view_name_raises_at_construction(tmp_path):
+    with pytest.raises(ValueError, match="Home Page"):
+        AssistantRuntime(tmp_path / "r.db", default_views=("Home Page",))
 
 
 @pytest.mark.asyncio

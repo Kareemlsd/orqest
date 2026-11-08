@@ -28,6 +28,7 @@ from orqest.assistants.contracts import ContractRegistry
 from orqest.assistants.inbox import Inbox
 from orqest.assistants.live_views import SafeViewContext, ViewService, ViewSnapshot
 from orqest.assistants.llm import (
+    answering_model_name,
     build_runtime_tools,
     check_spec_contracts,
     llm_blocker,
@@ -116,17 +117,18 @@ class AssistantRuntime:
         view_context_timeout_s: Budget for one ``view_context`` call, capped
             by ``run_timeout_s``; ``None`` leaves only that cap. On expiry the
             default context is used, as for a builder exception.
-        default_views: View names every assistant shows: each one it has not
-            published is a :func:`~orqest.ui.view.fallback_view` of its state
-            (emitted, rendered and listed like a stored view; a stored view
-            of the same name wins).
+        default_views: View names every llm assistant shows: each one it has
+            not published is a :func:`~orqest.ui.view.fallback_view` of its
+            state (emitted, rendered and listed like a stored view; a stored
+            view of the same name wins). Code assistants get no fallbacks.
         daily_token_budget: Daily tokens for llm assistants whose spec sets
             none; ``None`` is no limit. See :class:`~orqest.assistants.budget.UsageLedger`.
         budget_tz: IANA zone whose midnight starts a new budget day.
 
     Raises:
         ValueError: If ``run_timeout_s`` or ``view_context_timeout_s`` is
-            not positive, ``daily_token_budget`` is below 1, or ``budget_tz`` is unknown.
+            not positive, ``daily_token_budget`` is below 1, ``budget_tz`` is
+            unknown, or a ``default_views`` name is not a valid view name.
     """
 
     def __init__(
@@ -628,13 +630,20 @@ class AssistantRuntime:
         finished ones completed nothing (see :func:`~orqest.assistants.workers.supervise`),
         so a backlog drains without delay. Cancelling it cancels and awaits
         every worker, then the ``CancelledError`` propagates; cancel it before
-        leaving the runtime's ``async with``.
+        leaving the runtime's ``async with``. It starts by returning every
+        ``processing`` message to ``pending``, so restarting it in the same
+        open runtime resumes what a cancelled or crashed loop left in flight;
+        never run it alongside :meth:`tick` or a second ``run_forever``.
 
         Raises:
             BaseException: Fatal errors, as for :meth:`tick` (a handler's
-                ``BaseException``, the runtime's own transaction errors),
-                after every other worker is cancelled and awaited.
+                ``BaseException``, the runtime's own transaction errors, a
+                worker cancelled while the loop is not), after every other
+                worker is cancelled and awaited.
         """
+        db, inbox, _ = self._conn()
+        async with transaction(db):
+            await inbox.recover()
         await supervise(self._due_runnable, self._run_recipient, self._clock, poll_interval_s)
 
     async def _due_runnable(self, now: datetime) -> list[str]:
@@ -771,7 +780,7 @@ class AssistantRuntime:
             prompt = render_wake_prompt(record, batch, memories, ctx.now, known_addresses=known)
             result = await agent.agent.run(prompt, usage=usage, usage_limits=self._usage_limits)
             outputs.append(result.output)
-            names.append(getattr(agent.model, "model_name", str(agent.model)))
+            names.append(answering_model_name(result, agent.model))
 
         try:
             completed = await self._execute(record, batch, run)
@@ -903,16 +912,16 @@ class AssistantRuntime:
         return await self._view_svc.render(record, name, spec)
 
     async def list_views(self, address: str) -> list[str]:
-        """Names of ``address``'s views (stored plus default fallbacks), sorted.
+        """Names of ``address``'s views (stored, plus default fallbacks for llm), sorted.
 
         Raises:
             UnknownRecipient: If the assistant is missing or retired.
         """
         db, _, store = self._conn()
         async with transaction(db):
-            await self._active_record(store, address)
+            record = await self._active_record(store, address)
             stored = await self._view_store().list(address)
-        return [v.name for v in self._view_svc.effective(stored)]
+        return [v.name for v in self._view_svc.effective(stored, record.kind)]
 
     async def refresh_views(self, address: str) -> None:
         """Re-resolve ``address``'s views and emit what changed, as after a commit.

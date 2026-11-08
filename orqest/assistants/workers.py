@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable
 from datetime import datetime
+
+from loguru import logger
 
 FindRunnable = Callable[[datetime], Awaitable[list[str]]]
 RunRecipient = Callable[[str, datetime], Awaitable[int]]
@@ -27,7 +29,13 @@ async def supervise(
     sleeps ``poll_interval_s`` before calling ``find`` again, so such a
     recipient is retried once per poll instead of in a hot loop.
 
+    A worker that ends cancelled while the supervisor itself is not being
+    cancelled (e.g. a ``CancelledError`` escaping a bus subscriber) is a
+    crash, not a stop. Every crash beyond the one raised, and any exception
+    a worker raises while being cancelled, is logged at ERROR.
+
     Raises:
+        RuntimeError: A worker was cancelled unexpectedly (fatal).
         BaseException: The first exception a worker raised, or one from
             ``find`` (both fatal), or the ``CancelledError`` of a cancelled
             supervisor. Every worker is cancelled and awaited first, so none
@@ -36,8 +44,8 @@ async def supervise(
     workers: dict[str, asyncio.Task[int]] = {}
     try:
         while True:
-            finished = [a for a, t in workers.items() if t.done()]
-            completed = sum(workers.pop(a).result() for a in finished)  # re-raises a crash
+            finished = [(a, workers.pop(a)) for a, t in list(workers.items()) if t.done()]
+            completed = _reap(finished)  # raises the first crash
             if finished and not completed:
                 await asyncio.sleep(poll_interval_s)  # no progress: never re-find at once
             now = clock()
@@ -53,12 +61,41 @@ async def supervise(
             else:
                 await asyncio.sleep(poll_interval_s)
     finally:
-        await _cancel_and_wait(list(workers.values()))
+        await _cancel_and_wait(workers)
 
 
-async def _cancel_and_wait(tasks: Iterable[asyncio.Task[int]]) -> None:
-    """Cancel ``tasks`` and wait until all are done, even if cancelled again meanwhile."""
-    tasks = list(tasks)
+def _reap(finished: list[tuple[str, asyncio.Task[int]]]) -> int:
+    """Sum the finished workers' completed counts, or raise the first one's crash."""
+    crashes = [(a, e) for a, t in finished if (e := _crash(a, t)) is not None]
+    if not crashes:
+        return sum(t.result() for _, t in finished)
+    for address, exc in crashes[1:]:
+        logger.opt(exception=exc).error("worker {a!r} also crashed: {e!r}", a=address, e=exc)
+    raise crashes[0][1]
+
+
+def _crash(address: str, task: asyncio.Task[int]) -> BaseException | None:
+    """The exception a finished worker ended with, or ``None`` if it returned."""
+    if not task.cancelled():
+        return task.exception()
+    supervisor = asyncio.current_task()
+    if supervisor is not None and supervisor.cancelling():
+        return asyncio.CancelledError()  # the supervisor is being stopped
+    error = RuntimeError(f"worker {address!r} cancelled unexpectedly")
+    try:
+        task.result()
+    except asyncio.CancelledError as cancelled:
+        error.__cause__ = cancelled  # keeps where the cancellation came from
+    return error
+
+
+async def _cancel_and_wait(workers: dict[str, asyncio.Task[int]]) -> None:
+    """Cancel ``workers`` and wait until all are done, even if cancelled again meanwhile.
+
+    A worker that ends with an exception other than ``CancelledError`` is
+    logged at ERROR (the supervisor's own exception is the one that propagates).
+    """
+    tasks = list(workers.values())
     for t in tasks:
         t.cancel()
     recancelled = False
@@ -67,8 +104,10 @@ async def _cancel_and_wait(tasks: Iterable[asyncio.Task[int]]) -> None:
             await asyncio.wait(pending)
         except asyncio.CancelledError:
             recancelled = True  # keep waiting: no worker may outlive the supervisor
-    for t in tasks:
-        if not t.cancelled():
-            t.exception()  # mark retrieved; the supervisor's own exception wins
+    for address, t in workers.items():
+        if not t.cancelled() and (exc := t.exception()) is not None:
+            logger.opt(exception=exc).error(
+                "worker {a!r} failed while stopping: {e!r}", a=address, e=exc
+            )
     if recancelled:
         raise asyncio.CancelledError

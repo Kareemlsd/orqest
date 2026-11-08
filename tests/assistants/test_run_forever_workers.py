@@ -4,9 +4,11 @@ import asyncio
 from datetime import UTC, datetime
 
 import pytest
+from loguru import logger
 
 from orqest.assistants import AssistantRuntime
 from orqest.assistants.workers import supervise
+from orqest.observability import EventBus
 
 POLL = 0.1
 T0 = datetime(2026, 11, 9, 12, 0, tzinfo=UTC)
@@ -351,3 +353,94 @@ async def test_duplicate_find_results_start_one_worker():
         release.set()
         await _stop(runner)
     assert peak == 2
+
+
+@pytest.mark.asyncio
+async def test_worker_cancelled_unexpectedly_is_fatal(tmp_path):
+    """A worker that ends cancelled while run_forever is not cancelled is a crash, not a stop."""
+
+    class Boom:
+        async def handle(self, m, ctx):
+            raise ValueError("boom")
+
+    def cancelling_subscriber(event):
+        raise asyncio.CancelledError  # e.g. a subscriber awaiting a cancelled future
+
+    bus = EventBus()
+    bus.subscribe("assistant.message.dead", cancelling_subscriber)
+    async with AssistantRuntime(tmp_path / "r.db", bus=bus, max_attempts=1) as rt:
+        await rt.register_code("svc", Boom())
+        await rt.send("t", "svc", "ping", {})
+        with pytest.raises(RuntimeError, match="worker 'svc' cancelled unexpectedly"):
+            await asyncio.wait_for(rt.run_forever(poll_interval_s=POLL), 2)
+
+
+@pytest.mark.asyncio
+async def test_restarted_run_forever_recovers_in_flight_messages(tmp_path):
+    parked = Parked()
+    async with AssistantRuntime(tmp_path / "r.db") as rt:
+        await rt.register_code("c", parked)
+        mid = await rt.send("t", "c", "ping", {})
+        runner = asyncio.create_task(rt.run_forever(poll_interval_s=POLL))
+        await asyncio.wait_for(parked.entered.wait(), 2)
+        await _stop(runner)
+        assert (await rt.inbox.get(mid)).status == "processing"
+        await rt.register_code("c", Noop())
+        runner = asyncio.create_task(rt.run_forever(poll_interval_s=POLL))
+        try:
+
+            async def done() -> bool:
+                return (await rt.inbox.get(mid)).status == "done"
+
+            await _until(done)
+        finally:
+            await _stop(runner)
+
+
+def _error_logs() -> tuple[list[str], int]:
+    logs: list[str] = []
+    return logs, logger.add(lambda m: logs.append(str(m)), level="ERROR")
+
+
+@pytest.mark.asyncio
+async def test_additional_crashed_workers_are_logged():
+    async def find(now):
+        return ["a", "b"]
+
+    async def run(address, now):
+        raise ValueError(f"crash in {address}")
+
+    logs, sink = _error_logs()
+    try:
+        with pytest.raises(ValueError, match="crash in a"):
+            await asyncio.wait_for(supervise(find, run, lambda: T0, POLL), 2)
+    finally:
+        logger.remove(sink)
+    assert any("'b'" in line and "crash in b" in line for line in logs)
+    assert not any("crash in a" in line for line in logs)  # the re-raised one is not logged
+
+
+@pytest.mark.asyncio
+async def test_sibling_failing_while_cancelled_is_logged():
+    parked = asyncio.Event()
+
+    async def find(now):
+        return ["crasher", "parked"]
+
+    async def run(address, now):
+        if address == "parked":
+            parked.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                raise ValueError("cleanup failed") from None
+        await asyncio.wait_for(parked.wait(), 2)
+        raise Crash
+
+    logs, sink = _error_logs()
+    try:
+        with pytest.raises(Crash):
+            await asyncio.wait_for(supervise(find, run, lambda: T0, POLL), 2)
+    finally:
+        logger.remove(sink)
+    assert any("'parked'" in line and "cleanup failed" in line for line in logs)

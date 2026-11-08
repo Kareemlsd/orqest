@@ -384,6 +384,19 @@ def _contract_tool(ctx: WakeContext, contract: Contract, known: frozenset[str]) 
     )
 
 
+def answering_model_name(result: Any, model: Any) -> str:
+    """The model that produced ``result``'s final response, else ``model``'s name.
+
+    A wrapper such as :class:`~orqest.healing.FallbackModel`, or a provider
+    that answers with a dated snapshot, reports the real model on the response.
+    """
+    try:
+        name = result.response.model_name
+    except ValueError:  # no response in the run's history
+        name = None
+    return name or getattr(model, "model_name", str(model))
+
+
 def usage_event_data(address: str, messages: int, model: str, usage: Any) -> dict[str, Any]:
     """Data for the ``assistant.run.completed`` event."""
     return {

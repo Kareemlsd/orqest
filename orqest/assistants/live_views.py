@@ -271,9 +271,13 @@ class ViewService:
         bus: Where live events go; ``None`` disables emission.
         run_timeout_s: Bound on one emission (database reads, the builder and
             ``bus.emit``), or ``None`` for no limit.
-        default_views: View names every assistant shows even when it has not
-            published them; each gets :func:`orqest.ui.view.fallback_view`
-            until a stored view of that name replaces it.
+        default_views: View names every llm assistant shows even when it has
+            not published them; each gets :func:`orqest.ui.view.fallback_view`
+            until a stored view of that name replaces it. Code assistants get
+            none (a fallback would expose a service's raw state).
+
+    Raises:
+        ValueError: If a ``default_views`` name is not a valid view name.
     """
 
     def __init__(
@@ -284,16 +288,24 @@ class ViewService:
         run_timeout_s: float | None,
         default_views: tuple[str, ...] = (),
     ) -> None:
+        for name in default_views:
+            try:
+                fallback_view(name)
+            except ValueError as exc:
+                raise ValueError(f"invalid default_views name {name!r}") from exc
         self._default_views = tuple(dict.fromkeys(default_views))
         self._registry = registry
         self._view_context = view_context
         self._run_timeout_s = run_timeout_s
         self.live = None if bus is None else LiveViews(bus, registry)
 
-    def effective(self, stored: list[ViewSpec]) -> list[ViewSpec]:
-        """Stored views plus a fallback for each default name not stored, sorted by name."""
+    def effective(self, stored: list[ViewSpec], kind: str) -> list[ViewSpec]:
+        """Stored views, plus (llm assistants only) a fallback per default name not stored.
+
+        Sorted by name. ``kind`` is the assistant's record kind.
+        """
         by_name = {v.name: v for v in stored}
-        for name in self._default_views:
+        for name in self._default_views if kind == "llm" else ():
             if name not in by_name:
                 by_name[name] = fallback_view(name)
         return [by_name[n] for n in sorted(by_name)]
@@ -327,9 +339,10 @@ class ViewService:
             async with asyncio.timeout(self._run_timeout_s):
                 async with transaction(db):
                     record = await store.get_decodable(address)
-                    views = self.effective(await view_store.list(address))
+                    stored = await view_store.list(address)
                 if record is None:
                     return
+                views = self.effective(stored, record.kind)
                 if not views and not self.live.cached(address):
                     return
                 context = await self.resolution_context(record) if views else {}
