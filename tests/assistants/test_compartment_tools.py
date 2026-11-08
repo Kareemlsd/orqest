@@ -1455,7 +1455,9 @@ async def test_a_provider_echo_stays_out_of_our_log(tmp_path, monkeypatch, defau
 
 
 @pytest.mark.asyncio
-async def test_a_runtime_without_a_keeper_logs_the_full_chain(tmp_path, monkeypatch, default_sink):
+async def test_a_failure_to_record_a_run_changes_nothing_without_a_keeper(
+    tmp_path, monkeypatch, default_sink
+):
     async def provider_error() -> None:
         raise RuntimeError("the provider's own words")
 
@@ -1471,9 +1473,42 @@ async def test_a_runtime_without_a_keeper_logs_the_full_chain(tmp_path, monkeypa
 
         monkeypatch.setattr(rt, "_fail", disk_full)
         await rt.send("friend", "a", "nudge", {})
-        with pytest.raises(sqlite3.OperationalError):
+        default_sink.clear()
+        with pytest.raises(sqlite3.OperationalError) as caught:
             await rt.tick()
-    assert "the provider's own words" in "".join(default_sink)
+    exc = caught.value
+    frames = [f.name for f in traceback.extract_tb(exc.__traceback__)]
+    assert {"_run_recipient", "_process_llm", "_execute", "disk_full"} <= set(frames)
+    assert not exc.__suppress_context__
+    assert "the provider's own words" in str(exc.__context__)
+    assert "".join(default_sink) == ""
+
+
+@pytest.mark.asyncio
+async def test_a_failed_commit_changes_nothing_without_a_keeper(
+    tmp_path, monkeypatch, default_sink
+):
+    script = Scripted()
+    rt = AssistantRuntime(
+        tmp_path / "r.db", factory=AgentFactory(), model=FunctionModel(script.respond)
+    )
+    async with rt:
+        await rt.create("a", _spec().model_copy(update={"allowed_contracts": []}))
+        _, _, store = rt._conn()
+
+        async def disk_full(*_: Any, **__: Any) -> None:
+            raise sqlite3.OperationalError("disk I/O error")
+
+        monkeypatch.setattr(store, "set_state", disk_full)
+        await rt.send("friend", "a", "nudge", {})
+        default_sink.clear()
+        with pytest.raises(sqlite3.OperationalError) as caught:
+            await rt.tick()
+    exc = caught.value
+    frames = [f.name for f in traceback.extract_tb(exc.__traceback__)]
+    assert {"_run_recipient", "_process_llm", "_execute", "disk_full"} <= set(frames)
+    assert not exc.__suppress_context__
+    assert "".join(default_sink) == ""
 
 
 @pytest.mark.asyncio

@@ -929,9 +929,9 @@ class AssistantRuntime:
         cancelled (e.g. a library's cancelled future) is an ordinary failure;
         a real cancellation propagates.
 
-        A database failure while committing or recording a failure propagates
-        (see :meth:`tick`), logged as text and without its traceback, because a run's
-        frames hold tool arguments and state (see :meth:`_logged_and_bare`).
+        A database failure while committing or recording a failure propagates (see
+        :meth:`tick`). With a keeper it is logged as text and loses its traceback, because
+        a run's frames hold tool arguments and state (see :meth:`_logged_and_bare`).
 
         Returns:
             ``len(batch)`` if committed, else ``0`` (every message failed).
@@ -978,6 +978,8 @@ class AssistantRuntime:
             await self._fail_bare(address, batch, exc)
             return 0
         except Exception as exc:
+            if self._keeper is None:
+                raise
             raise self._logged_and_bare(f"commit for {address!r} failed", exc) from None
         await self._emit_views(address, published)
         return len(batch)
@@ -1069,13 +1071,14 @@ class AssistantRuntime:
     def _logged_and_bare(self, what: str, exc: Exception) -> Exception:
         """Log ``exc`` and return it with nothing behind it, ready to re-raise ``from None``.
 
-        A database failure while recording a run leaves the runtime through the
+        Only for a runtime with a keeper; its callers re-raise untouched without one. A
+        battery someone doesn't use changes nothing for them. A database failure while recording a run leaves the runtime through the
         application's own error handling, and a logger there with loguru's default
         ``diagnose=True`` would print the values on each traceback line: tool arguments,
         state. So its frames and chain, which hold the run's own failure, stop here. They
-        go to the log as text, redacted when there is a keeper (see :func:`log_crash`).
+        go to the log as redacted text (see :func:`log_crash`).
         """
-        log_crash(what, exc, redact=self._keeper is not None)
+        log_crash(what, exc, redact=True)
         setattr(exc, _CRASH_LOGGED, True)
         exc.__context__ = exc.__cause__ = None
         return exc.with_traceback(None)
@@ -1085,6 +1088,8 @@ class AssistantRuntime:
         try:
             await self._fail(address, batch, exc)
         except Exception as fail_exc:
+            if self._keeper is None:
+                raise
             what = f"recording the failure of {address!r} failed"
             raise self._logged_and_bare(what, fail_exc) from None
 
