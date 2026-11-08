@@ -1539,6 +1539,68 @@ async def test_a_code_assistants_payload_stays_out_of_an_applications_traceback(
     assert "4417889012" not in "".join(default_sink)
 
 
+async def _locked_claim(*_: Any, **__: Any) -> None:
+    raise sqlite3.OperationalError("database is locked")
+
+
+@pytest.mark.asyncio
+async def test_without_a_keeper_an_unlogged_error_keeps_its_frames(
+    tmp_path, monkeypatch, default_sink
+):
+    rt = AssistantRuntime(tmp_path / "r.db")
+    async with rt:
+        await rt.register_code("planner", Sink())
+        await rt.send("friend", "planner", "note", {})
+        monkeypatch.setattr(rt, "_claim", _locked_claim)
+        default_sink.clear()
+        with pytest.raises(sqlite3.OperationalError) as caught:
+            await rt.tick()
+    frames = [f.name for f in traceback.extract_tb(caught.value.__traceback__)]
+    assert "_run_code" in frames and "_locked_claim" in frames
+    assert "".join(default_sink) == ""
+
+
+@pytest.mark.asyncio
+async def test_with_a_keeper_an_unlogged_error_is_logged_once_and_stripped(
+    tmp_path, monkeypatch, default_sink
+):
+    async def claim_with_a_value(*_: Any, **__: Any) -> None:
+        raise ValueError(SECRET)
+
+    script = Scripted()
+    async with world(tmp_path, script) as (rt, _):
+        await rt.send("friend", "planner", "note", {})
+        monkeypatch.setattr(rt, "_claim", claim_with_a_value)
+        default_sink.clear()
+        with pytest.raises(ValueError) as caught:
+            await rt.tick()
+    frames = [f.name for f in traceback.extract_tb(caught.value.__traceback__)]
+    assert "_run_code" not in frames and "claim_with_a_value" not in frames
+    text = "".join(default_sink)
+    assert text.count("run of 'planner' failed") == 1
+    assert "claim_with_a_value" in text  # the location is in the log
+    assert SECRET not in text
+
+
+@pytest.mark.asyncio
+async def test_a_failure_already_logged_is_not_logged_twice(tmp_path, monkeypatch, default_sink):
+    script = Scripted()
+    async with world(tmp_path, script) as (rt, keeper):
+        await stored(keeper)
+        _, _, store = rt._conn()
+
+        async def disk_full(*_: Any, **__: Any) -> None:
+            raise sqlite3.OperationalError("database or disk is full")
+
+        monkeypatch.setattr(store, "set_state", disk_full)
+        await rt.send("friend", "a", "nudge", {})
+        with pytest.raises(sqlite3.OperationalError):
+            await rt.tick()
+    text = "".join(default_sink)
+    assert text.count("commit for 'a' failed") == 1
+    assert "run of 'a' failed" not in text
+
+
 @pytest.mark.asyncio
 async def test_a_stray_cancel_that_cannot_be_recorded_is_logged_and_bare(
     tmp_path, monkeypatch, default_sink
@@ -1664,7 +1726,7 @@ async def test_a_value_already_held_in_state_may_be_sent_back(tmp_path):
     "patch",
     [
         {"n": f"{SECRET} again"},  # a held string inside a new one
-        {SECRET: 2},  # a key is not a leaf, even if state has it
+        {"new": {"n": f"{SECRET} again"}},  # nested
     ],
 )
 @pytest.mark.asyncio
@@ -1675,6 +1737,50 @@ async def test_a_value_new_to_state_is_refused_even_if_state_holds_it(tmp_path, 
         await rt.create("b", _spec().model_copy(update={"initial_state": initial}))
         await keeper.grant("b", "c", "read_write", approved_by="owner")
         await keeper.write("b", "c", "note", {"t": SECRET})
+        await rt.send("friend", "b", "nudge", {})
+        assert await rt.tick() == 1
+        assert (await rt.get("b")).state == initial
+    assert script.results("update_state") == [LEAK.format("note")]
+
+
+@pytest.mark.parametrize(
+    ("patch", "after"),
+    [
+        ({SECRET: 2}, {SECRET: 2, "deep": {"salary": 1}}),
+        ({"deep": {"salary": 2}}, {SECRET: 1, "deep": {"salary": 2}}),
+        ({"salary": 3}, {SECRET: 1, "deep": {"salary": 1}, "salary": 3}),  # held, if deeper
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_key_state_already_holds_can_be_updated(tmp_path, patch, after):
+    initial = {SECRET: 1, "deep": {"salary": 1}}
+    script = Scripted([[("update_state", {"patch": patch})]])
+    async with world(tmp_path, script) as (rt, keeper):
+        await rt.create("b", _spec().model_copy(update={"initial_state": initial}))
+        await keeper.grant("b", "c", "read_write", approved_by="owner")
+        await keeper.write("b", "c", "note", {"t": SECRET, "category": "salary"})
+        await rt.send("friend", "b", "nudge", {})
+        assert await rt.tick() == 1
+        assert (await rt.get("b")).state == after
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"salary": 1},  # a new key equal to a stored value
+        {"deep": {"salary": 1}},
+        {"held": SECRET},  # a held key does not excuse a new value
+        {"held": {"salary": 1}},
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_new_key_or_a_new_value_under_a_held_key_is_refused(tmp_path, patch):
+    initial = {"held": 1}
+    script = Scripted([[("update_state", {"patch": patch})]])
+    async with world(tmp_path, script) as (rt, keeper):
+        await rt.create("b", _spec().model_copy(update={"initial_state": initial}))
+        await keeper.grant("b", "c", "read_write", approved_by="owner")
+        await keeper.write("b", "c", "note", {"t": SECRET, "category": "salary"})
         await rt.send("friend", "b", "nudge", {})
         assert await rt.tick() == 1
         assert (await rt.get("b")).state == initial
@@ -1746,14 +1852,19 @@ async def test_a_stored_value_in_a_nodes_values_is_refused(tmp_path, call):
 
 
 @pytest.mark.asyncio
-async def test_a_stored_value_in_a_binding_path_is_refused(tmp_path):
-    root = _node(data={}, bindings={"content": "state.secret_word_77"})
+async def test_a_binding_path_is_not_text(tmp_path):
+    # It names a state key, so a model could not rephrase it.
+    child = {"id": "t", "component_type": "stat_tile", "bindings": {"value": "state.salary"}}
+    child["data"] = {"label": "Pay"}
+    root = {"id": "root", "component_type": "layout", "children": [child]}
     script = Scripted([[("publish_view", {"name": "page", "root": root})]])
     async with world(tmp_path, script) as (rt, keeper):
-        await stored(keeper, {"text": "secret_word_77"})
-        await wake(rt)
-        assert await rt.list_views("a") == []
-    assert script.results("publish_view") == [LEAK.format("note")]
+        await rt.create("b", _spec().model_copy(update={"initial_state": {"salary": "high"}}))
+        await keeper.grant("b", "c", "read_write", approved_by="owner")
+        await keeper.write("b", "c", "note", {"category": "salary"})
+        await rt.send("friend", "b", "nudge", {})
+        assert await rt.tick() == 1
+        assert await rt.list_views("b") == ["page"], script.results("publish_view")
 
 
 @pytest.mark.asyncio

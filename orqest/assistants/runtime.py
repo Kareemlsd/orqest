@@ -74,6 +74,10 @@ _CURRENT_RUN: ContextVar[tuple[AssistantRuntime, str] | None] = ContextVar(
 """``(runtime, address)`` of the run executing in the current task, if any."""
 
 
+_CRASH_LOGGED = "_orqest_crash_logged"
+"""Attribute marking an exception :meth:`AssistantRuntime._logged_and_bare` has logged."""
+
+
 def _utc_now() -> datetime:
     return datetime.now(UTC)
 
@@ -754,8 +758,13 @@ class AssistantRuntime:
                 try:
                     return await work
                 except Exception as exc:
-                    # _execute has logged it. The frames between there and here name the
-                    # batch and the record, which a logger with diagnose=True would print.
+                    if self._keeper is None:
+                        raise
+                    # The frames between _execute and here name the batch and the record,
+                    # which a logger with diagnose=True would print. So they go, after
+                    # the log has the location if _execute did not log this.
+                    if not getattr(exc, _CRASH_LOGGED, False):
+                        log_crash(f"run of {address!r} failed", exc, redact=True)
                     raise exc.with_traceback(None) from None
         finally:
             _CURRENT_RUN.reset(token)
@@ -1067,6 +1076,7 @@ class AssistantRuntime:
         go to the log as text, redacted when there is a keeper (see :func:`log_crash`).
         """
         log_crash(what, exc, redact=self._keeper is not None)
+        setattr(exc, _CRASH_LOGGED, True)
         exc.__context__ = exc.__cause__ = None
         return exc.with_traceback(None)
 

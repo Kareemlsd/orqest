@@ -264,48 +264,55 @@ def outgoing_text(payload: Any, *, keys: bool = True) -> str:
     return "\n".join(pieces)
 
 
-def _string_leaves(value: Any) -> set[str]:
-    """Every string value in ``value``, nested ones included; dict keys are not leaves."""
-    found: set[str] = set()
-    stack = [value]
+def _held_in_state(state: Any) -> tuple[set[str], set[str]]:
+    """Every string value and every dict key in ``state``, nested ones included."""
+    strings: set[str] = set()
+    keys: set[str] = set()
+    stack = [state]
     while stack:
         item = stack.pop()
         if isinstance(item, str):
-            found.add(item)
+            strings.add(item)
         elif isinstance(item, dict):
+            keys.update(item)
             stack.extend(item.values())
         elif isinstance(item, list):
             stack.extend(item)
-    return found
+    return strings, keys
 
 
-def _news_in_patch(patch: Any, held: set[str], *, merging: bool = True) -> Any:
-    """What a merge patch adds: without removals, or strings ``held`` already says exactly.
+def _news_in_patch(patch: Any, strings: set[str], keys: set[str], *, merging: bool = True) -> Any:
+    """What a merge patch adds, as nested lists: what the state does not already hold.
 
-    A key set to ``None`` is a removal only while merging, through nested dicts. A
-    list replaces what it patches whole, so a ``None`` inside one is stored like
-    anything else, and its key with it.
+    Leaves out removals, and any string or key the state holds exactly. A key set to
+    ``None`` is a removal only while merging, through nested dicts. A list replaces
+    what it patches whole, so a ``None`` inside one is stored like anything else, and
+    its key with it.
     """
     if isinstance(patch, dict):
-        return {
-            key: _news_in_patch(value, held, merging=merging)
-            for key, value in patch.items()
-            if value is not None or not merging
-        }
+        news: list[Any] = []
+        for key, value in patch.items():
+            if value is None and merging:
+                continue
+            if key not in keys:
+                news.append(key)
+            news.append(_news_in_patch(value, strings, keys, merging=merging))
+        return news
     if isinstance(patch, list):
-        return [_news_in_patch(item, held, merging=False) for item in patch]
-    return None if isinstance(patch, str) and patch in held else patch
+        return [_news_in_patch(item, strings, keys, merging=False) for item in patch]
+    return None if isinstance(patch, str) and patch in strings else patch
 
 
 def _view_text(spec: ViewSpec) -> str:
     """A view's own words: name, version and the values typed into its nodes.
 
     Not its vocabulary (block types, hint levels) or dict keys, which would make a
-    record holding such a word refuse every view.
+    record holding such a word refuse every view, and not its binding paths, which
+    name state keys that were checked when written and can't be rephrased here.
     """
     parts: list[Any] = [spec.name, spec.version]
     for node in iter_nodes(spec.root):
-        parts += [node.id, node.hints.group, *node.bindings.values()]
+        parts += [node.id, node.hints.group]
         parts.append(outgoing_text(node.data, keys=False))
     return outgoing_text(parts)
 
@@ -757,12 +764,12 @@ class _LeakGuard:
         """The tool result refusing a state patch, or ``None`` if it may apply.
 
         Stays with this assistant unless a view binds it, so a record's keys don't count,
-        and neither does a removal or a string ``state`` holds exactly: that says nothing
-        new, and lists are replaced whole, so it would block every later change to one.
+        and neither does a removal or a string or key ``state`` holds exactly: that says
+        nothing new, and refusing it would block every later change to it.
         """
         if self._keeper is None:
             return None
-        news = _news_in_patch(patch, _string_leaves(state))
+        news = _news_in_patch(patch, *_held_in_state(state))
         return await self._check(self._keeper, outgoing_text(news), match_keys=False)
 
     async def view_refusal(self, spec: ViewSpec) -> str | None:
