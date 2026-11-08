@@ -73,8 +73,8 @@ An assistant can own named **views**: declarative screens built from the UI bloc
 - **`view_context`.** `AssistantRuntime(view_context=builder)` takes an async `builder(record) -> dict` that supplies the binding context. Its `"state"` key is replaced by the run's working state when a view is published, and by the committed state when views are emitted or rendered. The default context is `{"state": record.state}`. The builder is awaited once per run (its time counts against `run_timeout_s`), and again for every emission and `render_view` call, with a copy of the record. If it raises, returns a non-dict or exceeds `view_context_timeout_s` (default 5 s, capped by `run_timeout_s`; `None` leaves only that cap), a warning is logged (once per failure streak per address) and the default context is used, so a broken builder never dead-letters messages. One exception: when `run_timeout_s` is not larger than `view_context_timeout_s`, a hung builder is cut off by the run timeout itself and can still fail the run.
 - **Live events.** With a `bus`, after each commit the runtime resolves the address's stored views against the committed state and emits what changed (including `ui.view.remove` for a view that disappeared), on the `EventBus`, under the address lock: `ui.view.init` (`{address, view, version, seq, tree}`) and `ui.view.delta` (`{address, view, version, seq, deltas}`, using `diff_view`'s top-level-field granularity). `seq` orders events per `(address, view)`; renderers follow the [Renderer contract](generative_ui.md#renderer-contract). A view re-inits (full tree) when it has not been emitted yet, when its stored spec differs from the last emitted spec (even at the same `version`), or when `diff_view` returns `None` (name, version, block set or block type changed). `redesign()` and `rollback()` emit too, after their write. Nothing is emitted without a bus. Emission is best-effort: a failed emit is logged, never fails the commit, and the next emission re-inits that view. The last-emitted cache is in memory, so the first emission after a restart is always an init.
 - **Snapshots.** `await rt.render_view(address, name)` returns a `ViewSnapshot` (`resolved`, `seq`; exported from `orqest.assistants`) for a renderer that is (re)loading. When the view has been emitted, it is the last-emitted resolution and its `seq`, so a renderer that subscribed first can apply exactly the events after it. Otherwise it resolves the stored view fresh (committed state and `view_context`; `fallback_view(name)` when no such view is stored) with `seq` 0, and the next event for that view is an init. It does not change the emission cache, and raises `UnknownRecipient` for a missing or retired assistant.
-- **Listing and refreshing.** `await rt.list_views(address)` returns the stored view names, sorted. `await rt.refresh_views(address)` re-resolves the views and emits what changed, as after a commit: use it when `view_context` data changed outside any run. It takes the address lock (waiting for an in-flight run), does nothing more without a bus, raises `UnknownRecipient` for a missing or retired assistant, and raises `RuntimeError` when called from inside that assistant's own run.
-- **`default_views`.** `AssistantRuntime(default_views=("home", ...))` names views every assistant shows: each one an assistant has not published is a `fallback_view` of its state. They are emitted, rendered and listed like stored views, and a stored view of the same name wins. The default is `()`.
+- **Listing and refreshing.** `await rt.list_views(address)` returns the stored view names plus, for an llm assistant, its `default_views` names, sorted. `await rt.refresh_views(address)` re-resolves the views and emits what changed, as after a commit: use it when `view_context` data changed outside any run. It takes the address lock (waiting for an in-flight run), does nothing more without a bus, raises `UnknownRecipient` for a missing or retired assistant, and raises `RuntimeError` when called from inside that assistant's own run.
+- **`default_views`.** `AssistantRuntime(default_views=("home", ...))` names views every **llm** assistant shows: each one it has not published is a `fallback_view` of its state. They are emitted, rendered and listed like stored views, and a stored view of the same name wins. Code assistants get no fallback screens (a fallback would show a service's raw state, tokens included); the views they publish themselves still work. Every name is validated when the runtime is constructed: an invalid view name raises `ValueError`. The default is `()`.
 - **Version snapshots and rollback.** `redesign()` and `rollback()` save the assistant's current views under the version being replaced. `rollback(address, N)` restores the views that were in place when version `N` was last replaced: views absent from that snapshot are removed, and for each one the runtime emits `ui.view.remove` (`{address, view, seq}`) and drops its cache entry. If `N` has no saved views (never replaced, or it had none), the current views are left as they are.
 - **Lifecycle guard during emission.** Emission runs as the address's own run, so a `view_context` builder that calls `pause`, `retire`, `redesign`, `rollback` or `refresh_views` on that address gets `RuntimeError` instead of waiting on the lock emission holds. Tasks the builder spawns inherit the guard (it is a context variable).
 - **Media.** `MediaComponent` URLs must be `https://` (the PWA is served over HTTPS, so `http://` media would be blocked as mixed content); anything else fails validation.
@@ -88,7 +88,14 @@ Call `tick()` yourself (tests, scripted loops), or let `run_forever(poll_interva
 
 `run_forever` does not have that coupling. It supervises **one worker task per address**: each iteration reaps finished workers, fires due wakes, lists the recipients with due messages and starts a worker (one run, as in a tick) for every one that has none, never two for the same address. A slow assistant therefore never delays the others. It sleeps `poll_interval_s` only when nothing started or finished (waking early when a worker finishes), and also when the workers that finished completed no message between them (failed runs, or a recipient that was listed but had nothing to claim), so a failing recipient is retried once per poll rather than in a hot loop. A backlog drains without delay.
 
-Cancelling the `run_forever` task cancels and awaits every worker, then raises `CancelledError` (standard asyncio). Any other exception, from a worker or from the runtime's own transactions, is fatal: the sibling workers are cancelled and awaited, then it propagates.
+Cancelling the `run_forever` task cancels and awaits every worker, then raises `CancelledError` (standard asyncio). Any other exception, from a worker or from the runtime's own transactions, is fatal: the sibling workers are cancelled and awaited, then it propagates and `run_forever` ends. A worker that ends *cancelled* while `run_forever` itself is not being cancelled (for example a `CancelledError` escaping a bus subscriber) is fatal too: `run_forever` raises `RuntimeError("worker '<address>' cancelled unexpectedly")` instead of looking like a clean stop. Only the first failure propagates; every other worker that crashed, or raised while being cancelled, is logged at ERROR.
+
+`run_forever` starts by returning every `processing` message to `pending` (in one transaction), so restarting it in the same open runtime, after a cancel or a fatal error, resumes the messages the previous loop left in flight. That is also why two loops must never share a database:
+
+- **One runtime per database file.** Do not run several processes over the same file (no multi-worker `uvicorn --workers N` or `gunicorn -w N`; use one worker), and do not open two runtimes on one file in a process.
+- **Never run `tick()` and `run_forever` concurrently**, nor two `run_forever` loops: the second one's start-up recovery would hand the first one's in-flight messages out again.
+
+**Bus subscribers** run inline, inside the run that emits the event (runtime events such as `assistant.message.dead` and `assistant.run.completed`, and live view events). Keep them quick: a slow subscriber holds that assistant's address lock and delays its next run. A subscriber must never call a lifecycle method (`pause`, `resume`, `retire`, `redesign`, `rollback`, `refresh_views`) on the event's own address: inside the run it would wait for itself, so the call raises `RuntimeError` (also from tasks the subscriber spawns, which inherit the run's context). Put such work on a queue that code outside the runtime's runs consumes.
 
 Mapping the spec's "watchdogs" to this runtime: a stuck run is bounded by `run_timeout_s`, a looping run by `usage_limits` (below), and a model outage is handled by the host passing a `FallbackModel` as `model` or from `model_for`.
 
@@ -106,14 +113,47 @@ async with AssistantRuntime("assistants.db") as rt:
             await runner
 ```
 
+Embedded in a web server, a fatal error ends `run_forever` while the server keeps serving, so watch the task: a done-callback that logs the error and exits the process lets systemd (or whatever supervises the process) restart it, and the next start recovers every in-flight message. A FastAPI-style lifespan:
+
+```python
+import asyncio
+import contextlib
+import os
+
+from loguru import logger
+
+
+def exit_on_fatal(task: asyncio.Task) -> None:
+    if task.cancelled():
+        return  # normal shutdown
+    if (exc := task.exception()) is not None:
+        logger.opt(exception=exc).critical("assistants loop died: {e!r}", e=exc)
+        os._exit(1)  # non-zero: the process supervisor restarts us
+
+
+@contextlib.asynccontextmanager
+async def lifespan(app):
+    async with AssistantRuntime("assistants.db", bus=bus) as rt:
+        ...  # register handlers
+        app.state.assistants = rt
+        runner = asyncio.create_task(rt.run_forever())
+        runner.add_done_callback(exit_on_fatal)
+        try:
+            yield
+        finally:
+            runner.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await runner
+```
+
 The database records its schema version in `PRAGMA user_version` (currently `1`). There is no migration code yet.
 
 ## Models, limits and token budgets
 
 - **`model` and `model_for`.** `model` is the runtime-wide default. `model_for(record, batch) -> Model | None` is called once per llm run and may route per assistant or per message type; returning `None` falls back to `model`, then to the model in the spec.
 - **`usage_limits`.** Every llm run is bounded by a pydantic-ai `UsageLimits`, default `UsageLimits(request_limit=20, tool_calls_limit=40)`. A run that hits it fails and goes through the normal retry / dead-letter path; `usage_limits=None` removes the bound. This is the guard against looping runs.
-- **`assistant.run.completed`.** After a *successful* llm run commits, with a bus the runtime emits it with data `{"address", "messages", "model", "input_tokens", "output_tokens", "requests", "tool_calls"}`.
-- **What is charged.** Input plus output tokens of every llm run are added to the assistant's day in the `usage` table: on success, on failure and on cancellation alike. Charging is best-effort: a failure to record is logged and never fails the commit.
+- **`assistant.run.completed`.** After a *successful* llm run commits, with a bus the runtime emits it with data `{"address", "messages", "model", "input_tokens", "output_tokens", "requests", "tool_calls"}`. `model` is the model that actually answered: the model name on the run's final response (so a `FallbackModel` reports the fallback that replied, and a provider its dated snapshot), else the name of the model the agent was given.
+- **What is charged.** Input plus output tokens of every llm run are added to the assistant's day in the `usage` table: on success, on failure and on cancellation alike. A run is charged when it ends, so a run spanning midnight (in `budget_tz`) counts towards the day it ends on. Charging is best-effort: a failure to record is logged and never fails the commit, and a run in flight when the process crashes is never charged.
 - **Budgets.** `AssistantSpec.daily_token_budget` (or `AssistantRuntime(daily_token_budget=...)` as the default for specs that set none; `None` means no limit) caps tokens per day. An exhausted budget **holds messages, it does not pause the assistant**: its due messages stay unclaimed and the assistant runs again by itself once the day rolls over. Nothing needs resuming. The day is the ISO date in `budget_tz` (default `"UTC"`; an unknown zone raises `ValueError`). A budget is checked before a run starts, so the last run of a day may overshoot it.
 - **`assistant.budget.exhausted`.** `{"address", "day", "used", "budget"}`, emitted the first time the runtime finds an exhausted assistant with due messages on a given day. The "already announced" memory is in process, so after a restart the same `(address, day)` can be announced again: consumers dedupe on `(address, day)`. The blocked recipient is also logged once per exhausted day.
 
