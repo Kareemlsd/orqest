@@ -6,6 +6,7 @@ import copy
 import json
 from collections.abc import Callable
 from datetime import datetime
+from itertools import islice
 from typing import Any, Protocol
 
 from jsonschema import Draft202012Validator
@@ -57,9 +58,19 @@ def validate_state(state: dict[str, Any], schema: dict[str, Any] | None) -> None
     """
     if schema is None:
         return
-    error = next(iter(Draft202012Validator(schema).iter_errors(state)), None)
-    if error is not None:
-        raise StateValidationError(error.message)
+    errors = list(islice(Draft202012Validator(schema).iter_errors(state), MAX_STATE_ERRORS))
+    if errors:
+        raise StateValidationError("; ".join(_located(e) for e in errors))
+
+
+MAX_STATE_ERRORS = 3
+"""Schema violations reported per :class:`StateValidationError`."""
+
+
+def _located(error: Any) -> str:
+    """``error``'s message prefixed with its dot path into the state (view-binding syntax)."""
+    path = ".".join(["state", *(str(part) for part in error.absolute_path)])
+    return f"at {path}: {error.message}"
 
 
 def json_roundtrip(value: Any, what: str, *, strict: bool = False) -> Any:
