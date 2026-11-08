@@ -122,6 +122,101 @@ So structured short fields work better than prose: `{"code": "4417-XK"}` catches
 
 **A corrupt record stalls the check.** `leak_check` raises `CompartmentCorrupt` rather than letting a text pass unchecked, so one bad record blocks everything that depends on the check for that assistant until the record is dealt with. Each call also decrypts every record the assistant can read while holding the keeper's lock, so other calls on that keeper wait for it.
 
+## In the assistant runtime
+
+`AssistantRuntime(keeper=..., owner_senders=...)` connects a keeper the application has opened to its LLM assistants. The keeper's `is_owner_turn` should be `AssistantRuntime.is_owner_turn`, which needs a runtime that needs the keeper, so bind it late:
+
+```python
+import asyncio
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from cryptography.fernet import Fernet  # any authenticated Cipher works
+from pydantic_ai.messages import ModelResponse, ToolCallPart
+from pydantic_ai.models.function import FunctionModel
+
+from orqest.assistants import AssistantRuntime, AssistantSpec
+from orqest.autonomy.factory import AgentFactory
+from orqest.autonomy.spec import AgentSpec
+from orqest.compartments import Keeper
+
+KEYS = {"private-notes": Fernet(Fernet.generate_key())}
+OWNERS = frozenset({"owner"})  # senders whose messages count as the owner's
+
+SPEC = AssistantSpec(
+    agent=AgentSpec(
+        name="specialist",
+        system_prompt="You keep private notes.",
+        output_schema={"type": "object", "properties": {"summary": {"type": "string"}}},
+    ),
+    state_schema={"type": "object"},
+)
+
+
+def model_turn(messages, info):
+    """Stands in for a model: reads the compartment, then finishes."""
+    if len(messages) == 1:
+        call = ToolCallPart(tool_name="compartment_read", args={"compartment": "private-notes"})
+        return ModelResponse(parts=[call])
+    print(messages[-1].parts[0].content)  # what the tool returned to the model
+    output = ToolCallPart(tool_name=info.output_tools[0].name, args={"summary": "reviewed"})
+    return ModelResponse(parts=[output])
+
+
+async def main() -> None:
+    runtimes: list[AssistantRuntime] = []
+
+    async def is_owner_turn(turn_id: str) -> bool:
+        return await runtimes[0].is_owner_turn(turn_id, OWNERS)
+
+    with TemporaryDirectory() as tmp:
+        async with Keeper(
+            Path(tmp) / "compartments.db", cipher_for=KEYS.__getitem__, is_owner_turn=is_owner_turn
+        ) as keeper:
+            runtime = AssistantRuntime(
+                Path(tmp) / "assistants.db",
+                factory=AgentFactory(),
+                model=FunctionModel(model_turn),
+                keeper=keeper,
+                owner_senders=OWNERS,
+            )
+            runtimes.append(runtime)
+            async with runtime:
+                await runtime.create("specialist", SPEC)
+                await keeper.grant("specialist", "private-notes", "read_write", approved_by="owner")
+                await keeper.write("specialist", "private-notes", "door note", {"code": "4417-XK"})
+                await runtime.send("owner", "specialist", "review", {})
+                await runtime.tick()
+
+
+asyncio.run(main())
+```
+
+**Tools follow grants.** Each wake reads `keeper.grants_for(address)`, and an assistant gets only what those grants allow. Without a grant it has no compartment tool at all, and its prompt and sends are as they were. A grant also adds a `## Your compartments` section to its wake prompt.
+
+| Tool | Needs | Returns |
+|---|---|---|
+| `compartment_read(compartment, record_id=None, limit=20)` | read grant | JSON: `record_id`, `label`, `created_at`, `created_by`, `value`, newest first |
+| `compartment_prepare_release(compartment, record_id)` | read grant, a message from the owner in this wake | only the ticket id |
+| `compartment_write(compartment, label, value)` | write grant | `stored: <record id>` |
+| `compartment_delete(record_id)` | write grant | `deleted: <record id>` |
+
+Grants are read once, as the wake begins. A revoke during a run takes the tool's power away at once, since the keeper refuses and audits the next call, and the tool disappears at the next wake. If the grants can't be read, the wake fails and is retried.
+
+The runtime supplies every actor name (`record.address`), so no tool takes one. `grant`, `revoke`, `redeem` and `audit` are never tools. Refusals, malformed names, unknown records and corrupt records come back as `ERROR:` strings the model can read. A database failure fails the run, which is retried.
+
+These tools act on the keeper at once, unlike the runtime's other tools, whose effects wait for the wake's commit. The two files share no transaction, so a wake that fails after `compartment_write` keeps the record, and its retry can write a second one.
+
+**Release.** The model never gives a turn id: the runtime uses the most recent message in the wake's batch whose sender is in `owner_senders`, and refuses when there is none, as on a scheduled wake. That refusal comes from the tool, so the keeper's audit trail doesn't show it; the runtime logs a warning naming the assistant. `AssistantRuntime.is_owner_turn(message_id, owner_senders)` is true only for an existing message from one of those senders that is being processed right now, so a message already handled, or one still waiting, doesn't count. `rt.send`'s `sender` is taken on trust, so only your verified channel should send as an owner sender, and no assistant should run under that address, since its messages would count as the owner's.
+
+**Sends and memory.** For an assistant with a read grant, `reply_to_message` and contract tools run `leak_check` on what they would send: every decoded string, dict key and `str()` of every number and bool in the payload (and a reply's message type), joined into one text. This is not the payload's JSON, which escapes non-ASCII, quotes and newlines, so that real values would miss. A hit refuses the send, and the tool returns `ERROR: this would reveal stored private information (<labels>); say what changed, not the private detail`. If a record can't be decrypted, the send is refused too. `remember_run` applies the same check to the run's output, and skips storing it with a warning that names the assistant only.
+
+**What this guarantees is the literal stored value.** Everything in [Leak check](#leak-check) still applies: a paraphrase, a fragment of a longer value, an encoding or a translation gets through. In addition, the check does not cover:
+
+- **a write-only assistant, or one revoked after reading.** `leak_check` looks only at what an assistant can read at that moment, so the first is never checked and the second is no longer checked for what it read;
+- **an assistant's own state, views and wake reasons.** `update_state`, `publish_view` and `schedule_wake` are not checked. The wake prompt tells the model to keep values out of them, but that is an instruction, not a guard, and a view bound to state reaches the bus and the screen;
+- **code assistants.** They get no tools and no check: a handler is your own code, and it calls the keeper directly if it needs to.
+
 ## Failures and the audit trail
 
 Every failure raises. Unlike memory, which is best-effort, nothing here is swallowed:

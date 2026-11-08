@@ -1,13 +1,14 @@
 """Wake prompt and tools for LLM-driven assistants.
 
 A spawned assistant acts only through the tools built here: the runtime tools
-(state, replies, wakes) and one tool per contract in its ``allowed_contracts``
-(spec §8 structural gate). Every tool buffers its effect on the
+(state, replies, wakes), one tool per contract in its ``allowed_contracts``
+(spec §8 structural gate) and, with a grant, the compartment tools. Every runtime
+and contract tool buffers its effect on the
 :class:`~orqest.assistants.context.WakeContext`; nothing is persisted until the
-runtime commits the batch. Tools never raise into the model: failures come back
-as ``"ERROR: ..."`` strings so the model can correct itself. Once the run is
-within two model requests of its request limit, every tool result also ends
-with :data:`NEARLY_OUT`.
+runtime commits the batch. Compartment tools act on the keeper at once. Tools
+never raise into the model: failures come back as ``"ERROR: ..."`` strings so the
+model can correct itself. Once the run is within two model requests of its request
+limit, every tool result also ends with :data:`NEARLY_OUT`.
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ from __future__ import annotations
 import functools
 import inspect
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import Any
 
@@ -29,6 +30,7 @@ from orqest.assistants.messages import Message
 from orqest.assistants.spec import AssistantSpec
 from orqest.assistants.store import AssistantRecord
 from orqest.assistants.views import ViewValidationError
+from orqest.compartments import CompartmentCorrupt, CompartmentDenied, Grant, Keeper, Record
 from orqest.memory.store import MemoryEntry, MemoryFilter, MemoryStore
 from orqest.ui.registry import ComponentRegistry
 from orqest.ui.view import MAX_VIEW_DEPTH, MAX_VIEW_NODES, Hints, ViewNode, ViewSpec
@@ -96,6 +98,31 @@ VIEW_NODE_NOTE = (
 )
 """How ``describe_blocks`` explains the view tree to the model."""
 
+COMPARTMENT_NOTE = (
+    "These hold private information, kept out of your state and memory. Read them for "
+    "your own work with compartment_read. Keep what you read out of your state, views, "
+    "messages and output: say what changed, not the private detail. A send holding a "
+    "stored value is refused, and an output holding one is not remembered. If the owner "
+    "asks to see a record, call compartment_prepare_release and pass on the ticket id: "
+    "the value goes to the owner's screen, never through you."
+)
+"""What the wake prompt tells an assistant holding a grant."""
+
+LEAK_REFUSED = (
+    "ERROR: this would reveal stored private information ({labels}); "
+    "say what changed, not the private detail"
+)
+"""A send refused by the leak check."""
+
+LEAK_UNCHECKED = (
+    "ERROR: a stored record cannot be read, so this could not be checked and was not sent"
+    " — do not retry"
+)
+"""A send refused because the leak check could not read a record (fail closed)."""
+
+NO_OWNER_TURN = "ERROR: a release needs a message from the owner in this wake — do not retry"
+"""``compartment_prepare_release`` on a wake with no owner message."""
+
 
 def render_wake_prompt(
     record: AssistantRecord,
@@ -105,6 +132,7 @@ def render_wake_prompt(
     *,
     known_addresses: frozenset[str],
     contracts: ContractRegistry,
+    grants: Sequence[Grant] = (),
 ) -> str:
     """Render the user prompt for one wake of an LLM assistant.
 
@@ -116,10 +144,12 @@ def render_wake_prompt(
         now: Current time (tz-aware).
         known_addresses: Addresses that can receive messages.
         contracts: Registry deciding which senders accept only contracted types.
+        grants: The assistant's compartment grants.
 
     Returns:
         Markdown with ``## Now``, ``## Your state``, ``## New messages``,
-        ``## Relevant memories`` (if any) and ``## How to act``, in that order.
+        ``## Relevant memories`` (if any), ``## Your compartments`` (if any grant)
+        and ``## How to act``, in that order.
         Each message carries ``reply_with``: ``[]`` if its sender cannot
         receive messages; the sorted message types this assistant may send
         to a sender with registered contracts (possibly ``[]``); otherwise
@@ -153,6 +183,9 @@ def render_wake_prompt(
     ]
     if memories:
         sections.append("## Relevant memories\n" + "\n".join(f"- {m.content}" for m in memories))
+    if grants:
+        lines = "\n".join(f"- {g.compartment}: {g.access}" for g in grants)
+        sections.append(f"## Your compartments\n{lines}\n{COMPARTMENT_NOTE}")
     sections.append(f"## How to act\n{HOW_TO_ACT}")
     return "\n\n".join(sections)
 
@@ -192,12 +225,63 @@ async def recall_memories(
     return list(found.values())[:5]
 
 
+def outgoing_text(payload: Any) -> str:
+    """Everything ``payload`` says, as one text for :meth:`Keeper.leak_check`.
+
+    Every decoded string, dict key and ``str()`` of any other value but ``None``,
+    one per line. Not the payload's JSON: ``json.dumps`` escapes non-ASCII, quotes
+    and newlines, so a real value would not match. A newline normalizes to a space,
+    so a value split on whitespace across items still matches.
+    """
+    pieces: list[str] = []
+    stack = [payload]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, list | tuple):
+            stack.extend(item)
+        elif item is not None:
+            pieces.append(str(item))
+    return "\n".join(pieces)
+
+
+def has_read_grant(grants: Sequence[Grant]) -> bool:
+    """Whether ``grants`` let the assistant read anything (what the leak check looks at)."""
+    return any(g.access != "write" for g in grants)
+
+
+async def _stays_out_of_memory(keeper: Keeper, address: str, what: Any) -> bool:
+    """Whether ``what`` must stay out of memory: it holds a stored value, or that can't be told."""
+    try:
+        if not await keeper.leak_check(address, outgoing_text(what)):
+            return False
+    except Exception:  # memory never blocks an assistant, and an unchecked output stays out
+        logger.warning("run of {a} not remembered: the leak check failed", a=address)
+        return True
+    logger.warning("run of {a} not remembered: its output holds a stored value", a=address)
+    return True
+
+
 async def remember_run(
-    memory: MemoryStore | None, address: str, batch: list[Message], output: BaseModel
+    memory: MemoryStore | None,
+    address: str,
+    batch: list[Message],
+    output: BaseModel,
+    *,
+    leak_keeper: Keeper | None = None,
 ) -> None:
-    """Best-effort store of a committed run's output as an episodic memory."""
+    """Best-effort store of a committed run's output as an episodic memory.
+
+    With ``leak_keeper``, an output the leak check does not clear is not stored.
+    """
     if memory is None:
         return
+    if leak_keeper is not None:
+        what = [message_types(batch), output.model_dump(mode="json")]
+        if await _stays_out_of_memory(leak_keeper, address, what):
+            return
     try:
         await memory.store(
             MemoryEntry(
@@ -347,6 +431,9 @@ def build_runtime_tools(
     known_addresses: frozenset[str],
     ui_registry: ComponentRegistry,
     request_limit: int | None = None,
+    keeper: Keeper | None = None,
+    grants: Sequence[Grant] = (),
+    owner_senders: frozenset[str] = frozenset(),
 ) -> list[Tool]:
     """Build every tool an LLM assistant may use during one wake.
 
@@ -364,10 +451,15 @@ def build_runtime_tools(
             Every tool result produced once ``request_limit - 2`` requests
             were made ends with :data:`NEARLY_OUT` (read from the tool's
             ``RunContext``, which is not a model-visible argument).
+        keeper: The compartments keeper, if there is one.
+        grants: ``record``'s grants as this wake began; they select the
+            compartment tools. The keeper still decides each call.
+        owner_senders: Senders whose messages count as the owner's.
 
     Returns:
         ``update_state``, ``reply_to_message``, ``schedule_wake``,
-        ``publish_view``, ``describe_blocks`` and one tool per allowed contract.
+        ``publish_view``, ``describe_blocks``, one tool per allowed contract and
+        the compartment tools ``grants`` allow (see :func:`_compartment_tools`).
 
     Raises:
         LookupError: If an allowed contract is not in ``contracts``.
@@ -391,6 +483,12 @@ def build_runtime_tools(
     most :data:`MAX_VIEW_PROBLEMS`, each problem at most
     :data:`MAX_VIEW_PROBLEM_CHARS` characters. Problems are compared by
     message, so the check is approximate (see ``docs/concepts/assistants.md``).
+
+    With a read grant, a contract tool or ``reply_to_message`` whose message holds
+    a stored value is refused with :data:`LEAK_REFUSED`, or
+    :data:`LEAK_UNCHECKED` if a stored record cannot be read. Any other keeper
+    failure there fails the run, so nothing is sent. See
+    ``docs/concepts/compartments.md`` for what the check does not cover.
     """
     by_id = {m.id: m for m in messages}
     spec = record.spec
@@ -398,10 +496,13 @@ def build_runtime_tools(
     wake_calls = 0
     sent = _SentThisRun()
     nudging = _nudging(request_limit)
+    leaks = _LeakGuard(keeper if has_read_grant(grants) else None, record.address)
 
     # update_state, publish_view and the sending tools are async so they run on the
-    # event loop, one at a time (sync tools run in worker threads): no check-then-act
-    # races, and an update_state always sees a view published before it.
+    # event loop (sync tools run in worker threads) and change the buffer without
+    # yielding: no check-then-act races, and an update_state always sees a view
+    # published before it. The leak check does yield, so it comes before the buffer
+    # is touched.
     @nudging
     async def update_state(run: RunContext[Any], patch: dict[str, Any]) -> str:
         """Merge-patch your state (RFC 7386: null deletes a key); returns the changed keys."""
@@ -435,6 +536,8 @@ def build_runtime_tools(
                 f"ERROR: replying {message_type!r} to {msg.sender!r} is not in your"
                 " allowed_contracts — this message needs no reply; do not retry"
             )
+        if (refused := await leaks.refusal([message_type, payload])) is not None:
+            return refused
         return sent.queue(
             ("reply", message_id, message_type),
             payload,
@@ -514,7 +617,13 @@ def build_runtime_tools(
             raise LookupError(
                 f"allowed contract {ref.address}/{ref.message_type} is not registered"
             )
-        tools.append(_contract_tool(ctx, contract, known_addresses, sent, request_limit))
+        tools.append(_contract_tool(ctx, contract, known_addresses, sent, leaks, request_limit))
+    if keeper is not None:
+        tools.extend(
+            _compartment_tools(
+                keeper, record.address, grants, messages, owner_senders, request_limit
+            )
+        )
     return tools
 
 
@@ -549,17 +658,44 @@ class _SentThisRun:
         return f"queued: {message_id} {note}"
 
 
+class _LeakGuard:
+    """Refuses a send that holds a value the assistant can read.
+
+    Args:
+        keeper: The keeper, or ``None`` if this assistant has nothing to check.
+        address: The assistant; never a name a model gave.
+    """
+
+    def __init__(self, keeper: Keeper | None, address: str) -> None:
+        self._keeper = keeper
+        self._address = address
+
+    async def refusal(self, outgoing: Any) -> str | None:
+        """The tool result refusing ``outgoing``, or ``None`` if it may go."""
+        if self._keeper is None:
+            return None
+        try:
+            labels = await self._keeper.leak_check(self._address, outgoing_text(outgoing))
+        except CompartmentCorrupt:
+            logger.warning("send by {a} refused: the leak check failed", a=self._address)
+            return LEAK_UNCHECKED
+        return LEAK_REFUSED.format(labels=", ".join(labels)) if labels else None
+
+
 def _contract_tool(
     ctx: WakeContext,
     contract: Contract,
     known: frozenset[str],
     sent: _SentThisRun,
+    leaks: _LeakGuard,
     request_limit: int | None,
 ) -> Tool:
     @_nudging(request_limit)
     async def send(run: RunContext[Any], **payload: Any) -> str:
         if contract.address not in known:
             return _unreachable(contract.address)
+        if (refused := await leaks.refusal(payload)) is not None:
+            return refused
         return sent.queue(
             ("send", contract.address, contract.message_type),
             payload,
@@ -574,6 +710,104 @@ def _contract_tool(
         json_schema=contract.payload_schema,
         takes_ctx=True,
     )
+
+
+_KEEPER_REFUSALS = (CompartmentDenied, KeyError, ValueError, TypeError, RuntimeError)
+"""What the keeper raises over a call a model made (``CompartmentCorrupt`` is a
+``RuntimeError``). A database failure is not here: it fails the run, which retries."""
+
+
+def _keeper_error(exc: Exception) -> str:
+    """``exc`` as a tool result. The keeper's errors never carry a value."""
+    return "ERROR: no such record" if isinstance(exc, KeyError) else _error(exc)
+
+
+def _record_view(record: Record) -> dict[str, Any]:
+    pointer = record.pointer
+    return {
+        "record_id": pointer.record_id,
+        "label": pointer.label,
+        "created_at": pointer.created_at.isoformat(),
+        "created_by": pointer.created_by,
+        "value": record.value,
+    }
+
+
+def _compartment_tools(
+    keeper: Keeper,
+    address: str,
+    grants: Sequence[Grant],
+    messages: list[Message],
+    owner_senders: frozenset[str],
+    request_limit: int | None,
+) -> list[Tool]:
+    """The tools ``grants`` allow; none at all without a grant.
+
+    A read grant gives ``compartment_read`` and ``compartment_prepare_release``, a
+    write grant ``compartment_write`` and ``compartment_delete``. The actor is always
+    ``address`` and the owner's turn always the batch's most recent owner message,
+    so a model can name neither. Granting, revoking, redeeming and the audit trail
+    are never tools.
+    """
+    nudging = _nudging(request_limit)
+    owner_turn = next((m.id for m in reversed(messages) if m.sender in owner_senders), None)
+
+    @nudging
+    async def compartment_read(
+        run: RunContext[Any], compartment: str, record_id: str | None = None, limit: int = 20
+    ) -> str:
+        """Read private records for your own work, newest first: one by id, or up to ``limit``."""
+        try:
+            records = await keeper.read(address, compartment, record_id=record_id, limit=limit)
+        except _KEEPER_REFUSALS as exc:
+            return _keeper_error(exc)
+        return json.dumps([_record_view(r) for r in records], ensure_ascii=False)
+
+    @nudging
+    async def compartment_prepare_release(
+        run: RunContext[Any], compartment: str, record_id: str
+    ) -> str:
+        """Prepare one record for the owner's screen; returns a ticket id, never the value.
+
+        Works only while answering a message from the owner.
+        """
+        if owner_turn is None:
+            logger.warning("release by {a} refused: no owner message in this wake", a=address)
+            return NO_OWNER_TURN
+        try:
+            ticket = await keeper.prepare_release(
+                address, compartment, record_id, owner_turn_id=owner_turn
+            )
+        except _KEEPER_REFUSALS as exc:
+            return _keeper_error(exc)
+        return ticket.ticket_id
+
+    @nudging
+    async def compartment_write(
+        run: RunContext[Any], compartment: str, label: str, value: dict[str, Any]
+    ) -> str:
+        """Store a new private record at once; ``label`` is plaintext, so keep it general."""
+        try:
+            pointer = await keeper.write(address, compartment, label, value)
+        except _KEEPER_REFUSALS as exc:
+            return _keeper_error(exc)
+        return f"stored: {pointer.record_id}"
+
+    @nudging
+    async def compartment_delete(run: RunContext[Any], record_id: str) -> str:
+        """Remove a private record for good, at once."""
+        try:
+            await keeper.delete(address, record_id)
+        except _KEEPER_REFUSALS as exc:
+            return _keeper_error(exc)
+        return f"deleted: {record_id}"
+
+    tools: list[Tool] = []
+    if has_read_grant(grants):
+        tools += [Tool(compartment_read), Tool(compartment_prepare_release)]
+    if any(g.access != "read" for g in grants):
+        tools += [Tool(compartment_write), Tool(compartment_delete)]
+    return tools
 
 
 def answering_model_name(result: Any, model: Any) -> str:

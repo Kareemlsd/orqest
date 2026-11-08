@@ -32,6 +32,7 @@ from orqest.assistants.llm import (
     answering_model_name,
     build_runtime_tools,
     check_spec_contracts,
+    has_read_grant,
     llm_blocker,
     recall_memories,
     remember_run,
@@ -56,6 +57,7 @@ if TYPE_CHECKING:
     from pydantic_ai.models import Model
 
     from orqest.autonomy.factory import AgentFactory
+    from orqest.compartments import Grant, Keeper
     from orqest.observability.events import EventBus
 
 
@@ -125,6 +127,12 @@ class AssistantRuntime:
         daily_token_budget: Daily tokens for llm assistants whose spec sets
             none; ``None`` is no limit. See :class:`~orqest.assistants.budget.UsageLedger`.
         budget_tz: IANA zone whose midnight starts a new budget day.
+        keeper: An open compartments keeper (the application opens and closes it).
+            Each wake of an llm assistant reads its grants, which decide its
+            compartment tools and whether its sends and memories get a leak check.
+            If they cannot be read, the wake fails and is retried.
+        owner_senders: Senders whose messages count as the owner's when a
+            compartment release is prepared. Empty: no wake can prepare one.
 
     Raises:
         ValueError: If ``run_timeout_s`` or ``view_context_timeout_s`` is
@@ -153,6 +161,8 @@ class AssistantRuntime:
         usage_limits: UsageLimits | None = UsageLimits(request_limit=20, tool_calls_limit=40),
         daily_token_budget: int | None = None,
         budget_tz: str = "UTC",
+        keeper: Keeper | None = None,
+        owner_senders: frozenset[str] = frozenset(),
     ) -> None:
         if run_timeout_s is not None and run_timeout_s <= 0:
             raise ValueError("run_timeout_s must be positive or None")
@@ -168,6 +178,8 @@ class AssistantRuntime:
         self._model_for = model_for
         self._usage_limits = usage_limits
         self._budget = UsageLedger(daily_token_budget, budget_tz)
+        self._keeper = keeper
+        self._owner_senders = owner_senders
         self._max_attempts = max_attempts
         self._backoff_base_s = backoff_base_s
         self._run_timeout_s = run_timeout_s
@@ -547,6 +559,23 @@ class AssistantRuntime:
             self._contracts.validate(recipient, message_type, payload)
             return await inbox.enqueue(msg)
 
+    async def is_owner_turn(self, message_id: str, owner_senders: frozenset[str]) -> bool:
+        """Whether ``message_id`` is the owner's turn in progress.
+
+        What to wire into :class:`~orqest.compartments.Keeper`'s ``is_owner_turn``.
+        True only for an existing message whose sender is in ``owner_senders`` and
+        that an assistant is processing right now, so neither a message already
+        handled nor one still waiting counts.
+        """
+        db, inbox, _ = self._conn()
+        async with transaction(db):
+            message = await inbox.get(message_id)
+        return (
+            message is not None
+            and message.status == "processing"
+            and message.sender in owner_senders
+        )
+
     def _sched(self) -> Scheduler:
         self._conn()
         assert self._scheduler is not None
@@ -775,6 +804,7 @@ class AssistantRuntime:
         outputs: list[BaseModel] = []
         usage, names = RunUsage(), []  # usage accumulates in place, even if the run raises
         charged: list[bool] = []  # [stored?] once the run's usage was charged
+        grants: list[Grant] = []  # compartment grants as the run began
 
         async def charge() -> bool:
             """Charge the run's usage once; whether it was stored."""
@@ -790,6 +820,8 @@ class AssistantRuntime:
         async def run(ctx: WakeContext) -> None:
             if factory is None or spec is None:  # excluded by _runnable; fail, never wedge
                 raise RuntimeError(f"llm assistant {address!r} needs a factory and a spec")
+            if self._keeper is not None:
+                grants.extend(await self._keeper.grants_for(address))
             memories = await recall_memories(self._memory, address, batch)
             model = (self._model_for(record, batch) if self._model_for else None) or self._model
             agent = factory.spawn(spec.agent, model=model)
@@ -806,11 +838,20 @@ class AssistantRuntime:
                 ui_registry=self._ui_registry,
                 # pydantic-ai's own default limits apply when none are given
                 request_limit=(limits or UsageLimits()).request_limit,
+                keeper=self._keeper,
+                grants=grants,
+                owner_senders=self._owner_senders,
             )
             for tool in tools:
                 agent.add_tool(tool)
             prompt = render_wake_prompt(
-                record, batch, memories, ctx.now, known_addresses=known, contracts=self._contracts
+                record,
+                batch,
+                memories,
+                ctx.now,
+                known_addresses=known,
+                contracts=self._contracts,
+                grants=grants,
             )
             try:
                 result = await agent.agent.run(prompt, usage=usage, usage_limits=limits)
@@ -836,7 +877,8 @@ class AssistantRuntime:
         finally:  # failed and cancelled runs are charged too; a CancelledError propagates
             await charge()
         if completed:
-            await remember_run(self._memory, address, batch, outputs[0])
+            leak_keeper = self._keeper if has_read_grant(grants) else None
+            await remember_run(self._memory, address, batch, outputs[0], leak_keeper=leak_keeper)
             data = usage_event_data(address, len(batch), names[0], usage)
             await self._emit("assistant.run.completed", address, data)
         return completed
