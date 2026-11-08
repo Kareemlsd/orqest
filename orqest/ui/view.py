@@ -196,10 +196,10 @@ def _placeholder(
     }
 
 
-# (cause, message, rendered). cause: "structure" | "binding" | "runtime".
+# (cause, node id, message, rendered). cause: "structure" | "binding" | "runtime".
 # rendered=False marks problems found only by validation-only recursion into
 # subtrees that are not rendered (children of a degraded layout).
-type _Problems = list[tuple[str, str, bool]]
+type _Problems = list[tuple[str, str, str, bool]]
 
 
 def _block(comp: dict[str, Any]) -> dict[str, Any]:
@@ -275,6 +275,7 @@ def _resolve_node(
         problems.append(
             (
                 "structure",
+                node.id,
                 f"unknown component_type '{node.component_type}' at node '{node.id}'",
                 rendered,
             )
@@ -289,6 +290,7 @@ def _resolve_node(
             problems.append(
                 (
                     "structure",
+                    node.id,
                     f"unknown binding field '{field}' at node '{node.id}'"
                     f" ({node.component_type} data has no such field)",
                     rendered,
@@ -310,25 +312,40 @@ def _resolve_node(
         out_data = validated.data.model_dump(mode="json")
     except BindingError as exc:
         problems.append(
-            ("binding", f"binding '{exc.args[0]}' did not resolve at node '{node.id}'", rendered)
+            (
+                "binding",
+                node.id,
+                f"binding '{exc.args[0]}' did not resolve at node '{node.id}'",
+                rendered,
+            )
         )
         for msg in _literal_problems(cls, node, meta):
-            problems.append(("structure", msg, rendered))
+            problems.append(("structure", node.id, msg, rendered))
         return degrade()
     except ValidationError as exc:
         problems.append(
-            ("structure", f"invalid data at node '{node.id}': {_first_error(exc)}", rendered)
+            (
+                "structure",
+                node.id,
+                f"invalid data at node '{node.id}': {_first_error(exc)}",
+                rendered,
+            )
         )
         return degrade()
     except Exception as exc:
         problems.append(
-            ("runtime", f"cannot render node '{node.id}': {type(exc).__name__}", rendered)
+            ("runtime", node.id, f"cannot render node '{node.id}': {type(exc).__name__}", rendered)
         )
         return degrade()
     if not _is_strict_json(out_data):
         # Not structural (P2-R1): a non-finite value comes from the context, not the spec.
         problems.append(
-            ("runtime", f"data at node '{node.id}' is not strict JSON (NaN or infinity)", rendered)
+            (
+                "runtime",
+                node.id,
+                f"data at node '{node.id}' is not strict JSON (NaN or infinity)",
+                rendered,
+            )
         )
         return degrade()
 
@@ -394,7 +411,7 @@ def _resolve(
         version=spec.version,
         tree=tree,
         blocks=blocks,
-        problems=[msg for _, msg, rendered in problems if rendered],
+        problems=[msg for _, _, msg, rendered in problems if rendered],
     )
     return view, problems
 
@@ -418,7 +435,7 @@ def validate_view(
     type is still checked, and children are still visited.
     """
     _, problems = _resolve(spec, registry, context)
-    return [msg for cause, msg, _ in problems if cause == "structure"]
+    return [msg for cause, _, msg, _ in problems if cause == "structure"]
 
 
 def unresolved_bindings(
@@ -431,7 +448,19 @@ def unresolved_bindings(
     degraded layout) are included.
     """
     _, problems = _resolve(spec, registry, context)
-    return [msg for cause, msg, _ in problems if cause == "binding"]
+    return [msg for cause, _, msg, _ in problems if cause == "binding"]
+
+
+def node_problems(
+    spec: ViewSpec, registry: ComponentRegistry, context: dict[str, Any]
+) -> list[tuple[str, str]]:
+    """Return ``(node id, problem)`` for each problem :func:`resolve_view` reports.
+
+    The same problems as :attr:`ResolvedView.problems` (rendered nodes only,
+    every cause), each paired with the id of the node it degraded.
+    """
+    _, problems = _resolve(spec, registry, context)
+    return [(node_id, msg) for _, node_id, msg, rendered in problems if rendered]
 
 
 def fallback_view(name: str) -> ViewSpec:

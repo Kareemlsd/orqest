@@ -61,6 +61,12 @@ UNCHANGED = (
 )
 """``update_state``'s result for a patch that changes nothing."""
 
+MAX_VIEW_PROBLEMS = 3
+"""View problems an ``update_state`` result lists at most."""
+
+MAX_VIEW_PROBLEM_CHARS = 200
+"""Longest single view problem message kept in an ``update_state`` result."""
+
 NEARLY_OUT = (
     " [wake nearly out of model requests ({used} of {limit}): finish now — return your output]"
 )
@@ -244,6 +250,14 @@ def _error(exc: Exception) -> str:
     return f"ERROR: {exc}"
 
 
+def _view_problem(line: str) -> str:
+    """``<view>/<node>: <problem>`` with the problem cut to :data:`MAX_VIEW_PROBLEM_CHARS`."""
+    where, _, problem = line.partition(": ")
+    if len(problem) > MAX_VIEW_PROBLEM_CHARS:
+        problem = problem[: MAX_VIEW_PROBLEM_CHARS - 1] + "…"
+    return f"{where}: {problem}"
+
+
 def _nudge(result: str, run: RunContext[Any], limit: int | None) -> str:
     """``result`` plus :data:`NEARLY_OUT` once ``run`` is near ``limit`` requests."""
     used = run.usage.requests
@@ -369,7 +383,13 @@ def build_runtime_tools(
     identical send in the same run (same target, message type and canonical
     JSON payload; for a reply, same message id) is not queued again and
     returns ``already queued: <id> ...``. ``update_state`` returns the
-    top-level keys it changed (``updated: a, b``), or :data:`UNCHANGED`.
+    top-level keys it changed (``updated: a, b``), or :data:`UNCHANGED`. When
+    the change makes one of the assistant's views (stored, or published this
+    wake) newly degrade a node to a placeholder, the patch still applies and
+    the result adds ``(view problems: <view>/<node>: <problem>; ...)``: at
+    most :data:`MAX_VIEW_PROBLEMS`, each problem at most
+    :data:`MAX_VIEW_PROBLEM_CHARS` characters. Problems are compared by
+    message, so the check is approximate (see ``docs/concepts/assistants.md``).
     """
     by_id = {m.id: m for m in messages}
     spec = record.spec
@@ -378,8 +398,9 @@ def build_runtime_tools(
     sent = _SentThisRun()
     nudging = _nudging(request_limit)
 
-    # update_state and the sending tools are async so they run on the event loop,
-    # one at a time (sync tools run in worker threads): no check-then-act races.
+    # update_state, publish_view and the sending tools are async so they run on the
+    # event loop, one at a time (sync tools run in worker threads): no check-then-act
+    # races, and an update_state always sees a view published before it.
     @nudging
     async def update_state(run: RunContext[Any], patch: dict[str, Any]) -> str:
         """Merge-patch your state (RFC 7386: null deletes a key); returns the changed keys."""
@@ -390,7 +411,13 @@ def build_runtime_tools(
             return _error(exc)
         keys = dict.fromkeys([*patch, *before, *after])
         changed = [k for k in keys if _as_json(before, k) != _as_json(after, k)]
-        return f"updated: {', '.join(changed)}" if changed else UNCHANGED
+        if not changed:
+            return UNCHANGED
+        result = f"updated: {', '.join(changed)}"
+        breaks = ctx._view_breaks(before, changed)[:MAX_VIEW_PROBLEMS]
+        if breaks:
+            result += f" (view problems: {'; '.join(_view_problem(b) for b in breaks)})"
+        return result
 
     @nudging
     async def reply_to_message(
@@ -435,7 +462,7 @@ def build_runtime_tools(
         return f"scheduled: {at.isoformat()}"
 
     @nudging
-    def publish_view(
+    async def publish_view(
         run: RunContext[Any], name: str, root: dict[str, Any], version: int = 1
     ) -> str:
         """Publish (replace) your screen named ``name``; root is a view tree. See describe_blocks."""

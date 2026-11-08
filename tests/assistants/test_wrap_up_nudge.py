@@ -98,7 +98,8 @@ async def test_no_nudge_without_a_request_limit(tmp_path):
     assert steps.returns[2] == ["updated: sessions_done"]
 
 
-def test_every_tool_nudges_and_prefixes_stay(tmp_path):
+@pytest.mark.asyncio
+async def test_every_tool_nudges_and_prefixes_stay(tmp_path):
     from orqest.assistants.context import WakeContext
     from orqest.assistants.store import AssistantRecord
     from orqest.ui.registry import default_registry
@@ -143,8 +144,8 @@ def test_every_tool_nudges_and_prefixes_stay(tmp_path):
     assert not describe(early, ["checklist"]).endswith("]")
     assert describe(late, ["checklist"]).endswith(_suffix(3, 4))
     publish = by_name["publish_view"].function
-    assert publish(late, "v", root) == "published: v" + _suffix(3, 4)
-    assert publish(late, "v", {"id": "x"}).startswith("ERROR: ")
+    assert (await publish(late, "v", root)) == "published: v" + _suffix(3, 4)
+    assert (await publish(late, "v", {"id": "x"})).startswith("ERROR: ")
     assert NEARLY_OUT.format(used=3, limit=4) == _suffix(3, 4)
 
 

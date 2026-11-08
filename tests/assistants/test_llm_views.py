@@ -154,27 +154,28 @@ def _root(*children):
     return {"id": "root", "component_type": "layout", "children": list(children)}
 
 
-def test_publish_view_reports_typo_keys_and_unresolved_bindings():
+@pytest.mark.asyncio
+async def test_publish_view_reports_typo_keys_and_unresolved_bindings():
     ctx, tools = _tools(default_registry(), state={"done": 2})
     tile = {"id": "n", "component_type": "stat_tile", "data": {"label": "L"}}
     # The reviewer's probe: ``props`` instead of ``data`` is rejected, not dropped.
-    out = tools["publish_view"]("v", _root({**tile, "props": {"label": "x"}}))
+    out = await tools["publish_view"]("v", _root({**tile, "props": {"label": "x"}}))
     assert out.startswith("ERROR:") and "props" in out
     # A binding key that is not a field of the block's data is structural.
-    out = tools["publish_view"]("v", _root({**tile, "bindings": {"valeu": "state.done"}}))
+    out = await tools["publish_view"]("v", _root({**tile, "bindings": {"valeu": "state.done"}}))
     assert out == (
         "ERROR: unknown binding field 'valeu' at node 'n' (stat_tile data has no such field)"
     )
     # A layout may not bind its children.
-    out = tools["publish_view"](
+    out = await tools["publish_view"](
         "v", _root({"id": "c", "component_type": "layout", "bindings": {"children": "state.x"}})
     )
     assert out.startswith("ERROR:") and "must not bind 'children'" in out
     assert ctx.views == []
     # An unresolved binding publishes, with a warning.
-    out = tools["publish_view"]("v", _root({**tile, "bindings": {"value": "state.x"}}))
+    out = await tools["publish_view"]("v", _root({**tile, "bindings": {"value": "state.x"}}))
     assert out == "published: v (warnings: binding 'state.x' did not resolve at node 'n')"
-    out = tools["publish_view"]("v", _root({**tile, "bindings": {"value": "state.done"}}))
+    out = await tools["publish_view"]("v", _root({**tile, "bindings": {"value": "state.done"}}))
     assert out == "published: v"
     assert [v.name for v in ctx.views] == ["v"]
 
