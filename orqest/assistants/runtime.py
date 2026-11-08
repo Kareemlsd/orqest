@@ -1001,6 +1001,9 @@ class AssistantRuntime:
                 if (exhausted := self._budget.exhausted_event(r, now)) is not None:
                     await self._emit("assistant.budget.exhausted", r.address, exhausted)
                 reason = self._llm_blocker(r, now)
+                # Actual spend only: waiting for a run in flight is not exhaustion.
+                if reason == SPEND_EXHAUSTED and not self._spend_exhausted(r.address, now):
+                    continue
                 if reason == SPEND_EXHAUSTED and self._spend is not None:
                     if (spent := self._spend.exhausted_event(now)) is not None:
                         await self._emit("assistant.spend.exhausted", r.address, spent)
@@ -1046,6 +1049,9 @@ class AssistantRuntime:
             return None
         return self._spend.blocker(address, now if now is not None else self._clock())
 
+    def _spend_exhausted(self, address: str, now: datetime) -> bool:
+        return self._spend is not None and self._spend.exhausted(address, now)
+
     async def charge(self, address: str, usage: RunUsage, model_name: str | None) -> float:
         """Charge a model call made outside an llm wake to ``address``.
 
@@ -1057,8 +1063,10 @@ class AssistantRuntime:
             The amount charged (``0.0`` without a ``spend_cap``).
 
         Raises:
-            Exception: A failed write propagates, after the in-memory mirrors
-                were updated (the cap and budget hold in this process).
+            Exception: A failed write propagates, but the amount still counts in
+                this process (the in-memory mirrors were updated first; a restart
+                loses it). A code handler that lets it propagate is retried, and
+                so charges again.
         """
         db, now = self._conn()[0], self._clock()
         amount, error = 0.0, None
@@ -1118,7 +1126,7 @@ class AssistantRuntime:
 
     async def _claim_llm(
         self, address: str, now: datetime
-    ) -> tuple[AssistantRecord, list[Message], frozenset[str], list[ViewSpec]] | None:
+    ) -> tuple[AssistantRecord, list[Message], frozenset[str], list[ViewSpec], float] | None:
         """Claim an llm recipient's batch plus snapshots of reachable addresses and its views.
 
         Poison isolation: while any due message has failed before, claim only
@@ -1126,18 +1134,26 @@ class AssistantRuntime:
         instead of burning its siblings' retries.
         """
         db, inbox, store = self._conn()
-        async with transaction(db):
-            record = await store.get_decodable(address)
-            if record is None or record.kind != "llm" or not self._runnable(record, now):
-                return None
-            retrying = await inbox.has_due_retry(address, now)
-            limit = 1 if retrying else _MAX_MESSAGES_PER_TICK
-            batch = await inbox.claim(address, now, limit=limit)
-            if not batch:
-                return None
-            known = frozenset(r.address for r in await store.list() if r.status != "retired")
-            stored = await self._view_store().list(address)
-        return record, batch, known, stored
+        held, claimed = 0.0, False
+        try:
+            async with transaction(db):
+                record = await store.get_decodable(address)
+                if record is None or record.kind != "llm" or not self._runnable(record, now):
+                    return None
+                if self._spend is not None:  # no await between the check and the hold
+                    held = self._spend.reserve()
+                retrying = await inbox.has_due_retry(address, now)
+                limit = 1 if retrying else _MAX_MESSAGES_PER_TICK
+                batch = await inbox.claim(address, now, limit=limit)
+                if not batch:
+                    return None
+                known = frozenset(r.address for r in await store.list() if r.status != "retired")
+                stored = await self._view_store().list(address)
+            claimed = True
+        finally:
+            if not claimed and self._spend is not None:
+                self._spend.release(held)  # nothing to run: give the hold back
+        return record, batch, known, stored, held
 
     async def _run_code(self, address: str, now: datetime) -> int:
         """Run a code assistant's due messages one at a time, FIFO."""
@@ -1159,6 +1175,7 @@ class AssistantRuntime:
         batch: list[Message],
         known: frozenset[str],
         stored: list[ViewSpec],
+        held: float = 0.0,
     ) -> int:
         """Run one model call over the whole batch and commit it as one unit.
 
@@ -1258,7 +1275,11 @@ class AssistantRuntime:
         try:
             completed = await self._execute(record, batch, run, stored)
         finally:  # failed and cancelled runs are charged too; a CancelledError propagates
-            await charge()
+            try:
+                await charge()
+            finally:
+                if self._spend is not None:
+                    self._spend.release(held)  # exactly once, after the charge
         if completed:
             leak_keeper = self._keeper if has_read_grant(grants) else None
             await remember_run(self._memory, address, batch, outputs[0], leak_keeper=leak_keeper)

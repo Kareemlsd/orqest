@@ -37,21 +37,31 @@ class SpendCap:
             price cannot lift the cap.
         priority: Addresses that may spend the reserve.
         reserve: The last part of the day only ``priority`` addresses may use.
+        run_reserve: The amount held for each llm run in flight (taken when the
+            run is claimed, released when it is charged). An address is blocked
+            when one more run would not fit: ``spent + held + run_reserve``
+            above its limit. With ``0`` (the default) only ``spent`` counts, so
+            runs that start together may each overshoot; with it set, a run
+            overshoots only by its actual cost above the reservation.
 
     Raises:
-        ValueError: Unless ``daily > 0`` and ``0 <= reserve < daily``.
+        ValueError: Unless ``daily > 0``, ``0 <= reserve < daily`` and
+            ``0 <= run_reserve <= daily``.
     """
 
     daily: float
     price: Callable[[str | None, RunUsage], float]
     priority: frozenset[str] = frozenset()
     reserve: float = 0.0
+    run_reserve: float = 0.0
 
     def __post_init__(self) -> None:
         if not self.daily > 0:
             raise ValueError("daily must be > 0")
         if not 0 <= self.reserve < self.daily:
             raise ValueError("reserve must satisfy 0 <= reserve < daily")
+        if not 0 <= self.run_reserve <= self.daily:
+            raise ValueError("run_reserve must satisfy 0 <= run_reserve <= daily")
 
 
 class SpendSummary(BaseModel):
@@ -84,6 +94,7 @@ class SpendLedger:
         self._day = ""
         self._by: dict[str, float] = {}
         self._announced: set[tuple[str, str]] = set()  # (day, scope)
+        self.reserved = 0.0  # held for runs in flight; memory only
 
     def day(self, now: datetime) -> str:
         """The budget day of ``now``: its ISO date in the ledger's zone."""
@@ -97,14 +108,38 @@ class SpendLedger:
         """Total spent on ``now``'s day."""
         return sum(self.by_address(now).values())
 
+    def _limit(self, address: str) -> float:
+        """What ``address`` may reach today: the cap, less the reserve outside ``priority``."""
+        reserve = 0.0 if address in self.cap.priority else self.cap.reserve
+        return self.cap.daily - reserve
+
+    def exhausted(self, address: str, now: datetime) -> bool:
+        """Whether actual spend alone has reached ``address``'s limit (runs in flight ignored)."""
+        return self.spent(now) >= self._limit(address)
+
     def blocker(self, address: str, now: datetime) -> str | None:
-        """:data:`SPEND_EXHAUSTED` if ``address`` may not start a run now, else ``None``."""
-        spent = self.spent(now)
-        if spent >= self.cap.daily:
-            return SPEND_EXHAUSTED
-        if address not in self.cap.priority and spent >= self.cap.daily - self.cap.reserve:
-            return SPEND_EXHAUSTED
-        return None
+        """:data:`SPEND_EXHAUSTED` if ``address`` may not start a run now, else ``None``.
+
+        Without ``run_reserve``: ``spent`` reached its limit. With it: one more
+        run (``spent + held + run_reserve``) would not fit.
+        """
+        if self.cap.run_reserve > 0:
+            fits = self.spent(now) + self.reserved + self.cap.run_reserve <= self._limit(address)
+        else:
+            fits = not self.exhausted(address, now)
+        return None if fits else SPEND_EXHAUSTED
+
+    def reserve(self) -> float:
+        """Hold ``run_reserve`` for a run being claimed; returns what was held.
+
+        Call right after a passing :meth:`blocker` with no ``await`` between.
+        """
+        self.reserved += self.cap.run_reserve
+        return self.cap.run_reserve
+
+    def release(self, held: float) -> None:
+        """Give back what :meth:`reserve` held, once the run was charged."""
+        self.reserved = max(self.reserved - held, 0.0)
 
     def summary(self, now: datetime) -> SpendSummary:
         """Today's spend."""
@@ -112,10 +147,6 @@ class SpendLedger:
         return SpendSummary(
             day=self.day(now), spent=sum(by.values()), daily=self.cap.daily, by_address=by
         )
-
-    def warn_key(self, address: str, now: datetime) -> tuple[str, ...]:
-        """Key under which a blocked recipient is logged once per day."""
-        return (address, SPEND_EXHAUSTED, self.day(now))
 
     def exhausted_event(self, now: datetime) -> dict[str, Any] | None:
         """Data for ``assistant.spend.exhausted``, once per scope per day in this process.
@@ -193,5 +224,6 @@ class SpendLedger:
             raise
         if self._day != day:
             self._day, self._by = day, {}
-        self._by[address] = rows[0]["amount"]
+        # keep amounts an earlier failed write left only in memory
+        self._by[address] = max(rows[0]["amount"], self._by.get(address, 0.0) + amount)
         return amount
