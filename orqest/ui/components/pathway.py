@@ -22,8 +22,12 @@ class PathwayComponentData(BaseModel):
     title: str
     summary: str | None = None
     progress: float = Field(default=0.0, ge=0.0, le=1.0)
-    steps: list[PathwayStep] = Field(default_factory=list)
-    action: str | None = None
+    steps: list[PathwayStep] = Field(
+        default_factory=list, description="Step ids must be unique within the block."
+    )
+    action: str | None = Field(
+        default=None, description="ui.action name the renderer sends when the pathway is opened."
+    )
     """``ui.action`` name the renderer sends when the pathway is opened."""
 
     @model_validator(mode="after")

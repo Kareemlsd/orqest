@@ -26,11 +26,15 @@ class LessonStepComponentData(BaseModel):
     progress: float = Field(default=0.0, ge=0.0, le=1.0)
     objective: str
     cues: list[str] = Field(default_factory=list, max_length=MAX_CUES)
-    steps: list[LessonSubStep] = Field(default_factory=list)
+    steps: list[LessonSubStep] = Field(
+        default_factory=list, description="Step ids must be unique within the block."
+    )
     safety_note: str | None = None
-    media_url: str | None = None
+    media_url: str | None = Field(default=None, description="https:// only.")
     """Optional picture or clip; ``https://`` only, like ``media``."""
-    voice_hint: str | None = None
+    voice_hint: str | None = Field(
+        default=None, description="Text a renderer may speak for this step."
+    )
     """Text a renderer may speak for this step."""
 
     @model_validator(mode="after")
