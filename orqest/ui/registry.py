@@ -75,7 +75,9 @@ class ComponentRegistry:
             return cls.model_validate(payload)
         except Exception as exc:
             logger.warning(
-                "Component validation failed for {ct}: {e}", ct=component_type, e=exc,
+                "Component validation failed for {ct}: {e}",
+                ct=component_type,
+                e=exc,
             )
             return None
 
@@ -90,9 +92,7 @@ class ComponentRegistry:
         """Read the Literal default off ``component_type`` field."""
         field = spec_class.model_fields.get("component_type")
         if field is None:
-            raise ValueError(
-                f"{spec_class.__name__} has no component_type field"
-            )
+            raise ValueError(f"{spec_class.__name__} has no component_type field")
         default = field.default
         if not isinstance(default, str):
             raise ValueError(
@@ -115,7 +115,8 @@ def default_registry() -> ComponentRegistry:
        :class:`ButtonComponent`, :class:`InputComponent`,
        :class:`StatTileComponent`, :class:`ChecklistComponent`,
        :class:`TimelineComponent`, :class:`MapComponent`,
-       :class:`MediaComponent`. The agent composes these to build
+       :class:`MediaComponent`, :class:`PathwayComponent`,
+       :class:`LessonStepComponent`. The agent composes these to build
        arbitrary UI.
     2. **Declarative grammars** — :class:`VegaChartComponent`,
        :class:`MermaidComponent`, :class:`LatexComponent`,
@@ -137,10 +138,12 @@ def default_registry() -> ComponentRegistry:
         JsonViewerComponent,
         LatexComponent,
         LayoutComponent,
+        LessonStepComponent,
         MapComponent,
         MarkdownComponent,
         MediaComponent,
         MermaidComponent,
+        PathwayComponent,
         PlanComponent,
         SandboxedHTMLComponent,
         StatTileComponent,
@@ -171,6 +174,8 @@ def default_registry() -> ComponentRegistry:
     reg.register(TimelineComponent)
     reg.register(MapComponent)
     reg.register(MediaComponent)
+    reg.register(PathwayComponent)
+    reg.register(LessonStepComponent)
     # Layer 2 — declarative grammars.
     reg.register(VegaChartComponent)
     reg.register(MermaidComponent)

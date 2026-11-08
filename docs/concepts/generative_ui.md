@@ -53,6 +53,8 @@ Hand-typed components for common UI patterns:
 - `TimelineComponent` — dated events in order
 - `MapComponent` — markers, an optional center and a zoom level
 - `MediaComponent` — image, video or audio by URL (`https://` only)
+- `PathwayComponent` — a titled route of steps (`todo` / `current` / `done`) with overall progress in `[0, 1]` and an optional action name
+- `LessonStepComponent` — one guided step: objective, at most three cues, sub-steps with status, an optional safety note, optional `https://` `media_url` and a `voice_hint` for renderers that speak
 
 ### Layer 2 — Declarative grammars
 

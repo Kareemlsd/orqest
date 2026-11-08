@@ -50,6 +50,11 @@ from orqest.ui.components.layout import (
     LayoutComponentData,
     LayoutDirection,
 )
+from orqest.ui.components.lesson_step import (
+    LessonStepComponent,
+    LessonStepComponentData,
+    LessonSubStep,
+)
 from orqest.ui.components.map import (
     MapComponent,
     MapComponentData,
@@ -68,6 +73,12 @@ from orqest.ui.components.media import (
 from orqest.ui.components.mermaid import (
     MermaidComponent,
     MermaidComponentData,
+)
+from orqest.ui.components.pathway import (
+    PathwayComponent,
+    PathwayComponentData,
+    PathwayStep,
+    StepStatus,
 )
 from orqest.ui.components.plan import PlanComponent, PlanComponentData
 from orqest.ui.components.sandboxed_html import (
@@ -138,6 +149,9 @@ __all__ = [
     "LayoutComponent",
     "LayoutComponentData",
     "LayoutDirection",
+    "LessonStepComponent",
+    "LessonStepComponentData",
+    "LessonSubStep",
     "MapComponent",
     "MapComponentData",
     "MapMarker",
@@ -149,12 +163,16 @@ __all__ = [
     "MediaKind",
     "MermaidComponent",
     "MermaidComponentData",
+    "PathwayComponent",
+    "PathwayComponentData",
+    "PathwayStep",
     "PlanComponent",
     "PlanComponentData",
     "SandboxedHTMLComponent",
     "SandboxedHTMLComponentData",
     "StatTileComponent",
     "StatTileComponentData",
+    "StepStatus",
     "TableColumn",
     "TableComponent",
     "TableComponentData",
