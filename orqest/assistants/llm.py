@@ -5,11 +5,15 @@ A spawned assistant acts only through the tools built here: the runtime tools
 (spec §8 structural gate). Every tool buffers its effect on the
 :class:`~orqest.assistants.context.WakeContext`; nothing is persisted until the
 runtime commits the batch. Tools never raise into the model: failures come back
-as ``"ERROR: ..."`` strings so the model can correct itself.
+as ``"ERROR: ..."`` strings so the model can correct itself. Once the run is
+within two model requests of its request limit, every tool result also ends
+with :data:`NEARLY_OUT`.
 """
 
 from __future__ import annotations
 
+import functools
+import inspect
 import json
 from collections.abc import Callable
 from datetime import datetime
@@ -17,7 +21,7 @@ from typing import Any
 
 from loguru import logger
 from pydantic import BaseModel, TypeAdapter, ValidationError
-from pydantic_ai import Tool
+from pydantic_ai import RunContext, Tool
 
 from orqest.assistants.context import WakeContext
 from orqest.assistants.contracts import Contract, ContractRegistry
@@ -38,7 +42,8 @@ HOW_TO_ACT = (
     "Contract tools and reply_to_message only queue messages: they are delivered after "
     "this wake ends, and any reply arrives as a new message in a later wake. Never send "
     "the same request twice or call a tool again to check on it. Batch independent calls "
-    "in one response, then return your output to end this wake."
+    "in one response, then return your output to end this wake. Each wake has a limited "
+    "number of model requests; aim to finish in two or three."
 )
 
 SEND_NOTE = "(delivered after this wake ends; a reply arrives in a later wake — do not resend)"
@@ -55,6 +60,14 @@ UNCHANGED = (
     "return your output when done"
 )
 """``update_state``'s result for a patch that changes nothing."""
+
+NEARLY_OUT = (
+    " [wake nearly out of model requests ({used} of {limit}): finish now — return your output]"
+)
+"""Appended to every tool result once ``used >= limit - 2`` (``used`` = requests made)."""
+
+NUDGE_MARGIN = 2
+"""Tool results nudge from ``request_limit - NUDGE_MARGIN`` requests on."""
 
 
 MAX_TOOL_NAME_CHARS = 64
@@ -231,6 +244,39 @@ def _error(exc: Exception) -> str:
     return f"ERROR: {exc}"
 
 
+def _nudge(result: str, run: RunContext[Any], limit: int | None) -> str:
+    """``result`` plus :data:`NEARLY_OUT` once ``run`` is near ``limit`` requests."""
+    used = run.usage.requests
+    if limit is None or used < limit - NUDGE_MARGIN:
+        return result
+    return result + NEARLY_OUT.format(used=used, limit=limit)
+
+
+def _nudging[F: Callable[..., Any]](limit: int | None) -> Callable[[F], F]:
+    """Decorate a tool taking ``run: RunContext`` first so its result is :func:`_nudge`-d.
+
+    The wrapper keeps the tool's signature (via ``__wrapped__``), so its JSON
+    schema is unchanged, and stays sync or async like the tool.
+    """
+
+    def decorate(fn: F) -> F:
+        if inspect.iscoroutinefunction(fn):
+
+            @functools.wraps(fn)
+            async def async_tool(run: RunContext[Any], *args: Any, **kwargs: Any) -> str:
+                return _nudge(await fn(run, *args, **kwargs), run, limit)
+
+            return async_tool  # type: ignore[return-value]
+
+        @functools.wraps(fn)
+        def tool(run: RunContext[Any], *args: Any, **kwargs: Any) -> str:
+            return _nudge(fn(run, *args, **kwargs), run, limit)
+
+        return tool  # type: ignore[return-value]
+
+    return decorate
+
+
 def _pydantic_problems(exc: ValidationError) -> list[str]:
     return [f"{'.'.join(str(p) for p in e['loc']) or 'view'}: {e['msg']}" for e in exc.errors()]
 
@@ -285,6 +331,7 @@ def build_runtime_tools(
     *,
     known_addresses: frozenset[str],
     ui_registry: ComponentRegistry,
+    request_limit: int | None = None,
 ) -> list[Tool]:
     """Build every tool an LLM assistant may use during one wake.
 
@@ -298,6 +345,10 @@ def build_runtime_tools(
             Sends to any other address return an error at tool time; the
             commit still re-checks recipients authoritatively.
         ui_registry: Block types ``describe_blocks`` documents.
+        request_limit: The run's model-request limit, or ``None`` for none.
+            Every tool result produced once ``request_limit - 2`` requests
+            were made ends with :data:`NEARLY_OUT` (read from the tool's
+            ``RunContext``, which is not a model-visible argument).
 
     Returns:
         ``update_state``, ``reply_to_message``, ``schedule_wake``,
@@ -325,10 +376,12 @@ def build_runtime_tools(
     allowed = {(r.address, r.message_type) for r in spec.allowed_contracts} if spec else set()
     wake_calls = 0
     sent = _SentThisRun()
+    nudging = _nudging(request_limit)
 
     # update_state and the sending tools are async so they run on the event loop,
     # one at a time (sync tools run in worker threads): no check-then-act races.
-    async def update_state(patch: dict[str, Any]) -> str:
+    @nudging
+    async def update_state(run: RunContext[Any], patch: dict[str, Any]) -> str:
         """Merge-patch your state (RFC 7386: null deletes a key); returns the changed keys."""
         before = ctx.state
         try:
@@ -339,7 +392,10 @@ def build_runtime_tools(
         changed = [k for k in keys if _as_json(before, k) != _as_json(after, k)]
         return f"updated: {', '.join(changed)}" if changed else UNCHANGED
 
-    async def reply_to_message(message_id: str, message_type: str, payload: dict[str, Any]) -> str:
+    @nudging
+    async def reply_to_message(
+        run: RunContext[Any], message_id: str, message_type: str, payload: dict[str, Any]
+    ) -> str:
         """Reply to one of the new messages by its id; delivered after this wake ends."""
         msg = by_id.get(message_id)
         if msg is None:
@@ -358,7 +414,8 @@ def build_runtime_tools(
             REPLY_NOTE,
         )
 
-    async def schedule_wake(at_iso: str, reason: str) -> str:
+    @nudging
+    async def schedule_wake(run: RunContext[Any], at_iso: str, reason: str) -> str:
         """Schedule a one-off wake at a future ISO-8601 time with a UTC offset."""
         # async: runs on the event loop (sync tools run in worker threads), so
         # the call counter cannot race between parallel tool calls.
@@ -377,7 +434,10 @@ def build_runtime_tools(
         ctx.schedule_once(at, reason)
         return f"scheduled: {at.isoformat()}"
 
-    def publish_view(name: str, root: dict[str, Any], version: int = 1) -> str:
+    @nudging
+    def publish_view(
+        run: RunContext[Any], name: str, root: dict[str, Any], version: int = 1
+    ) -> str:
         """Publish (replace) your screen named ``name``; root is a view tree. See describe_blocks."""
         try:
             warnings = ctx.publish_view(
@@ -393,7 +453,8 @@ def build_runtime_tools(
             return f"published: {name} (warnings: {'; '.join(warnings)})"
         return f"published: {name}"
 
-    def describe_blocks(types: list[str] | None = None) -> str:
+    @nudging
+    def describe_blocks(run: RunContext[Any], types: list[str] | None = None) -> str:
         """How to build a view: block data schemas (all, or only ``types``), hints, node shape."""
         wanted = ui_registry.list_types() if types is None else types
         blocks: dict[str, Any] = {}
@@ -425,7 +486,7 @@ def build_runtime_tools(
             raise LookupError(
                 f"allowed contract {ref.address}/{ref.message_type} is not registered"
             )
-        tools.append(_contract_tool(ctx, contract, known_addresses, sent))
+        tools.append(_contract_tool(ctx, contract, known_addresses, sent, request_limit))
     return tools
 
 
@@ -461,9 +522,14 @@ class _SentThisRun:
 
 
 def _contract_tool(
-    ctx: WakeContext, contract: Contract, known: frozenset[str], sent: _SentThisRun
+    ctx: WakeContext,
+    contract: Contract,
+    known: frozenset[str],
+    sent: _SentThisRun,
+    request_limit: int | None,
 ) -> Tool:
-    async def send(**payload: Any) -> str:
+    @_nudging(request_limit)
+    async def send(run: RunContext[Any], **payload: Any) -> str:
         if contract.address not in known:
             return _unreachable(contract.address)
         return sent.queue(
@@ -478,6 +544,7 @@ def _contract_tool(
         name=contract_tool_name(contract),
         description=contract.description,
         json_schema=contract.payload_schema,
+        takes_ctx=True,
     )
 
 
