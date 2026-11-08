@@ -18,7 +18,7 @@
         <link rel="prev" href="../mcp/">
       
       
-        <link rel="next" href="../metacognition/">
+        <link rel="next" href="../compartments/">
       
       
         
@@ -1122,6 +1122,8 @@
       
         
       
+        
+      
     
     
     
@@ -1320,6 +1322,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#corrigible-memory" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Corrigible memory
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#memoryconfig" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1395,6 +1408,34 @@
   
 </nav>
       
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../compartments/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Compartments
+  
+
+    
+  </span>
+  
+  
+
+      </a>
     </li>
   
 
@@ -1869,6 +1910,8 @@
       
         
       
+        
+      
     
     
     
@@ -2041,6 +2084,34 @@
     
   
     Memory
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/compartments/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Compartments
   
 
     
@@ -2646,6 +2717,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#corrigible-memory" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Corrigible memory
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#memoryconfig" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2914,31 +2996,56 @@
 </tr>
 </tbody>
 </table>
+<h2 id="corrigible-memory">Corrigible memory<a class="headerlink" href="#corrigible-memory" title="Permanent link">&para;</a></h2>
+<p>Entries carry a <code>provenance</code> (<code>user_stated</code>, <code>inferred</code>, <code>observed</code>, <code>verified</code>; default <code>inferred</code>), a <code>superseded_by</code> link and <code>last_verified_at</code>. An inference never overwrites something the user stated, a correction keeps the old version in a chain, and forgetting removes the whole chain.</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
+</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">orqest.memory</span><span class="w"> </span><span class="kn">import</span> <span class="n">LocalMemoryStore</span><span class="p">,</span> <span class="n">MemoryEntry</span><span class="p">,</span> <span class="n">ProvenanceConflict</span>
+</span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>
+</span><span id="__span-3-4"><a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a>
+</span><span id="__span-3-5"><a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a><span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">main</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+</span><span id="__span-3-6"><a id="__codelineno-3-6" name="__codelineno-3-6" href="#__codelineno-3-6"></a>    <span class="n">store</span> <span class="o">=</span> <span class="n">LocalMemoryStore</span><span class="p">(</span><span class="s2">&quot;/tmp/corrigible-demo.db&quot;</span><span class="p">)</span>
+</span><span id="__span-3-7"><a id="__codelineno-3-7" name="__codelineno-3-7" href="#__codelineno-3-7"></a>    <span class="n">stated</span> <span class="o">=</span> <span class="k">await</span> <span class="n">store</span><span class="o">.</span><span class="n">store</span><span class="p">(</span><span class="n">MemoryEntry</span><span class="p">(</span><span class="n">content</span><span class="o">=</span><span class="s2">&quot;prefers tea&quot;</span><span class="p">,</span> <span class="n">provenance</span><span class="o">=</span><span class="s2">&quot;user_stated&quot;</span><span class="p">))</span>
+</span><span id="__span-3-8"><a id="__codelineno-3-8" name="__codelineno-3-8" href="#__codelineno-3-8"></a>    <span class="k">try</span><span class="p">:</span>
+</span><span id="__span-3-9"><a id="__codelineno-3-9" name="__codelineno-3-9" href="#__codelineno-3-9"></a>        <span class="k">await</span> <span class="n">store</span><span class="o">.</span><span class="n">supersede</span><span class="p">(</span><span class="n">stated</span><span class="p">,</span> <span class="n">MemoryEntry</span><span class="p">(</span><span class="n">content</span><span class="o">=</span><span class="s2">&quot;prefers coffee&quot;</span><span class="p">))</span>  <span class="c1"># inferred</span>
+</span><span id="__span-3-10"><a id="__codelineno-3-10" name="__codelineno-3-10" href="#__codelineno-3-10"></a>    <span class="k">except</span> <span class="n">ProvenanceConflict</span><span class="p">:</span>
+</span><span id="__span-3-11"><a id="__codelineno-3-11" name="__codelineno-3-11" href="#__codelineno-3-11"></a>        <span class="nb">print</span><span class="p">(</span><span class="s2">&quot;an inference cannot overwrite a stated fact&quot;</span><span class="p">)</span>
+</span><span id="__span-3-12"><a id="__codelineno-3-12" name="__codelineno-3-12" href="#__codelineno-3-12"></a>    <span class="n">fixed</span> <span class="o">=</span> <span class="k">await</span> <span class="n">store</span><span class="o">.</span><span class="n">supersede</span><span class="p">(</span>
+</span><span id="__span-3-13"><a id="__codelineno-3-13" name="__codelineno-3-13" href="#__codelineno-3-13"></a>        <span class="n">stated</span><span class="p">,</span> <span class="n">MemoryEntry</span><span class="p">(</span><span class="n">content</span><span class="o">=</span><span class="s2">&quot;prefers coffee now&quot;</span><span class="p">,</span> <span class="n">provenance</span><span class="o">=</span><span class="s2">&quot;user_stated&quot;</span><span class="p">)</span>
+</span><span id="__span-3-14"><a id="__codelineno-3-14" name="__codelineno-3-14" href="#__codelineno-3-14"></a>    <span class="p">)</span>
+</span><span id="__span-3-15"><a id="__codelineno-3-15" name="__codelineno-3-15" href="#__codelineno-3-15"></a>    <span class="nb">print</span><span class="p">([</span><span class="n">e</span><span class="o">.</span><span class="n">content</span> <span class="k">for</span> <span class="n">e</span> <span class="ow">in</span> <span class="k">await</span> <span class="n">store</span><span class="o">.</span><span class="n">history</span><span class="p">(</span><span class="n">fixed</span><span class="p">)])</span>  <span class="c1"># oldest first</span>
+</span><span id="__span-3-16"><a id="__codelineno-3-16" name="__codelineno-3-16" href="#__codelineno-3-16"></a>    <span class="nb">print</span><span class="p">(</span><span class="k">await</span> <span class="n">store</span><span class="o">.</span><span class="n">forget_all_versions</span><span class="p">(</span><span class="n">fixed</span><span class="p">))</span>  <span class="c1"># 2: both versions are gone</span>
+</span><span id="__span-3-17"><a id="__codelineno-3-17" name="__codelineno-3-17" href="#__codelineno-3-17"></a>    <span class="k">await</span> <span class="n">store</span><span class="o">.</span><span class="n">close</span><span class="p">()</span>
+</span><span id="__span-3-18"><a id="__codelineno-3-18" name="__codelineno-3-18" href="#__codelineno-3-18"></a>
+</span><span id="__span-3-19"><a id="__codelineno-3-19" name="__codelineno-3-19" href="#__codelineno-3-19"></a>
+</span><span id="__span-3-20"><a id="__codelineno-3-20" name="__codelineno-3-20" href="#__codelineno-3-20"></a><span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">main</span><span class="p">())</span>
+</span></code></pre></div>
+<p><code>recall</code> and <code>list_recent</code> hide superseded entries unless <code>MemoryFilter(include_superseded=True)</code> / <code>include_superseded=True</code> is passed, and <code>MemoryFilter(provenance=...)</code> narrows by source. <code>supersede</code> and <code>forget_all_versions</code> raise on failure (<code>KeyError</code> for an unknown id; <code>supersede</code> also raises <code>ValueError</code> when the new entry's id already exists or equals the old one, when it arrives with <code>superseded_by</code> set, or when the old entry is already superseded) instead of the store's usual best-effort logging, since a silently failed correction would break its promise. <code>store()</code> with an existing user-stated id logs a warning and keeps the stated content unless the new entry is <code>user_stated</code> or <code>verified</code>; a rewrite keeps the stored <code>superseded_by</code>. All writes are serialised by a lock, so concurrent coroutines cannot interleave. <code>forget_all_versions</code> removes every version connected to the id, branches included, and takes the words out of the file: the store runs with <code>secure_delete</code> on, so the deleted rows' bytes are zeroed, then the full-text index is rewritten, because its segments would otherwise keep each deleted word until a later merge, and any write-ahead log is truncated. The rewrite takes time in proportion to the index. If it or the truncation fails, the rows stay deleted and a warning says the words may remain. <code>forget</code>, pruning and reliability decay zero the rows but don't rewrite the index, so use <code>forget_all_versions</code> when the words must go. Pruning (<code>prune_expired</code>, reliability decay, <code>forget</code>) respects chains: removing a superseded version repoints its predecessor at its successor, and removing a live head removes its older versions too. <code>CorrigibleMemory</code> is the Protocol for these three methods; <code>MemoryStore</code> is unchanged. Assistant run summaries are stored with <code>provenance="observed"</code>.</p>
+<p>Opening a database re-creates the full-text triggers (older ones omitted the row id, so deletes never reached the search index) and rebuilds the index once.</p>
 <h2 id="memoryconfig">MemoryConfig<a class="headerlink" href="#memoryconfig" title="Permanent link">&para;</a></h2>
 <p>Configuration for the memory subsystem. <code>PerKindConfig</code> carries the
 per-kind policy — <code>decay_on_failure</code> / <code>prune_below</code> (reliability),
 <code>ttl_days</code> (retention), <code>version_on_edit</code> (skill audit trail):</p>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">orqest.memory</span><span class="w"> </span><span class="kn">import</span> <span class="n">LocalMemoryStore</span><span class="p">,</span> <span class="n">MemoryConfig</span><span class="p">,</span> <span class="n">PerKindConfig</span>
-</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>
-</span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a><span class="n">config</span> <span class="o">=</span> <span class="n">MemoryConfig</span><span class="p">(</span>
-</span><span id="__span-3-4"><a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a>    <span class="n">backend</span><span class="o">=</span><span class="s2">&quot;local&quot;</span><span class="p">,</span>                    <span class="c1"># &quot;local&quot; or &quot;supabase&quot;</span>
-</span><span id="__span-3-5"><a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a>    <span class="n">local_db_path</span><span class="o">=</span><span class="s2">&quot;~/.orqest/memory.db&quot;</span><span class="p">,</span>
-</span><span id="__span-3-6"><a id="__codelineno-3-6" name="__codelineno-3-6" href="#__codelineno-3-6"></a>    <span class="n">semantic</span><span class="o">=</span><span class="n">PerKindConfig</span><span class="p">(</span><span class="n">decay_on_failure</span><span class="o">=</span><span class="mf">0.7</span><span class="p">,</span> <span class="n">prune_below</span><span class="o">=</span><span class="mf">0.1</span><span class="p">),</span>
-</span><span id="__span-3-7"><a id="__codelineno-3-7" name="__codelineno-3-7" href="#__codelineno-3-7"></a>    <span class="n">episodic</span><span class="o">=</span><span class="n">PerKindConfig</span><span class="p">(</span><span class="n">ttl_days</span><span class="o">=</span><span class="mi">90</span><span class="p">),</span>          <span class="c1"># auto-expire old sessions</span>
-</span><span id="__span-3-8"><a id="__codelineno-3-8" name="__codelineno-3-8" href="#__codelineno-3-8"></a>    <span class="n">procedural</span><span class="o">=</span><span class="n">PerKindConfig</span><span class="p">(</span><span class="n">version_on_edit</span><span class="o">=</span><span class="kc">True</span><span class="p">),</span>  <span class="c1"># keep a skill history</span>
-</span><span id="__span-3-9"><a id="__codelineno-3-9" name="__codelineno-3-9" href="#__codelineno-3-9"></a><span class="p">)</span>
-</span><span id="__span-3-10"><a id="__codelineno-3-10" name="__codelineno-3-10" href="#__codelineno-3-10"></a>
-</span><span id="__span-3-11"><a id="__codelineno-3-11" name="__codelineno-3-11" href="#__codelineno-3-11"></a><span class="n">store</span> <span class="o">=</span> <span class="n">LocalMemoryStore</span><span class="p">(</span><span class="n">config</span><span class="o">=</span><span class="n">config</span><span class="p">)</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">orqest.memory</span><span class="w"> </span><span class="kn">import</span> <span class="n">LocalMemoryStore</span><span class="p">,</span> <span class="n">MemoryConfig</span><span class="p">,</span> <span class="n">PerKindConfig</span>
+</span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>
+</span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a><span class="n">config</span> <span class="o">=</span> <span class="n">MemoryConfig</span><span class="p">(</span>
+</span><span id="__span-4-4"><a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a>    <span class="n">backend</span><span class="o">=</span><span class="s2">&quot;local&quot;</span><span class="p">,</span>                    <span class="c1"># &quot;local&quot; or &quot;supabase&quot;</span>
+</span><span id="__span-4-5"><a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a>    <span class="n">local_db_path</span><span class="o">=</span><span class="s2">&quot;~/.orqest/memory.db&quot;</span><span class="p">,</span>
+</span><span id="__span-4-6"><a id="__codelineno-4-6" name="__codelineno-4-6" href="#__codelineno-4-6"></a>    <span class="n">semantic</span><span class="o">=</span><span class="n">PerKindConfig</span><span class="p">(</span><span class="n">decay_on_failure</span><span class="o">=</span><span class="mf">0.7</span><span class="p">,</span> <span class="n">prune_below</span><span class="o">=</span><span class="mf">0.1</span><span class="p">),</span>
+</span><span id="__span-4-7"><a id="__codelineno-4-7" name="__codelineno-4-7" href="#__codelineno-4-7"></a>    <span class="n">episodic</span><span class="o">=</span><span class="n">PerKindConfig</span><span class="p">(</span><span class="n">ttl_days</span><span class="o">=</span><span class="mi">90</span><span class="p">),</span>          <span class="c1"># auto-expire old sessions</span>
+</span><span id="__span-4-8"><a id="__codelineno-4-8" name="__codelineno-4-8" href="#__codelineno-4-8"></a>    <span class="n">procedural</span><span class="o">=</span><span class="n">PerKindConfig</span><span class="p">(</span><span class="n">version_on_edit</span><span class="o">=</span><span class="kc">True</span><span class="p">),</span>  <span class="c1"># keep a skill history</span>
+</span><span id="__span-4-9"><a id="__codelineno-4-9" name="__codelineno-4-9" href="#__codelineno-4-9"></a><span class="p">)</span>
+</span><span id="__span-4-10"><a id="__codelineno-4-10" name="__codelineno-4-10" href="#__codelineno-4-10"></a>
+</span><span id="__span-4-11"><a id="__codelineno-4-11" name="__codelineno-4-11" href="#__codelineno-4-11"></a><span class="n">store</span> <span class="o">=</span> <span class="n">LocalMemoryStore</span><span class="p">(</span><span class="n">config</span><span class="o">=</span><span class="n">config</span><span class="p">)</span>
 </span></code></pre></div>
 <h3 id="embedding-based-retrieval">Embedding-based retrieval<a class="headerlink" href="#embedding-based-retrieval" title="Permanent link">&para;</a></h3>
 <p>Pass an <code>embedder</code> and semantic recall ranks by cosine similarity over
 stored vectors instead of FTS5 keyword match. Orqest stays
 embedding-model-neutral — the consumer brings the embedder (a local
 <code>sentence-transformers</code> model, an embeddings API, anything):</p>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="k">def</span><span class="w"> </span><span class="nf">embed</span><span class="p">(</span><span class="n">text</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">list</span><span class="p">[</span><span class="nb">float</span><span class="p">]:</span>
-</span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>    <span class="o">...</span>  <span class="c1"># your embedding model — sync or async</span>
-</span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>
-</span><span id="__span-4-4"><a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a><span class="n">store</span> <span class="o">=</span> <span class="n">LocalMemoryStore</span><span class="p">(</span><span class="n">config</span><span class="o">=</span><span class="n">config</span><span class="p">,</span> <span class="n">embedder</span><span class="o">=</span><span class="n">embed</span><span class="p">)</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="k">def</span><span class="w"> </span><span class="nf">embed</span><span class="p">(</span><span class="n">text</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">list</span><span class="p">[</span><span class="nb">float</span><span class="p">]:</span>
+</span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>    <span class="o">...</span>  <span class="c1"># your embedding model — sync or async</span>
+</span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a>
+</span><span id="__span-5-4"><a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a><span class="n">store</span> <span class="o">=</span> <span class="n">LocalMemoryStore</span><span class="p">(</span><span class="n">config</span><span class="o">=</span><span class="n">config</span><span class="p">,</span> <span class="n">embedder</span><span class="o">=</span><span class="n">embed</span><span class="p">)</span>
 </span></code></pre></div>
 <p>With no <code>embedder</code>, recall falls back to FTS5 / LIKE — unchanged.</p>
 <h3 id="maintenance">Maintenance<a class="headerlink" href="#maintenance" title="Permanent link">&para;</a></h3>
@@ -2992,7 +3099,7 @@ seams for a future pgvector backend — accepted but not yet wired. The
     <span class="md-icon" title="Last update">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-timeago" title="May 23, 2026 10:34:06 UTC"><span class="timeago" datetime="2026-05-23T10:34:06+00:00" locale="en"></span></span><span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-iso_date" title="May 23, 2026 10:34:06 UTC">2026-05-23</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-timeago" title="November 8, 2026 18:24:34 UTC"><span class="timeago" datetime="2026-11-08T18:24:34+00:00" locale="en"></span></span><span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-iso_date" title="November 8, 2026 18:24:34 UTC">2026-11-08</span>
   </span>
 
     
