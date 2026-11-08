@@ -29,6 +29,9 @@ class AssistantSpec(BaseModel):
         allowed_contracts: Contracts the assistant may invoke; its only
             capability channel besides runtime tools.
         version: Spec version.
+        daily_token_budget: Tokens (input + output) the assistant may use per
+            day before its messages wait for the next day; ``None`` uses the
+            runtime's default.
     """
 
     agent: AgentSpec
@@ -37,6 +40,7 @@ class AssistantSpec(BaseModel):
     schedule: list[Wake] = Field(default_factory=list)
     allowed_contracts: list[ContractRef] = Field(default_factory=list)
     version: int = 1
+    daily_token_budget: int | None = Field(default=None, ge=1)
 
     @model_validator(mode="after")
     def _validate(self) -> "AssistantSpec":

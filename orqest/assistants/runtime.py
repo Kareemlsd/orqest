@@ -17,6 +17,7 @@ from pydantic import BaseModel
 from pydantic_ai.usage import RunUsage, UsageLimits
 
 from orqest.assistants._db import open_db, transaction
+from orqest.assistants.budget import UsageLedger
 from orqest.assistants.context import (
     CodeHandler,
     WakeContext,
@@ -73,14 +74,6 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
-def _with_spec(
-    record: AssistantRecord, spec: AssistantSpec, state: dict[str, Any]
-) -> AssistantRecord:
-    """``record`` as stored after ``spec`` and ``state`` replaced its own."""
-    fields = {"version": spec.version, "spec": spec, "state_schema": spec.state_schema}
-    return record.model_copy(update={**fields, "state": state})
-
-
 class AssistantRuntime:
     """Runs durable assistants over one SQLite database.
 
@@ -108,10 +101,7 @@ class AssistantRuntime:
         run_timeout_s: Time limit for one handler call or model run; on
             expiry the run fails with ``TimeoutError`` and goes through the
             normal retry / dead-letter path. ``None`` disables the limit.
-            :meth:`tick` waits for its slowest recipient: up to this limit
-            per message, plus up to another ``run_timeout_s`` for view
-            emission (after each commit, under the address lock) when a bus
-            is set, and a code assistant runs up to 20 messages per tick.
+            :meth:`tick` explains how it bounds a whole tick.
         ui_registry: Components assistants' views may use; defaults to
             :func:`orqest.ui.registry.default_registry`.
         view_context: Async builder of the binding context views are
@@ -130,10 +120,13 @@ class AssistantRuntime:
             published is a :func:`~orqest.ui.view.fallback_view` of its state
             (emitted, rendered and listed like a stored view; a stored view
             of the same name wins).
+        daily_token_budget: Daily tokens for llm assistants whose spec sets
+            none; ``None`` is no limit. See :class:`~orqest.assistants.budget.UsageLedger`.
+        budget_tz: IANA zone whose midnight starts a new budget day.
 
     Raises:
         ValueError: If ``run_timeout_s`` or ``view_context_timeout_s`` is
-            not positive.
+            not positive, ``daily_token_budget`` is below 1, or ``budget_tz`` is unknown.
     """
 
     def __init__(
@@ -155,6 +148,8 @@ class AssistantRuntime:
         default_views: tuple[str, ...] = (),
         model_for: Callable[[AssistantRecord, list[Message]], Model | None] | None = None,
         usage_limits: UsageLimits | None = UsageLimits(request_limit=20, tool_calls_limit=40),
+        daily_token_budget: int | None = None,
+        budget_tz: str = "UTC",
     ) -> None:
         if run_timeout_s is not None and run_timeout_s <= 0:
             raise ValueError("run_timeout_s must be positive or None")
@@ -169,6 +164,7 @@ class AssistantRuntime:
         self._model = model
         self._model_for = model_for
         self._usage_limits = usage_limits
+        self._budget = UsageLedger(daily_token_budget, budget_tz)
         self._max_attempts = max_attempts
         self._backoff_base_s = backoff_base_s
         self._run_timeout_s = run_timeout_s
@@ -203,6 +199,7 @@ class AssistantRuntime:
         try:
             async with transaction(self._db):
                 dead = await self._inbox.fail_exhausted(self._max_attempts)
+                await self._budget.load(self._db, self._clock())
                 await self._inbox.recover()
                 for retired in await self._store.list(status="retired"):
                     await self._inbox.fail_pending(retired.address, "recipient retired")
@@ -467,7 +464,7 @@ class AssistantRuntime:
                 await self._sched().sync_spec_wakes(address, spec.schedule, self._clock())
             await self._emit_views(address, [])  # under the lock, outside the transaction
         await self._emit_lifecycle(address, "redesign", spec.version)
-        return _with_spec(record, spec, new_state)
+        return record.with_spec(spec, new_state)
 
     async def rollback(self, address: str, version: int) -> AssistantRecord:
         """Restore an old version's spec and state as a new version.
@@ -507,7 +504,7 @@ class AssistantRuntime:
                 await self._sched().sync_spec_wakes(address, spec.schedule, self._clock())
             await self._emit_views(address, [])  # under the lock, outside the transaction
         await self._emit_lifecycle(address, "rollback", new_version)
-        return _with_spec(record, spec, old_state)
+        return record.with_spec(spec, old_state)
 
     async def send(
         self,
@@ -627,10 +624,11 @@ class AssistantRuntime:
         Unlike :meth:`tick`, a slow recipient never delays the others: each
         runnable recipient with due messages gets its own worker (one run, as
         in a tick), never two at once. The loop sleeps up to
-        ``poll_interval_s`` only when no worker started or finished, waking
-        early when one finishes, so a backlog drains without delay. Cancelling
-        it cancels and awaits every worker, then the ``CancelledError``
-        propagates; cancel it before leaving the runtime's ``async with``.
+        ``poll_interval_s`` only when no worker started or finished, or the
+        finished ones completed nothing (see :func:`~orqest.assistants.workers.supervise`),
+        so a backlog drains without delay. Cancelling it cancels and awaits
+        every worker, then the ``CancelledError`` propagates; cancel it before
+        leaving the runtime's ``async with``.
 
         Raises:
             BaseException: Fatal errors, as for :meth:`tick` (a handler's
@@ -642,7 +640,7 @@ class AssistantRuntime:
     async def _due_runnable(self, now: datetime) -> list[str]:
         """Fire due wakes, then list the runnable recipients that have due messages.
 
-        A due llm recipient blocked by :func:`llm_blocker` is skipped and
+        A due llm recipient blocked (see :meth:`_llm_blocker`) is skipped and
         logged once per ``(address, reason)``.
         """
         db, inbox, store = self._conn()
@@ -653,12 +651,14 @@ class AssistantRuntime:
             records = [await store.get_decodable(a) for a in recipients]
         for r in records:
             if r is not None and r.kind == "llm" and r.status == "active" and self._factory:
-                reason = llm_blocker(r, self._contracts)
+                if (exhausted := self._budget.exhausted_event(r, now)) is not None:
+                    await self._emit("assistant.budget.exhausted", r.address, exhausted)
+                reason = self._llm_blocker(r, now)
                 # Its messages wait until it can run; say so once, not every poll.
                 if reason is not None and (r.address, reason) not in self._warned_blockers:
                     self._warned_blockers.add((r.address, reason))
                     logger.warning("assistant {a} not run: {r}", a=r.address, r=reason)
-        return [r.address for r in records if r is not None and self._runnable(r)]
+        return [r.address for r in records if r is not None and self._runnable(r, now)]
 
     def _lock_for(self, address: str) -> asyncio.Lock:
         lock = self._locks.get(address)
@@ -666,13 +666,17 @@ class AssistantRuntime:
             lock = self._locks[address] = asyncio.Lock()
         return lock
 
-    def _runnable(self, record: AssistantRecord | None) -> bool:
+    def _runnable(self, record: AssistantRecord | None, now: datetime) -> bool:
         """Whether this runtime can run ``record`` now (active and has a driver)."""
         if record is None or record.status != "active":
             return False
         if record.kind == "code":
             return record.address in self._handlers
-        return self._factory is not None and llm_blocker(record, self._contracts) is None
+        return self._factory is not None and self._llm_blocker(record, now) is None
+
+    def _llm_blocker(self, record: AssistantRecord, now: datetime) -> str | None:
+        """Why an llm record cannot run now (contracts, then today's token budget)."""
+        return llm_blocker(record, self._contracts) or self._budget.blocker(record, now)
 
     async def _claim(
         self, address: str, now: datetime, limit: int
@@ -681,7 +685,7 @@ class AssistantRuntime:
         db, inbox, store = self._conn()
         async with transaction(db):
             record = await store.get_decodable(address)
-            if not self._runnable(record):
+            if not self._runnable(record, now):
                 return None
             claimed = await inbox.claim(address, now, limit=limit)
         return (record, claimed) if claimed else None
@@ -709,7 +713,7 @@ class AssistantRuntime:
         db, inbox, store = self._conn()
         async with transaction(db):
             record = await store.get_decodable(address)
-            if record is None or record.kind != "llm" or not self._runnable(record):
+            if record is None or record.kind != "llm" or not self._runnable(record, now):
                 return None
             retrying = await inbox.has_due_retry(address, now)
             limit = 1 if retrying else _MAX_MESSAGES_PER_TICK
@@ -768,23 +772,22 @@ class AssistantRuntime:
             outputs.append(result.output)
             names.append(getattr(agent.model, "model_name", str(agent.model)))
 
-        completed = await self._execute(record, batch, run)
-        if completed:
-            await remember_run(self._memory, address, batch, outputs[0])
-            await self._emit(
-                "assistant.run.completed",
-                address,
-                usage_event_data(address, len(batch), names[0], usage),
-            )
-        if usage.requests:  # failed runs are charged too
+        try:
+            completed = await self._execute(record, batch, run)
+        finally:  # failed and cancelled runs are charged too; a CancelledError propagates
             try:
                 await self._record_usage(address, usage)
             except Exception as exc:
                 logger.warning("usage recording for {a} failed: {e!r}", a=address, e=exc)
+        if completed:
+            await remember_run(self._memory, address, batch, outputs[0])
+            data = usage_event_data(address, len(batch), names[0], usage)
+            await self._emit("assistant.run.completed", address, data)
         return completed
 
     async def _record_usage(self, address: str, usage: RunUsage) -> None:
-        """Hook for the budget ledger (best-effort; no-op until it is wired)."""
+        """Charge ``usage`` to ``address``'s budget day (runs inside its own run)."""
+        await self._budget.record(self._conn()[0], address, self._clock(), usage)
 
     async def _execute(
         self,

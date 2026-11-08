@@ -22,6 +22,10 @@ async def supervise(
     wakes, list runnable recipients) and starts a worker for every recipient
     without a live one. When the iteration neither finished nor started a
     worker it waits ``poll_interval_s``, waking early when a worker finishes.
+    When the workers it reaped completed no message between them (failed
+    runs, or a recipient ``find`` reports but ``run`` cannot claim), it
+    sleeps ``poll_interval_s`` before calling ``find`` again, so such a
+    recipient is retried once per poll instead of in a hot loop.
 
     Raises:
         BaseException: The first exception a worker raised, or one from
@@ -33,10 +37,11 @@ async def supervise(
     try:
         while True:
             finished = [a for a, t in workers.items() if t.done()]
-            for address in finished:
-                workers.pop(address).result()  # re-raises a worker's crash
+            completed = sum(workers.pop(a).result() for a in finished)  # re-raises a crash
+            if finished and not completed:
+                await asyncio.sleep(poll_interval_s)  # no progress: never re-find at once
             now = clock()
-            started = [a for a in await find(now) if a not in workers]
+            started = [a for a in dict.fromkeys(await find(now)) if a not in workers]
             for address in started:
                 workers[address] = asyncio.create_task(run(address, now))
             if finished or started:

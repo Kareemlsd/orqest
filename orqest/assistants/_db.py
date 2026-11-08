@@ -69,6 +69,12 @@ CREATE TABLE IF NOT EXISTS view_versions (
     spec_json TEXT NOT NULL,
     PRIMARY KEY(address, version, name)
 );
+CREATE TABLE IF NOT EXISTS usage (
+    address TEXT NOT NULL,
+    day TEXT NOT NULL,
+    tokens INTEGER NOT NULL,
+    PRIMARY KEY(address, day)
+);
 """
 
 

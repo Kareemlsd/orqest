@@ -37,6 +37,11 @@ class AssistantRecord(BaseModel):
     state: dict[str, Any]
     state_schema: dict[str, Any] | None = None
 
+    def with_spec(self, spec: AssistantSpec, state: dict[str, Any]) -> "AssistantRecord":
+        """This record as stored after ``spec`` and ``state`` replaced its own."""
+        fields = {"version": spec.version, "spec": spec, "state_schema": spec.state_schema}
+        return self.model_copy(update={**fields, "state": state})
+
 
 def _dump_spec(spec: AssistantSpec | None) -> str | None:
     return None if spec is None else spec.model_dump_json()

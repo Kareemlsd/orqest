@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 import pytest
 
 from orqest.assistants import AssistantRuntime
+from orqest.assistants.workers import supervise
 
 POLL = 0.1
 T0 = datetime(2026, 11, 9, 12, 0, tzinfo=UTC)
@@ -271,3 +272,82 @@ async def test_second_cancel_still_waits_for_workers(tmp_path):
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(runner, 2)
         assert task[0].done()
+
+
+@pytest.mark.asyncio
+async def test_worker_exception_propagates_and_cancels_siblings(tmp_path):
+    """A commit failure (the runtime's own Exception) is fatal: siblings are cancelled."""
+    parked = Parked()
+
+    class AfterParked:
+        async def handle(self, m, ctx):
+            await asyncio.wait_for(parked.entered.wait(), 2)  # commit while a sibling is parked
+
+    db = tmp_path / "r.db"
+    async with AssistantRuntime(db) as rt:
+        await rt.register_code("parked", parked)
+        await rt.register_code("failing", AfterParked())
+        parked_id = await rt.send("t", "parked", "ping", {})
+        failing_id = await rt.send("t", "failing", "ping", {})
+        complete = rt.inbox.complete
+
+        async def broken_complete(message_id):
+            if message_id == failing_id:
+                raise RuntimeError("disk full")
+            return await complete(message_id)
+
+        rt.inbox.complete = broken_complete  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="disk full"):
+            await asyncio.wait_for(rt.run_forever(poll_interval_s=POLL), 5)
+        assert parked.cancelled and parked.task is not None and parked.task.done()
+        assert (await rt.inbox.get(parked_id)).status == "processing"
+        assert (await rt.inbox.get(failing_id)).status == "processing"  # commit rolled back
+
+
+@pytest.mark.asyncio
+async def test_runs_that_complete_nothing_do_not_hot_loop():
+    """A recipient reported runnable whose runs complete 0 is retried once per poll."""
+    finds, runs = 0, 0
+
+    async def find(now):
+        nonlocal finds
+        finds += 1
+        return ["ghost"]
+
+    async def run(address, now):
+        nonlocal runs
+        runs += 1
+        return 0
+
+    runner = asyncio.create_task(supervise(find, run, lambda: T0, 0.05))
+    await asyncio.sleep(0.3)
+    await _stop(runner)
+    assert 1 <= runs <= 10  # ~6 expected; without the guard it runs thousands of times
+    assert finds <= 2 * runs + 2
+
+
+@pytest.mark.asyncio
+async def test_duplicate_find_results_start_one_worker():
+    live, peak, release = 0, 0, asyncio.Event()
+
+    async def find(now):
+        return ["a", "a", "b", "a"]
+
+    async def run(address, now):
+        nonlocal live, peak
+        live += 1
+        peak = max(peak, live)
+        try:
+            await release.wait()
+            return 1
+        finally:
+            live -= 1
+
+    runner = asyncio.create_task(supervise(find, run, lambda: T0, 0.01))
+    await asyncio.sleep(0.05)
+    try:
+        assert live == 2  # one worker for "a", one for "b"
+    finally:
+        release.set()
+        await _stop(runner)
+    assert peak == 2
