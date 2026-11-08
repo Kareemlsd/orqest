@@ -380,7 +380,10 @@ class WakeContext:
         self._artifacts[artifact_id] = None
 
     async def artifact_status(self, artifact_id: str) -> str | None:
-        """The status of this assistant's artifact ``artifact_id``, or ``None`` (no such one)."""
+        """The status of this assistant's artifact ``artifact_id``, or ``None`` (no such one).
+
+        ``"kept"`` stands for pinned and frozen: the owner kept the screen as they saw it.
+        """
         if self._artifact_status is None:
             return None
         return await self._artifact_status(artifact_id)
@@ -393,7 +396,8 @@ class WakeContext:
         """Problems a state change from ``before`` to the working state adds to views.
 
         Checks the stored views and those published or shown as artifacts in this wake (which
-        replace stored ones of the same name), skipping any view with no
+        replace stored ones of the same name; stored artifact views are
+        not checked, since one may have frozen since the claim), skipping any view with no
         binding into ``state`` or one of the ``changed`` top-level keys. Each
         checked view is resolved against the base context with ``"state"``
         set to ``before`` and then to the working state, as it renders; a
@@ -403,7 +407,10 @@ class WakeContext:
             ``"<view>/<node id>: <problem>"`` per new problem, by view name.
         """
         changed = set(changed)
-        views = {**self._stored_views, **self._views}
+        # Stored artifact views are left out: one may have frozen since the claim, and
+        # "fixing" a screen that is no longer live would bring it back.
+        stored = {n: v for n, v in self._stored_views.items() if not n.startswith("art-")}
+        views = {**stored, **self._views}
         for artifact_id, shown in self._artifacts.items():
             name = view_name_for(artifact_id)
             if shown is None:

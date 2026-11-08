@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import sqlite3
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from datetime import UTC, datetime
@@ -17,7 +18,7 @@ from pydantic import BaseModel
 from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.usage import RunUsage, UsageLimits
 
-from orqest.assistants._db import open_db, transaction
+from orqest.assistants._db import _lock_for, open_db, transaction
 from orqest.assistants.artifacts import (
     ARTIFACT_VIEW_PREFIX,
     MAX_PROMPT_ARTIFACTS,
@@ -85,6 +86,10 @@ _CURRENT_RUN: ContextVar[tuple[AssistantRuntime, str] | None] = ContextVar(
 
 _CRASH_LOGGED = "_orqest_crash_logged"
 """Attribute marking an exception :meth:`AssistantRuntime._logged_and_bare` has logged."""
+
+
+PURGE_WAIT_S = 0.1
+"""How long a truncating checkpoint waits for other connections."""
 
 
 def _utc_now() -> datetime:
@@ -209,6 +214,7 @@ class AssistantRuntime:
         self._scheduler: Scheduler | None = None
         self._views: ViewStore | None = None
         self._artifacts: ArtifactStore | None = None
+        self._purge_pending = False
         self._handlers: dict[str, CodeHandler] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._warned_blockers: set[tuple[str, ...]] = set()
@@ -238,6 +244,7 @@ class AssistantRuntime:
             raise
         for msg in dead:
             await self._emit_dead(msg.recipient, msg, msg.last_error or "")
+        await self._truncate_wal()  # a purge a previous run left pending
         return self
 
     async def __aexit__(self, *exc_info: object) -> None:
@@ -624,7 +631,9 @@ class AssistantRuntime:
             db, _, _ = self._conn()
             async with transaction(db):
                 meta = await self._artifact_store().get(address, artifact_id)
-            return None if meta is None else meta.status
+            if meta is None:
+                return None
+            return "kept" if meta.status == "pinned" and meta.frozen else meta.status
 
         return status
 
@@ -677,6 +686,11 @@ class AssistantRuntime:
         and the write-ahead log truncated, so the text is gone from the file. Emits
         ``ui.artifact.delete``. Waits for an in-flight run of the assistant.
 
+        The truncation waits only briefly. If another connection keeps the log in use,
+        the call still succeeds, because the row is gone, but the text stays in the log:
+        a warning names the artifact, and the truncation is retried on every poll
+        (``tick()`` / ``run_forever``) and at open until it succeeds.
+
         Raises:
             UnknownArtifact: If the assistant has no such artifact.
             RuntimeError: If called from inside this assistant's own run.
@@ -684,6 +698,7 @@ class AssistantRuntime:
         self._check_not_own_run(address, "delete an artifact of")
         db, _, _ = self._conn()
         async with self._lock_for(address):
+            previous = await self._secure_delete_setting(db)
             await db.execute("PRAGMA secure_delete=ON")
             try:
                 async with transaction(db):
@@ -691,11 +706,47 @@ class AssistantRuntime:
                     if meta is None:
                         raise UnknownArtifact(artifact_id)
                     await self._artifact_store().delete(address, artifact_id)
-                await db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             finally:
-                await db.execute("PRAGMA secure_delete=OFF")
+                await db.execute(f"PRAGMA secure_delete={previous}")
+            if not await self._truncate_wal():
+                logger.warning(
+                    "artifact {i!r} of {a!r} deleted; purge pending: its text stays in the"
+                    " write-ahead log until a truncating checkpoint can run",
+                    i=artifact_id,
+                    a=address,
+                )
             await self._emit_views(address, [])
         await self._emit_artifacts([ArtifactChange(event_type="ui.artifact.delete", meta=meta)])
+
+    @staticmethod
+    async def _secure_delete_setting(db: aiosqlite.Connection) -> int:
+        cur = await db.execute("PRAGMA secure_delete")
+        row = await cur.fetchone()
+        return int(row[0]) if row is not None else 0
+
+    async def _truncate_wal(self) -> bool:
+        """Truncate the write-ahead log; ``True`` if it emptied. Sets the pending flag.
+
+        Waits only briefly for other connections (a restored busy timeout), and never
+        runs inside another task's transaction on this connection.
+        """
+        db, _, _ = self._conn()
+        async with _lock_for(db):
+            row = None
+            try:
+                cur = await db.execute("PRAGMA busy_timeout")
+                previous = int((await cur.fetchone())[0])
+                await db.execute(f"PRAGMA busy_timeout = {int(PURGE_WAIT_S * 1000)}")
+                try:
+                    cur = await db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    row = await cur.fetchone()
+                finally:
+                    await db.execute(f"PRAGMA busy_timeout = {previous}")
+            except sqlite3.Error:
+                pass
+        done = row is not None and row[0] == 0
+        self._purge_pending = not done
+        return done
 
     async def artifact_action(
         self, address: str, artifact_id: str, action: str, value: dict[str, Any], *, sender: str
@@ -740,8 +791,10 @@ class AssistantRuntime:
     async def _expire_artifacts(self, now: datetime) -> None:
         """Freeze and expire due artifacts and emit each once; emission never raises."""
         db, _, store = self._conn()
-        async with transaction(db):
-            due = await self._artifact_store().due(now)
+        if self._purge_pending:
+            await self._truncate_wal()
+        # Read without a write transaction; the check is repeated inside the one below.
+        due = await self._artifact_store().due(now)
         if not due:
             return
         contexts: dict[str, dict[str, Any]] = {}
@@ -774,29 +827,46 @@ class AssistantRuntime:
     async def _emit_artifacts(self, changes: list[ArtifactChange]) -> None:
         """Emit ``ui.artifact.*`` events after a commit (best-effort; never raises).
 
-        Each emission is bounded by ``run_timeout_s``. A cancellation that is not
-        this task's own is a failed emission, not the end of the caller.
+        The whole batch is bounded by one ``run_timeout_s``; events not sent in time are
+        dropped and counted in a warning. A cancellation that is not this task's own
+        is a failed emission, not the end of the caller.
         """
-        for change in changes:
-            meta = change.meta
-            data = {"artifact_id": meta.artifact_id, "version": meta.version, "status": meta.status}
-            try:
-                async with asyncio.timeout(self._run_timeout_s):
-                    await self._emit(change.event_type, meta.address, data)
-            except asyncio.CancelledError as exc:
-                task = asyncio.current_task()
-                if task is None or task.cancelling():
-                    raise
-                logger.warning(
-                    "{t} for {a} not emitted: {e}", t=change.event_type, a=meta.address, e=repr(exc)
-                )
-            except Exception as exc:
-                logger.warning(
-                    "{t} for {a} not emitted: {e}",
-                    t=change.event_type,
-                    a=meta.address,
-                    e=type(exc).__name__,
-                )
+        done = 0
+        try:
+            async with asyncio.timeout(self._run_timeout_s):
+                for change in changes:
+                    meta = change.meta
+                    data = {
+                        "artifact_id": meta.artifact_id,
+                        "version": meta.version,
+                        "status": meta.status,
+                    }
+                    try:
+                        await self._emit(change.event_type, meta.address, data)
+                    except asyncio.CancelledError as exc:
+                        task = asyncio.current_task()
+                        if task is None or task.cancelling():
+                            raise
+                        logger.warning(
+                            "{t} for {a} not emitted: {e}",
+                            t=change.event_type,
+                            a=meta.address,
+                            e=repr(exc),
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "{t} for {a} not emitted: {e}",
+                            t=change.event_type,
+                            a=meta.address,
+                            e=type(exc).__name__,
+                        )
+                    done += 1
+        except TimeoutError:
+            logger.warning(
+                "{n} of {m} artifact events dropped: emission exceeded run_timeout_s",
+                n=len(changes) - done,
+                m=len(changes),
+            )
 
     async def schedule_once(self, address: str, at: datetime, reason: str) -> str:
         """Persist a one-shot wake for an assistant.

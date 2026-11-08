@@ -1050,3 +1050,196 @@ async def test_update_state_checks_artifacts_shown_in_the_same_wake(tmp_path):
         await wake(rt)
     last = script.results("update_state")[-1]
     assert "view problems: art-plan/l" in last
+
+
+# Round 2
+
+
+def _held_reader(path):
+    import sqlite3
+
+    reader = sqlite3.connect(path)
+    reader.execute("BEGIN")
+    reader.execute("SELECT count(*) FROM artifacts").fetchall()
+    return reader
+
+
+def _files_hold(tmp_path, text: str) -> bool:
+    return text.encode() in b"".join(f.read_bytes() for f in tmp_path.glob("r.db*"))
+
+
+async def test_delete_with_a_held_reader_returns_fast_warns_and_purges_later(tmp_path):
+    import time
+
+    secret = "ZEBRAQUARTZ-9921"
+    clock = Clock()
+    path = tmp_path / "r.db"
+    lines = []
+    sink = logger.add(lambda m: lines.append(str(m)), level="WARNING")
+    try:
+        async with AssistantRuntime(path, clock=clock) as rt:
+            await rt.register_code("sec", Fixed(secret))
+            await rt.send("app", "sec", "show", {})
+            await rt.tick()
+            reader = _held_reader(path)
+            t0 = time.monotonic()
+            await rt.delete_artifact("sec", "plan")
+            assert time.monotonic() - t0 < 2
+            assert await rt.list_artifacts() == []
+            assert _files_hold(tmp_path, secret)  # still in the log
+            assert any("purge pending" in ln and "'plan'" in ln for ln in lines)
+            assert rt._purge_pending
+            reader.close()
+            await rt.tick()  # the next poll retries
+            assert not rt._purge_pending
+            assert not _files_hold(tmp_path, secret)
+    finally:
+        logger.remove(sink)
+
+
+async def test_opening_retries_a_pending_purge(tmp_path, monkeypatch):
+    calls = []
+    original = AssistantRuntime._truncate_wal
+
+    async def counting(self):
+        calls.append(1)
+        return await original(self)
+
+    monkeypatch.setattr(AssistantRuntime, "_truncate_wal", counting)
+    async with AssistantRuntime(tmp_path / "r.db", clock=Clock()):
+        assert calls == [1]
+
+
+@pytest.mark.parametrize("setting", [0, 1])
+async def test_delete_restores_secure_delete_and_busy_timeout(env, setting):
+    await env.show()
+    db = env.rt._conn()[0]
+    await db.execute(f"PRAGMA secure_delete={setting}")
+    await env.rt.delete_artifact("coach", "plan")
+    assert (await (await db.execute("PRAGMA secure_delete")).fetchone())[0] == setting
+    assert (await (await db.execute("PRAGMA busy_timeout")).fetchone())[0] == 5000
+
+
+async def test_a_model_show_on_a_kept_screen_is_refused_and_ignored(tmp_path):
+    script = Script([("show_artifact", {**SHOW, "root": root("model rewrite")})])
+    async with _runtime(tmp_path, script) as rt:
+        await rt.register_code("coach", Shower())
+        await rt.send("app", "coach", "show", {"id": "plan"})
+        await rt.tick()
+        await rt.send("app", "coach", "dismiss", {"id": "plan"})
+        await rt.tick()
+        await rt.pin_artifact("coach", "plan", True)
+        # the tool refuses
+        await rt.create("helper", _spec(allowed_contracts=[]))
+        await rt.register_code("coach2", Shower())
+        assert "hello" in tree_text(await rt.render_view("coach", "art-plan"))
+        # code path: the commit ignores it
+        lines = []
+        sink = logger.add(lambda m: lines.append(str(m)), level="INFO")
+        try:
+            await rt.send("app", "coach", "show", {"id": "plan", "text": "rewrite"})
+            await rt.tick()
+        finally:
+            logger.remove(sink)
+        [meta] = await rt.list_artifacts()
+        assert (meta.status, meta.frozen, meta.version) == ("pinned", True, 1)
+        assert "hello" in tree_text(await rt.render_view("coach", "art-plan"))
+        assert any("ignored" in ln for ln in lines)
+        # a pinned live one can still be updated
+        await rt.send("app", "coach", "show", {"id": "live"})
+        await rt.tick()
+        await rt.pin_artifact("coach", "live", True)
+        await rt.send("app", "coach", "show", {"id": "live", "text": "newer"})
+        await rt.tick()
+        got = {m.artifact_id: m for m in await rt.list_artifacts()}
+        assert (got["live"].status, got["live"].version) == ("pinned", 2)
+
+
+async def test_the_tool_refuses_a_show_on_a_kept_screen(tmp_path):
+    script = Script([("show_artifact", SHOW)])
+    async with _runtime(tmp_path, script) as rt:
+        await rt.create("helper", _spec(allowed_contracts=[]))
+        await rt.send("t", "helper", "nudge", {})
+        await rt.tick()
+        script.calls = [("dismiss_artifact", {"artifact_id": "plan"})]
+        await rt.send("t", "helper", "nudge", {})
+        await rt.tick()
+        await rt.pin_artifact("helper", "plan", True)
+        script.calls = [("show_artifact", {**SHOW, "root": root("rewrite")})]
+        await rt.send("t", "helper", "nudge", {})
+        await rt.tick()
+        assert "kept that artifact" in script.returns[-1].content
+        [meta] = await rt.list_artifacts()
+        assert (meta.version, meta.frozen) == (1, True)
+        script.calls = []
+        await rt.send("t", "helper", "nudge", {})
+        await rt.tick()
+        assert "plan: Plan (kept, read-only)" in script.prompts[0]
+        assert "kept one is frozen" in script.prompts[0]
+
+
+async def test_one_bound_for_a_whole_batch_of_events(tmp_path):
+    import time
+
+    clock, bus = Clock(), EventBus()
+
+    async def slow(event):
+        await asyncio.sleep(10)
+
+    bus.subscribe("ui.artifact.expire", slow)
+    lines = []
+    sink = logger.add(lambda m: lines.append(str(m)), level="WARNING")
+    try:
+        async with AssistantRuntime(
+            tmp_path / "r.db", clock=clock, bus=bus, run_timeout_s=0.3
+        ) as rt:
+            await rt.register_code("coach", Shower())
+            for i in range(6):
+                await rt.send("app", "coach", "show", {"id": f"t{i}", "expires_in_s": 1})
+            await rt.tick()
+            clock.advance(seconds=5)
+            t0 = time.monotonic()
+            await rt.tick()
+            assert time.monotonic() - t0 < 1.5  # not 6 x 0.3 s
+            assert all(m.status == "expired" for m in await rt.list_artifacts())
+    finally:
+        logger.remove(sink)
+    assert any("6 of 6 artifact events dropped" in ln for ln in lines)
+
+
+async def test_an_idle_poll_opens_no_write_transaction(env):
+    stmts = []
+    await env.rt._db.set_trace_callback(stmts.append)
+    await env.rt._expire_artifacts(env.clock.now)
+    assert not [s for s in stmts if "BEGIN" in s]
+
+
+async def test_update_state_ignores_stored_artifact_views_that_may_have_frozen():
+    from orqest.assistants.context import WakeContext
+    from orqest.ui.view import ViewSpec
+
+    bound = ViewNode(
+        id="root",
+        component_type="layout",
+        children=[ViewNode(id="l", component_type="checklist", bindings={"items": "state.items"})],
+    )
+    good = [{"id": "a", "label": "x", "checked": False}]
+    stored = [ViewSpec(name="art-plan", root=bound), ViewSpec(name="today", root=bound)]
+    ctx = WakeContext(
+        address="coach",
+        now=T0,
+        state={"items": good},
+        state_schema=None,
+        contracts=ContractRegistry(),
+        stored_views=stored,
+    )
+    before = ctx.state
+    ctx.update_state({"items": "not a list"})
+    breaks = ctx._view_breaks(before, ["items"])
+    assert [b.split("/")[0] for b in breaks] == ["today"]
+    # shown in this wake, it is checked
+    ctx.update_state({"items": good})
+    ctx.show_artifact("plan", intent="i", title="t", a11y_label="a", root=bound)
+    before = ctx.state
+    ctx.update_state({"items": "not a list"})
+    assert "art-plan" in [b.split("/")[0] for b in ctx._view_breaks(before, ["items"])]

@@ -144,8 +144,9 @@ NO_OWNER_TURN = "ERROR: a release needs a message from the owner in this wake â€
 
 
 ARTIFACT_NOTE = (
-    "These screens are on the owner's display now. show_artifact with the same id updates"
-    " one; dismiss_artifact takes one off. A pinned one stays until the owner unpins it."
+    "Screens not marked kept are on the owner's display now. show_artifact with the same id"
+    " updates one; dismiss_artifact takes one off. A pinned one stays until the owner"
+    " unpins it. A kept one is frozen as the owner saw it: you cannot change or dismiss it."
 )
 
 
@@ -227,7 +228,7 @@ def render_wake_prompt(
     if artifacts:
         lines = "\n".join(
             f"- {a.artifact_id}: {_one_line(a.title)}"
-            + (" (pinned)" if a.status == "pinned" else "")
+            + (" (kept, read-only)" if a.frozen else " (pinned)" if a.status == "pinned" else "")
             for a in artifacts[:MAX_PROMPT_ARTIFACTS]
         )
         sections.append(f"## Your artifacts\n{lines}\n{ARTIFACT_NOTE}")
@@ -709,9 +710,13 @@ def build_runtime_tools(
         """Show (or update, same id) a generated screen on the owner's display; root is a view tree."""
         try:
             check_artifact_id(artifact_id)
-            if await ctx.artifact_status(artifact_id) is None and ctx.has_stored_view(
-                view_name_for(artifact_id)
-            ):
+            status = await ctx.artifact_status(artifact_id)
+            if status == "kept":
+                return (
+                    "ERROR: the owner kept that artifact as they saw it;"
+                    " only the owner can unpin it. Use another artifact_id"
+                )
+            if status is None and ctx.has_stored_view(view_name_for(artifact_id)):
                 return "ERROR: that id names one of your views; choose another artifact_id"
             tree = ViewNode.model_validate(root)
             fields = checked_fields(
@@ -754,7 +759,7 @@ def build_runtime_tools(
             status = await ctx.artifact_status(artifact_id)
             if status is None and artifact_id not in ctx.artifacts:
                 return "ERROR: you have no such artifact"
-            if status == "pinned":
+            if status in ("pinned", "kept"):
                 return (
                     "ERROR: that artifact is pinned; only the owner can unpin it,"
                     " so it stays on the display"

@@ -342,7 +342,7 @@ class ArtifactStore:
         """Commit a wake's buffered shows (``ArtifactShow``) and dismissals (``None``).
 
         A dismissal freezes the artifact against ``context`` and does nothing to a
-        pinned or already frozen one. A show makes it live and active again (a pinned
+        pinned or already frozen one. A show of a pinned frozen one is ignored (the owner kept what they saw). A show makes it live and active again (a pinned
         one stays pinned); its deadline is ``expires_in_s`` from ``now``, or the one it
         has if it is live and the show gives none.
 
@@ -363,6 +363,13 @@ class ArtifactStore:
                             ),
                         )
                     )
+                continue
+            if row is not None and row.status == "pinned" and row.frozen:
+                logger.info(
+                    "show of kept artifact {i!r} of {a!r} ignored: the owner pinned what they saw",
+                    i=artifact_id,
+                    a=address,
+                )
                 continue
             name = view_name_for(artifact_id)
             if row is None and await self._views.get(address, name) is not None:
