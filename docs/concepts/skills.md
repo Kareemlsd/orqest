@@ -46,6 +46,7 @@ orqest/
 └── references/
     ├── orchestration.md
     ├── memory.md
+    ├── compartments.md
     ├── autonomy.md
     ├── healing.md
     ├── metacognition.md
@@ -62,7 +63,7 @@ orqest/
 - A pitfalls section listing the mistakes that bite most often.
 - The public API surface of the root namespace.
 
-The nine files under `references/` are compressed judgment-layer
+The ten files under `references/` are compressed judgment-layer
 references for each battery. The assistant loads only the references
 relevant to the task at hand, keeping the context footprint small.
 

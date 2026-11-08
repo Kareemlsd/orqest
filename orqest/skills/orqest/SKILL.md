@@ -24,11 +24,14 @@ When in doubt: pick the smallest surface that fits.
 | Iterate until an evaluator says "good enough" | `RefinementLoop` | `references/orchestration.md` |
 | Hand an agent A to agent B *as a tool* | `as_tool()` (stateless) or `SubAgentTool` (stateful, evaluator-driven) | `references/orchestration.md` |
 | Persist facts/events/skills across sessions | `LocalMemoryStore` + `Workbench` | `references/memory.md` |
+| Keep corrections, and forget for real | `LocalMemoryStore.supersede` / `forget_all_versions` | `references/memory.md` |
+| Keep information masked behind grants, released only to the owner | `orqest.compartments.Keeper` | `references/compartments.md` |
 | Let an LLM design the agent topology at runtime | `MetaOrchestrator` + `AgentFactory` + `ToolRegistry` | `references/autonomy.md` |
 | Let an LLM **author a new tool's implementation** at runtime | `GeneratedToolSpec` + `DynamicToolFactory` + a `Sandbox` | `references/autonomy.md` |
 | Get confidence + uncertainty + capability-boundary signals out of an agent | `EnrichedOutput` + `ConfidenceProtocol` | `references/metacognition.md` |
 | Detect stalls / loops / confidence-regressions and recover | `HealingRunner` + watchdogs + `FallbackModel` | `references/healing.md` |
 | Stream typed UI components alongside the agent's text | `UIEmitter` + first-party components | `references/generative-ui.md` |
+| Show a generated screen that can be pinned, dismissed or expire | `ctx.show_artifact` + `AssistantRuntime` artifact calls | `references/generative-ui.md` |
 | Connect to MCP servers / expose Orqest as MCP | `MCPServerManager` / `create_orqest_server` | `references/mcp.md` |
 | Evolve prompts or topology with GEPA / ADAS | `orqest.optimization.OptimizationRunner` / `MetaAgentSearch` | `references/optimization.md` |
 | Safely execute LLM-authored Python | `SubprocessSandbox` / `DockerSandbox` + `GeneratedToolSpec` | `references/sandbox.md` |
@@ -230,7 +233,7 @@ from orqest.sandbox import SubprocessSandbox, InProcessSandbox, Sandbox
 
 ## Where to read more
 
-- **Compressed judgment-layer references (load only what's relevant):** `references/orchestration.md`, `memory.md`, `autonomy.md`, `healing.md`, `metacognition.md`, `mcp.md`, `optimization.md`, `generative-ui.md`, `sandbox.md`.
+- **Compressed judgment-layer references (load only what's relevant):** `references/orchestration.md`, `memory.md`, `compartments.md`, `autonomy.md`, `healing.md`, `metacognition.md`, `mcp.md`, `optimization.md`, `generative-ui.md`, `sandbox.md`.
 - **Canonical concept docs (full API + edge cases):** `docs/concepts/<name>.md` — every reference links back here for depth. Use these when the reference says "for full reference, read…".
 - `CLAUDE.md` — agent-instructions ground truth (file layout, conventions, public API)
 - `notebooks/` — 12-notebook tour: cognitive substrate → meta-orchestrator → generative UI → orchestrated workflow → reasoning → optimization → topology search → runtime topology → dynamic tools → autonomous-coder combo

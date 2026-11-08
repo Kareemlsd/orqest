@@ -50,7 +50,7 @@ async def main() -> None:
                 owner_turn_id="message-in-progress",
             )
             record = await keeper.redeem(ticket.ticket_id, confirmed_by="owner-verified-by-the-app")
-            print(record.value["code"])  # goes to the owner's screen, never to a model
+            print(record.value["code"])  # your own endpoint returns it to the owner, and only that
 
             # "Forget that": the label and the ciphertext leave the disk.
             await keeper.delete("specialist", pointer.record_id)
@@ -105,13 +105,16 @@ Anything leaving a compartment toward the owner takes two steps, so that a manip
 1. `prepare_release(requester, compartment, record_id, owner_turn_id=...)` needs a read grant, and `is_owner_turn(owner_turn_id)` must return exactly `True`. An exception from that check counts as a refusal. No value is touched. The caller must take the turn id from the message that triggered the work, not from a model.
 2. `redeem(ticket_id, confirmed_by=...)` is called by the application's own verified channel after the owner confirms there, and its result goes to the screen. Never expose it as a tool, and never pass the result to a model. A model may see a ticket id; what stops it redeeming one is that the application offers it no way to, not the keeper.
 
+!!! warning "A redeemed value goes back in one HTTP response, and nowhere else"
+    The application's own authenticated endpoint returns the value in its response to the owner. It must never go into a view, an artifact, state or a message, because all of them persist. A code handler that shows it with `ctx.show_artifact` or `ctx.publish_view` leaves it in the `views` row and, once dismissed, in `artifacts.snapshot`, where `render_view` serves it with no ticket and no passkey. Orqest has no release event, so nothing else carries a value to the screen.
+
 **The keeper does not check that a turn is fresh.** It stores `owner_turn_id` and asks your callback, so the callback must refuse anything but the turn in progress. A callback that accepts any message ever sent by the owner lets an old turn id prepare a release.
 
 A ticket works once, for `ticket_ttl_s` seconds (default 300). `redeem` refuses with `TicketInvalid` if the ticket is unknown, spent or expired, if `confirmed_by` is blank, or if the requester's grant is gone. `revoke`, a grant without read access and `delete` spend open tickets, so granting access again does not revive them. Otherwise only a release spends a ticket: a refusal for a blank confirmation or a corrupt record leaves it usable until it expires, and a crash right after the commit loses that one release, so prepare another. The database holds only a hash of each ticket id, so tickets stay single-use and time-limited across restarts, and a copy of the file holds no ticket that can be redeemed.
 
 ## Leak check
 
-`leak_check(assistant, text, match_keys=True)` returns the labels whose stored strings appear in `text`, looking only in compartments the assistant can read. It checks string values and dict keys, nested ones included; `match_keys=False` leaves the keys out. Both sides are normalized first (`NFKC`, casefold, runs of whitespace collapsed), so case, line wrapping, spacing and Unicode form do not hide a match. Strings under six characters after normalizing are skipped. A hit is audited against its record, with `allowed=False`.
+`leak_check(assistant, text, *, match_keys=True)` returns the labels whose stored strings appear in `text`, looking only in compartments the assistant can read. It checks string values and dict keys, nested ones included; `match_keys=False` leaves the keys out. Both sides are normalized first (`NFKC`, casefold, runs of whitespace collapsed), so case, line wrapping, spacing and Unicode form do not hide a match. Strings under six characters after normalizing are skipped. A hit is audited against its record, with `allowed=False`.
 
 **It compares whole stored strings, and that has two costs:**
 
@@ -167,7 +170,7 @@ async def main() -> None:
     runtimes: list[AssistantRuntime] = []
 
     async def is_owner_turn(turn_id: str) -> bool:
-        return await runtimes[0].is_owner_turn(turn_id, OWNERS)
+        return await runtimes[0].is_owner_turn(turn_id)
 
     with TemporaryDirectory() as tmp:
         async with Keeper(
@@ -209,7 +212,7 @@ These tools act on the keeper at once, unlike the runtime's other tools, whose e
 
 A wrongly typed tool argument goes back to the model through pydantic-ai's retries. If they run out the run fails, without the argument appearing in the message's `last_error` or in events.
 
-**Release.** The model never gives a turn id: the runtime uses the most recent message in the wake's batch whose sender is in `owner_senders`, and refuses when there is none, as on a scheduled wake. That refusal shows in the audit trail with the reason `no owner message`, through `Keeper.refuse_release(requester, compartment, record_id)`, which records the attempt and does nothing else. Malformed or unknown names are blanked, as in any refusal. `AssistantRuntime.is_owner_turn(message_id, owner_senders)` is true only for an existing message from one of those senders that is being processed right now, so a message already handled, or one still waiting, doesn't count. `rt.send`'s `sender` is taken on trust, so only your verified channel should send as an owner sender. `create` refuses an owner sender's address with `ValueError`, since that assistant's messages would count as the owner's. `register_code` does not, because a handler is your own code. A message being retried counts while it is claimed again, so a retry after a provider failure can still release.
+**Release.** The model never gives a turn id: the runtime uses the most recent message in the wake's batch whose sender is in `owner_senders`, and refuses when there is none, as on a scheduled wake. That refusal shows in the audit trail with the reason `no owner message`, through `Keeper.refuse_release(requester, compartment, record_id)`, which records the attempt and does nothing else. Malformed or unknown names are blanked, as in any refusal. `AssistantRuntime.is_owner_turn(message_id, owner_senders=None)` is true only for an existing message from one of those senders (by default the constructor's) that is being processed right now, so a message already handled, or one still waiting, doesn't count. `rt.send`'s `sender` is taken on trust, so only your verified channel should send as an owner sender. `create` refuses an owner sender's address with `ValueError`, since that assistant's messages would count as the owner's. `register_code` does not, because a handler is your own code. A message being retried counts while it is claimed again, so a retry after a provider failure can still release.
 
 **What is checked.** For an assistant with a read grant, these tools run `leak_check` first, and a hit means nothing changes:
 
@@ -217,22 +220,26 @@ A wrongly typed tool argument goes back to the model through pydantic-ai's retri
 - `compartment_write`, on the label, the same way, because `pointers()` shows a label without any grant;
 - `update_state`, on the patch's keys and values, against stored values only. A key set to `null` is skipped, because a removal must always work, and so is any string or key the state already holds exactly, because that says nothing new and refusing it would block every later change to it;
 - `publish_view`, against stored values only, on the view's name, version and the values typed into its nodes: ids, `data` values and the hint group. Block types, hint levels, dict keys and binding paths aren't text: a binding path names a state key, which a model can't rephrase and which was checked when it was written. There is no exception for what state holds, because a value in a view reaches the owner's screen with no fresh confirmation, which is what a [release](#release) exists to require.
-- `show_artifact`, the same way as `publish_view` for its tree (including the view name `art-<artifact_id>`), plus the title, intent, accessibility label, source refs and allowed actions. Its `search_text` is built from the title and intent, so it is covered;
+- `show_artifact`, the same way as `publish_view` for its tree (including the view name `art-<artifact_id>`), plus the title, intent, accessibility label, source refs and allowed actions. Its `search_text` is built from the title and intent, so it is covered.
 
 The check sees every decoded string and `str()` of every number and bool, in document order, joined into one text. This is not the JSON, which escapes non-ASCII, quotes and newlines, so that real values would miss. On a hit the tool returns `ERROR: this would reveal stored private information (<labels>); say what changed, not the private detail. This was not accepted: do not retry it unchanged. Leave the value out or refer to the record by its label; if the match may be an ordinary word, rephrase.` If the check can't run because a record can't be decrypted, the tool refuses too, and any other keeper failure fails the run, so nothing is kept. `remember_run` applies the send's check to the run's output and message types, and skips storing them with a warning that names the assistant only.
 
-**What the state and view rules leave.** A stored key such as `{"diabetes": true}` isn't matched in state or views, though it is in sends and labels. A value used as a dict key inside a view's `data` isn't matched. A string or key state already holds can be repeated or moved within state, and a key written before its value was stored can appear as a binding path. And a short common stored value can still refuse new text: a stored `active` refuses a new `inactive`, and a new state key equal to a stored value is refused. The model can rephrase that, unless a `state_schema` requires that exact value or key, and then it can't be newly set until the record changes.
+**What a record costs its assistant.** Every key and string value of six characters or more in a record the assistant can read refuses any send holding that word, and `remember_run` skips memory for any output or message type holding it. A record `{"account": "active"}` therefore stops every send that says "account" or "inactive". Short keys are better, and values that aren't ordinary words.
+
+**What the state and view rules leave.** A stored key such as `{"codename": true}` isn't matched in state or views, though it is in sends and labels. A value used as a dict key inside a view's `data` isn't matched. A string or key state already holds can be repeated or moved within state. A binding path isn't checked, and any word-character text can be one, not just an old key, so a stored value made of word characters can sit in a path: it reaches the `views` row, the unresolved-binding warning and `ResolvedView.problems`, but not the tree, which shows a placeholder. And a short common stored value can still refuse new text: a stored `active` refuses a new `inactive`, and a new state key equal to a stored value is refused. The model can rephrase that, unless a `state_schema` requires that exact value or key, and then it can't be newly set until the record changes.
 
 **What this guarantees is the literal stored value, as a string of six characters or more.** Numbers and shorter strings are not matched, so a stored `{"account": 4417889012}` passes in a sentence: store it as a string to have it matched. Everything in [Leak check](#leak-check) still applies: a paraphrase, a fragment of a longer value, an encoding or a translation gets through. In addition, the check does not cover:
 
-- **a write-only assistant, or one revoked after reading.** `leak_check` looks only at what an assistant can read at that moment, so the first is never checked and the second is no longer checked for what it read;
-- **anything before storage.** The guarantee starts at storage, so a send queued earlier in a run still goes out if `compartment_write` stores the same value later in that run;
+- **a write-only assistant, one revoked after reading, or a value read and then deleted mid-run.** `leak_check` looks only at what an assistant can read at that moment and what is stored then, so the first is never checked, and the other two are no longer checked for what was read;
+- **anything before storage.** The guarantee starts at storage. A single response can send a value and store it, and the send isn't caught. The same goes for a send queued earlier in a run when `compartment_write` stores that value later in it;
 - **wake reasons.** `schedule_wake` is not checked, because a reason returns only to the same assistant. The wake prompt tells the model to keep values out of them, but that is an instruction, not a guard. A reason sits in plaintext in the runtime's file, and `compartment_delete` doesn't remove a copy a model already made there;
 - **a record's value.** A value read from compartment A and written to B isn't checked, so it becomes readable by whoever holds B;
-- **state and views from before the check.** Only a patch or view being written is checked, so what state already holds stays, including a value that was stored in a compartment afterwards;
+- **state and views from before the check.** Only a patch or view being written is checked, so what state already holds stays, including a value that was stored in a compartment afterwards. A value already in state can be bound into a view, or shown by the `default_views` fallback, and is copied into a frozen artifact's snapshot, all without a passkey;
 - **code assistants.** They get no tools and no check: a handler is your own code, and it calls the keeper directly if it needs to.
 
 **Failures can carry text.** A provider's error text is stored as given in the message's `last_error` and in `assistant.message.dead`. It holds a value only if a provider echoes one back.
+
+**Messages and retirement.** The runtime's `messages` table keeps inbound text in plaintext, so what a sender typed stays there after the same value is stored or deleted here. `retire` neither revokes an assistant's grants nor spends its open tickets: do that yourself if it should lose access.
 
 **Instrumentation sees everything.** Logfire, `Agent.instrument_all` and the like capture tool arguments and results, values included, so don't enable them on a keeper's assistants.
 
@@ -256,7 +263,7 @@ Logs name records and actors. Values, labels and ticket ids stay out of logs and
 
 Some of this is yours to set up, because a tool that captures variables sees your own code's too:
 
-- Set loguru's `diagnose=False` on your sinks in production. It is on by default and prints the variables on each traceback line, and Orqest can't control your sinks. With a keeper, Orqest's own crash logs in the assistant runtime carry only frames (file, line, function) and exception type names for the whole chain, with message text only for `sqlite3.Error` and `OSError`, because a message can hold a value: pydantic's `input_value=...`, or a provider's echo. Without a keeper they carry the full text. With a keeper, an error leaving `tick()` or `run_forever()` has lost its chain and the frames that name a run's arguments, state and batch, and the log has its location, but anything your own handler holds is still yours to keep out of a log. Without a keeper, an error leaves with its frames and chain, and no extra log.
+- Set loguru's `diagnose=False` on your sinks in production. It is on by default and prints the variables on each traceback line, and Orqest can't control your sinks. With a keeper, Orqest's own crash logs in the assistant runtime carry only frames (file, line, function) and exception type names for the whole chain, with message text only for `sqlite3.Error` and `OSError`, because a message can hold a value: pydantic's `input_value=...`, or a provider's echo. Without a keeper they attach the exception as any loguru call does (`logger.opt(exception=exc)`), because there are no stored values to protect. With a keeper, an error leaving `tick()` or `run_forever()` has lost its chain and the frames that name a run's arguments, state and batch, and the log has its location, but anything your own handler holds is still yours to keep out of a log. Without a keeper, an error leaves with its frames and chain, and no extra log.
 - Turn off local-variable capture in Sentry (`include_local_variables=False`) and do not use `traceback`'s `capture_locals=True`, since either can record a `value` passed to `write` or a record you are holding.
 - Do not log a validation error's `errors()` or `json()`. The models keep input out of the error's text only; those two still contain it.
 
