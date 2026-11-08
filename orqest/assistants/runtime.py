@@ -901,8 +901,17 @@ class AssistantRuntime:
         return len(batch)
 
     async def _new_context(self, record: AssistantRecord) -> WakeContext:
-        """Build a run's context, awaiting the view-context builder first."""
+        """Build a run's context, awaiting the view-context builder first.
+
+        An llm assistant's context also gets its stored views, so
+        ``update_state`` can say when a patch breaks one.
+        """
         base_context = await self._view_svc.base_context(record)
+        stored: list[ViewSpec] = []
+        if record.kind == "llm":
+            db, _, _ = self._conn()
+            async with transaction(db):
+                stored = await self._view_store().list(record.address)
         return WakeContext(
             address=record.address,
             now=self._clock(),
@@ -912,6 +921,7 @@ class AssistantRuntime:
             clock=self._clock,
             ui_registry=self._ui_registry,
             base_context=base_context,
+            stored_views=stored,
         )
 
     async def _emit_views(self, address: str, published: list[ViewSpec]) -> None:

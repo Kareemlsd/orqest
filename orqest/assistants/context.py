@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import datetime
 from itertools import islice
 from typing import Any, Protocol
@@ -18,7 +18,13 @@ from orqest.assistants.schedule import Wake
 from orqest.assistants.views import ViewValidationError
 from orqest.sandbox._identifiers import check_identifier
 from orqest.ui.registry import ComponentRegistry, default_registry
-from orqest.ui.view import ViewSpec, unresolved_bindings, validate_view
+from orqest.ui.view import (
+    ViewSpec,
+    iter_nodes,
+    node_problems,
+    unresolved_bindings,
+    validate_view,
+)
 
 
 class StateValidationError(ValueError):
@@ -139,6 +145,8 @@ class WakeContext:
             :func:`orqest.ui.registry.default_registry`.
         base_context: Binding context views are validated against (with
             ``"state"`` replaced by the working state); defaults to empty.
+        stored_views: The assistant's views as stored before this wake, which
+            :meth:`view_breaks` checks along with views published here.
     """
 
     def __init__(
@@ -152,6 +160,7 @@ class WakeContext:
         clock: Callable[[], datetime] | None = None,
         ui_registry: ComponentRegistry | None = None,
         base_context: dict[str, Any] | None = None,
+        stored_views: list[ViewSpec] | None = None,
     ) -> None:
         self.address = address
         self.now = now
@@ -164,6 +173,7 @@ class WakeContext:
         self._ui_registry = ui_registry
         self._base_context = base_context if base_context is not None else {}
         self._views: dict[str, ViewSpec] = {}
+        self._stored_views = {v.name: v for v in stored_views or []}
 
     @property
     def outbox(self) -> list[Message]:
@@ -266,12 +276,45 @@ class WakeContext:
             raise TypeError(f"view {spec.name!r} is not JSON-serialisable: {exc}") from exc
         if self._ui_registry is None:
             self._ui_registry = default_registry()
-        context = {**self._base_context, "state": self.state}
+        context = self._context()
         problems = validate_view(spec, self._ui_registry, context)
         if problems:
             raise ViewValidationError(spec.name, problems)
         self._views[spec.name] = spec
         return unresolved_bindings(spec, self._ui_registry, context)
+
+    def view_breaks(self, before: dict[str, Any], changed: Iterable[str]) -> list[str]:
+        """Problems a state change from ``before`` to the working state adds to views.
+
+        Checks the stored views and those published in this wake (which
+        replace stored ones of the same name), skipping any view with no
+        binding into ``state`` or one of the ``changed`` top-level keys. Each
+        checked view is resolved against the base context with ``"state"``
+        set to ``before`` and then to the working state, as it renders; a
+        problem is reported only if it is new after the change.
+
+        Returns:
+            ``"<view>/<node id>: <problem>"`` per new problem, by view name.
+        """
+        changed = set(changed)
+        views = {**self._stored_views, **self._views}
+        breaks: list[str] = []
+        for name in sorted(views):
+            spec = views[name]
+            if not _binds_into(spec, changed):
+                continue
+            if self._ui_registry is None:
+                self._ui_registry = default_registry()
+            old = set(node_problems(spec, self._ui_registry, self._context(before)))
+            for node_id, problem in node_problems(spec, self._ui_registry, self._context()):
+                if (node_id, problem) not in old:
+                    problem = problem.replace(f" at node '{node_id}'", "")
+                    breaks.append(f"{name}/{node_id}: {problem}")
+        return breaks
+
+    def _context(self, state: dict[str, Any] | None = None) -> dict[str, Any]:
+        """The base context with ``"state"`` set to ``state`` (default: the working state)."""
+        return {**self._base_context, "state": self.state if state is None else state}
 
     def validate(self) -> None:
         """Check everything buffered can be persisted (handlers may mutate directly).
@@ -287,6 +330,16 @@ class WakeContext:
         self.state = check_persistable_state(self.state, self._state_schema)
         for msg in self._outbox:
             json_roundtrip(msg.payload, "payload")
+
+
+def _binds_into(spec: ViewSpec, keys: set[str]) -> bool:
+    """Whether a binding of ``spec`` reads ``state`` itself or ``state.<key>`` for a key in ``keys``."""
+    for node in iter_nodes(spec.root):
+        for path in node.bindings.values():
+            head, *rest = path.split(".", 2)
+            if head == "state" and (not rest or rest[0] in keys):
+                return True
+    return False
 
 
 class CodeHandler(Protocol):
