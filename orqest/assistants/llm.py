@@ -460,6 +460,20 @@ def _nudge(result: str, run: RunContext[Any], limit: int | None) -> str:
     return result + NEARLY_OUT.format(used=used, limit=limit)
 
 
+def _ending_on_last_request(limit: int) -> Any:
+    """A tool ``prepare`` hiding the tool on the run's last allowed model request.
+
+    Text output is off, so a model must call some tool on every request, and one with nothing
+    left to do can fill a wake with state writes until the limit fails the run and loses its
+    work. On the last request the output tool is the only tool, so the wake ends and is kept.
+    """
+
+    async def prepare(run: RunContext[Any], tool_def: Any) -> Any:
+        return None if run.usage.requests >= limit - 1 else tool_def
+
+    return prepare
+
+
 def _nudging[F: Callable[..., Any]](limit: int | None) -> Callable[[F], F]:
     """Decorate a tool taking ``run: RunContext`` first so its result is :func:`_nudge`-d.
 
@@ -560,6 +574,8 @@ def build_runtime_tools(
             Every tool result produced once ``request_limit - 2`` requests
             were made ends with :data:`NEARLY_OUT` (read from the tool's
             ``RunContext``, which is not a model-visible argument).
+            On the last allowed request no tool here is offered, so only the
+            output tool remains and the wake ends with its work kept.
         keeper: The compartments keeper, if there is one.
         grants: ``record``'s grants as this wake began; they select the
             compartment tools. The keeper still decides each call.
@@ -821,6 +837,10 @@ def build_runtime_tools(
                 keeper, record.address, grants, messages, owner_senders, leaks, request_limit
             )
         )
+    if request_limit is not None:
+        prepare = _ending_on_last_request(request_limit)
+        for tool in tools:
+            tool.prepare = prepare
     return tools
 
 
