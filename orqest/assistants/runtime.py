@@ -786,6 +786,8 @@ class AssistantRuntime:
             agent = factory.spawn(spec.agent, model=model)
             if agent.tools or agent.toolsets:  # spec §8: no capability beyond contracts
                 raise RuntimeError(f"factory gave {address!r} tools outside allowed_contracts")
+            remaining = self._budget.remaining(record, ctx.now)
+            limits, budget_limit = run_limits(self._usage_limits, remaining)
             tools = build_runtime_tools(
                 ctx,
                 record,
@@ -793,14 +795,14 @@ class AssistantRuntime:
                 batch,
                 known_addresses=known,
                 ui_registry=self._ui_registry,
+                # pydantic-ai's own default limits apply when none are given
+                request_limit=(limits or UsageLimits()).request_limit,
             )
             for tool in tools:
                 agent.add_tool(tool)
             prompt = render_wake_prompt(
                 record, batch, memories, ctx.now, known_addresses=known, contracts=self._contracts
             )
-            remaining = self._budget.remaining(record, ctx.now)
-            limits, budget_limit = run_limits(self._usage_limits, remaining)
             try:
                 result = await agent.agent.run(prompt, usage=usage, usage_limits=limits)
             except UsageLimitExceeded as exc:

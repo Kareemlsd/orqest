@@ -1,6 +1,8 @@
 """LLM runtime tools ``publish_view`` and ``describe_blocks``."""
 
 import json
+from functools import partial
+from types import SimpleNamespace
 from typing import Any, Literal
 
 import pytest
@@ -128,7 +130,8 @@ def _tools(registry, state=None):
     tools = build_runtime_tools(
         ctx, record, ContractRegistry(), [], known_addresses=frozenset(), ui_registry=registry
     )
-    return ctx, {t.name: t.function for t in tools}
+    run = SimpleNamespace(usage=SimpleNamespace(requests=1))  # the tools' RunContext
+    return ctx, {t.name: partial(t.function, run) for t in tools}
 
 
 def test_describe_blocks_survives_third_party_data_annotations():
