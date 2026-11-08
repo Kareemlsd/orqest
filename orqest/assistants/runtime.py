@@ -716,8 +716,8 @@ class AssistantRuntime:
 
     async def _claim_llm(
         self, address: str, now: datetime
-    ) -> tuple[AssistantRecord, list[Message], frozenset[str]] | None:
-        """Claim an llm recipient's batch plus a snapshot of reachable addresses.
+    ) -> tuple[AssistantRecord, list[Message], frozenset[str], list[ViewSpec]] | None:
+        """Claim an llm recipient's batch plus snapshots of reachable addresses and its views.
 
         Poison isolation: while any due message has failed before, claim only
         the oldest one, so a message that always fails the run dies alone
@@ -734,7 +734,8 @@ class AssistantRuntime:
             if not batch:
                 return None
             known = frozenset(r.address for r in await store.list() if r.status != "retired")
-        return record, batch, known
+            stored = await self._view_store().list(address)
+        return record, batch, known, stored
 
     async def _run_code(self, address: str, now: datetime) -> int:
         """Run a code assistant's due messages one at a time, FIFO."""
@@ -751,12 +752,18 @@ class AssistantRuntime:
         return completed
 
     async def _process_llm(
-        self, record: AssistantRecord, batch: list[Message], known: frozenset[str]
+        self,
+        record: AssistantRecord,
+        batch: list[Message],
+        known: frozenset[str],
+        stored: list[ViewSpec],
     ) -> int:
         """Run one model call over the whole batch and commit it as one unit.
 
         ``known`` is the claim-time snapshot of addresses that can receive
-        messages; tools reject other targets, and the commit re-checks. With
+        messages; tools reject other targets, and the commit re-checks.
+        ``stored`` is the claim-time snapshot of the assistant's views, which
+        ``update_state`` checks a patch against. With
         a daily budget, the run's ``total_tokens_limit`` is what remains of
         it today (capped by the configured ``usage_limits``); a run stopped
         by that limit is charged at once and, if the charge was stored, raises
@@ -825,7 +832,7 @@ class AssistantRuntime:
             names.append(answering_model_name(result, agent.model))
 
         try:
-            completed = await self._execute(record, batch, run)
+            completed = await self._execute(record, batch, run, stored)
         finally:  # failed and cancelled runs are charged too; a CancelledError propagates
             await charge()
         if completed:
@@ -843,6 +850,7 @@ class AssistantRuntime:
         record: AssistantRecord,
         batch: list[Message],
         run: Callable[[WakeContext], Awaitable[None]],
+        stored_views: list[ViewSpec] | None = None,
     ) -> int:
         """Run ``run`` on a fresh context, then commit or fail the whole batch.
 
@@ -862,7 +870,7 @@ class AssistantRuntime:
         try:
             try:
                 async with timeout:
-                    ctx = await self._new_context(record)
+                    ctx = await self._new_context(record, stored_views)
                     await run(ctx)
             except TimeoutError as exc:
                 if timeout.expired():
@@ -900,18 +908,11 @@ class AssistantRuntime:
         await self._emit_views(address, published)
         return len(batch)
 
-    async def _new_context(self, record: AssistantRecord) -> WakeContext:
-        """Build a run's context, awaiting the view-context builder first.
-
-        An llm assistant's context also gets its stored views, so
-        ``update_state`` can say when a patch breaks one.
-        """
+    async def _new_context(
+        self, record: AssistantRecord, stored_views: list[ViewSpec] | None
+    ) -> WakeContext:
+        """Build a run's context, awaiting the view-context builder first."""
         base_context = await self._view_svc.base_context(record)
-        stored: list[ViewSpec] = []
-        if record.kind == "llm":
-            db, _, _ = self._conn()
-            async with transaction(db):
-                stored = await self._view_store().list(record.address)
         return WakeContext(
             address=record.address,
             now=self._clock(),
@@ -921,7 +922,7 @@ class AssistantRuntime:
             clock=self._clock,
             ui_registry=self._ui_registry,
             base_context=base_context,
-            stored_views=stored,
+            stored_views=stored_views,
         )
 
     async def _emit_views(self, address: str, published: list[ViewSpec]) -> None:

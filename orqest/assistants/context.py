@@ -145,8 +145,9 @@ class WakeContext:
             :func:`orqest.ui.registry.default_registry`.
         base_context: Binding context views are validated against (with
             ``"state"`` replaced by the working state); defaults to empty.
-        stored_views: The assistant's views as stored before this wake, which
-            :meth:`view_breaks` checks along with views published here.
+        stored_views: The assistant's views as stored before this wake. Only
+            the LLM ``update_state`` tool reads them (to report views a
+            patch breaks); the runtime passes them for llm assistants.
     """
 
     def __init__(
@@ -283,7 +284,7 @@ class WakeContext:
         self._views[spec.name] = spec
         return unresolved_bindings(spec, self._ui_registry, context)
 
-    def view_breaks(self, before: dict[str, Any], changed: Iterable[str]) -> list[str]:
+    def _view_breaks(self, before: dict[str, Any], changed: Iterable[str]) -> list[str]:
         """Problems a state change from ``before`` to the working state adds to views.
 
         Checks the stored views and those published in this wake (which

@@ -1,5 +1,6 @@
 """``update_state`` warns when a patch breaks one of the assistant's views."""
 
+import inspect
 from functools import partial
 from types import SimpleNamespace
 from typing import Literal
@@ -81,7 +82,7 @@ async def test_breaking_patch_warns_and_still_applies():
 async def test_view_published_earlier_in_the_wake_is_checked():
     ctx, tools = _tools({"booked": [EVENT]})
     root = _page(_timeline()).root.model_dump()
-    assert tools["publish_view"]("page", root) == "published: page"
+    assert await tools["publish_view"]("page", root) == "published: page"
     out = await tools["update_state"]({"booked": [BAD]})
     assert out.startswith("updated: booked (view problems: page/tl: ")
 
@@ -91,7 +92,7 @@ async def test_published_view_replaces_the_stored_one():
     stored = _page(_timeline())
     ctx, tools = _tools({"booked": [EVENT]}, [stored])
     unbound = {"id": "root", "component_type": "layout", "children": []}
-    assert tools["publish_view"]("page", unbound) == "published: page"
+    assert await tools["publish_view"]("page", unbound) == "published: page"
     assert await tools["update_state"]({"booked": [BAD]}) == "updated: booked"
 
 
@@ -215,3 +216,33 @@ async def test_stored_view_from_an_earlier_wake_is_checked(tmp_path):
         assert ret.content.startswith("updated: booked (view problems: page/tl: ")
         record = await rt._conn()[2].get("swimming")
         assert record.state == {"booked": [BAD]}
+
+
+def test_publish_view_is_async_like_update_state():
+    # Sync tools run in worker threads: a publish and an update_state in one
+    # response could then interleave, so the update would miss the new view.
+    _, tools = _tools({})
+    assert inspect.iscoroutinefunction(tools["publish_view"].func)
+    assert inspect.iscoroutinefunction(tools["update_state"].func)
+
+
+@pytest.mark.asyncio
+async def test_publish_then_breaking_update_in_one_response(tmp_path):
+    schema = {"type": "object"}
+    root = _page(_timeline()).root.model_dump()
+    script = Script(
+        [
+            ("publish_view", {"name": "page", "root": root}),
+            ("update_state", {"patch": {"booked": [BAD]}}),
+        ]
+    )
+    async with _runtime(tmp_path, script) as rt:
+        await rt.create(
+            "swimming",
+            _spec(allowed_contracts=[], state_schema=schema, initial_state={"booked": [EVENT]}),
+        )
+        await rt.send("tester", "swimming", "nudge", {})
+        assert await rt.tick() == 1
+        out = {r.tool_name: r.content for r in script.returns}
+    assert out["publish_view"] == "published: page"
+    assert out["update_state"].startswith("updated: booked (view problems: page/tl: ")
