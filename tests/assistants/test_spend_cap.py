@@ -448,3 +448,23 @@ async def test_a_stored_amount_is_not_erased_after_a_failed_write(tmp_path):
         await rt._db.execute("ALTER TABLE spend_x RENAME TO spend")
         await rt.charge("p", TOKENS, "m")
         assert (await rt.spend_today()).spent == pytest.approx(0.5)
+
+
+@pytest.mark.asyncio
+async def test_a_day_that_cannot_fit_another_run_is_announced(tmp_path):
+    bus, seen, warnings = EventBus(), [], []
+    bus.subscribe("assistant.spend.exhausted", lambda e: seen.append(e.data) or None)
+    sink = logger.add(lambda m: warnings.append(str(m)), level="WARNING")
+    try:
+        # one run costs 0.7; 0.7 + 0.5 passes 1.0, so the day is used up though spent < daily
+        async with _rt(tmp_path, Clock(T0), _cap(0.7, 1.0, run_reserve=0.5), bus=bus) as rt:
+            await rt.create("swimming", _spec())
+            await rt.send("t", "swimming", "nudge", {})
+            assert await rt.tick() == 1
+            await rt.send("t", "swimming", "nudge", {})
+            assert await rt.tick() == 0
+            assert (await rt.spend_today()).spent < 1.0
+            assert [e["scope"] for e in seen] == ["all"]
+            assert any("not run" in w for w in warnings)
+    finally:
+        logger.remove(sink)

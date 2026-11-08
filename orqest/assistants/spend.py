@@ -113,9 +113,20 @@ class SpendLedger:
         reserve = 0.0 if address in self.cap.priority else self.cap.reserve
         return self.cap.daily - reserve
 
+    def _reached(self, limit: float, now: datetime) -> bool:
+        """Whether the day cannot fit another run under ``limit``, runs in flight ignored.
+
+        Without ``run_reserve``: ``spent`` reached ``limit``. With it: ``spent +
+        run_reserve`` would pass it.
+        """
+        spent = self.spent(now)
+        if self.cap.run_reserve > 0:
+            return spent + self.cap.run_reserve > limit
+        return spent >= limit
+
     def exhausted(self, address: str, now: datetime) -> bool:
-        """Whether actual spend alone has reached ``address``'s limit (runs in flight ignored)."""
-        return self.spent(now) >= self._limit(address)
+        """Whether the day is used up for ``address``, ignoring what runs in flight hold."""
+        return self._reached(self._limit(address), now)
 
     def blocker(self, address: str, now: datetime) -> str | None:
         """:data:`SPEND_EXHAUSTED` if ``address`` may not start a run now, else ``None``.
@@ -156,9 +167,9 @@ class SpendLedger:
         blocked or the scope was announced already.
         """
         spent, day = self.spent(now), self.day(now)
-        if spent >= self.cap.daily:
+        if self._reached(self.cap.daily, now):
             scope = "all"
-        elif self.cap.reserve > 0 and spent >= self.cap.daily - self.cap.reserve:
+        elif self.cap.reserve > 0 and self._reached(self.cap.daily - self.cap.reserve, now):
             scope = "background"
         else:
             return None
