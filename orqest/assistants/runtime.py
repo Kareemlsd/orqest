@@ -1042,19 +1042,23 @@ class AssistantRuntime:
         return (
             llm_blocker(record, self._contracts)
             or self._budget.blocker(record, now)
-            or self.spend_blocker(record.address, now)
+            or (self._spend.blocker(record.address, now) if self._spend is not None else None)
         )
 
     def spend_blocker(self, address: str, now: datetime | None = None) -> str | None:
-        """:data:`~orqest.assistants.spend.SPEND_EXHAUSTED` if ``address`` may not spend now.
+        """:data:`~orqest.assistants.spend.SPEND_EXHAUSTED` if the day is used up for ``address``.
 
-        ``None`` without a ``spend_cap``, or while the cap (and, outside
-        ``priority``, the reserve) leaves room. Synchronous; ``now`` defaults
-        to the runtime's clock.
+        The same rule as ``assistant.spend.exhausted``: ``spent + run_reserve``
+        passes its limit (the cap, or outside ``priority`` the cap less the
+        reserve). Amounts held for runs in flight are ignored, so an application
+        can use it to refuse a direct model call or to say the budget is used
+        without a passing run making that false; only the start of an llm run
+        counts those holds. ``None`` without a ``spend_cap``. Synchronous;
+        ``now`` defaults to the runtime's clock.
         """
         if self._spend is None:
             return None
-        return self._spend.blocker(address, now if now is not None else self._clock())
+        return SPEND_EXHAUSTED if self._spend_exhausted(address, now or self._clock()) else None
 
     def _spend_exhausted(self, address: str, now: datetime) -> bool:
         return self._spend is not None and self._spend.exhausted(address, now)

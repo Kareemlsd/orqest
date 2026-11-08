@@ -468,3 +468,16 @@ async def test_a_day_that_cannot_fit_another_run_is_announced(tmp_path):
             assert any("not run" in w for w in warnings)
     finally:
         logger.remove(sink)
+
+
+@pytest.mark.asyncio
+async def test_spend_blocker_ignores_holds_but_a_second_run_waits(tmp_path):
+    model = SlowModel(0.5)
+    async with _slow_rt(tmp_path, _cap(0.1, 1.0, run_reserve=1.0), model, n=2) as rt:
+        task = asyncio.create_task(rt.tick())
+        await asyncio.sleep(0.2)
+        assert rt._spend.reserved == 1.0  # a run holds the last of the money
+        assert rt.spend_blocker("a0") is None and rt.spend_blocker("a1") is None
+        assert await task == 1  # the second assistant waited
+        assert model.runs == 1
+        assert rt.spend_blocker("a1") == SPEND_EXHAUSTED  # spent 0.1 + 1.0 passes 1.0

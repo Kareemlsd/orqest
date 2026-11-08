@@ -79,7 +79,8 @@ class SpendLedger:
     The ``spend`` table is the record; the ledger mirrors today's amounts in
     memory so the check stays synchronous. A day is the ISO date in ``tz``.
     A run starts only while the cap allows it and is charged when it ends, so
-    the day can overshoot by up to one run.
+    without ``run_reserve`` the day can overshoot by up to one run per assistant
+    running at once; with it, by a run's actual cost above its reservation.
 
     Raises:
         ValueError: If ``tz`` is unknown.
