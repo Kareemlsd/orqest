@@ -82,3 +82,75 @@ async def test_no_usage_event_on_failed_run(tmp_path):
         await rt.send("t", "swimming", "nudge", {})
         assert await rt.tick() == 0
     assert seen == []
+
+
+@pytest.mark.asyncio
+async def test_usage_event_model_from_spec_string(tmp_path, monkeypatch):
+    script = Script()
+    monkeypatch.setattr(
+        "orqest.agents.base_agent.resolve_model",
+        lambda name, api_key="": _model(script, f"resolved-{name}"),
+    )
+    bus = EventBus()
+    seen = []
+    bus.subscribe("assistant.run.completed", lambda e: seen.append(e) or None)
+    rt = AssistantRuntime(
+        tmp_path / "r.db",
+        factory=AgentFactory(default_model="dflt"),
+        contracts=_contracts(),
+        bus=bus,
+    )
+    async with rt:
+        await rt.create("swimming", _spec())
+        await rt.send("t", "swimming", "nudge", {})
+        assert await rt.tick() == 1
+    assert seen[0].data["model"] == "resolved-openai:gpt-4.1"  # the spec model string
+    assert script.invocations == 1
+
+
+@pytest.mark.asyncio
+async def test_model_for_raising_is_retried(tmp_path):
+    def boom(record, batch):
+        raise RuntimeError("no model today")
+
+    async with _runtime(tmp_path, Script(), model_for=boom) as rt:
+        await rt.create("swimming", _spec())
+        mid = await rt.send("t", "swimming", "nudge", {})
+        assert await rt.tick() == 0
+        assert "no model today" in ((await rt.inbox.get(mid)).last_error or "")
+
+
+@pytest.mark.asyncio
+async def test_model_for_none_uses_runtime_model(tmp_path):
+    script = Script()
+    async with _runtime(tmp_path, script, model_for=lambda r, b: None) as rt:
+        await rt.create("swimming", _spec())
+        await rt.send("t", "swimming", "nudge", {})
+        assert await rt.tick() == 1
+    assert script.invocations == 1
+
+
+@pytest.mark.asyncio
+async def test_failed_run_is_charged_and_record_failure_is_swallowed(tmp_path):
+    calls = []
+
+    async def rec(address, usage):
+        calls.append((address, usage.requests))
+        raise RuntimeError("ledger down")
+
+    def forever(messages, info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart(tool_name="update_state", args={"patch": {}})])
+
+    rt = AssistantRuntime(
+        tmp_path / "r.db",
+        factory=AgentFactory(),
+        contracts=_contracts(),
+        model=FunctionModel(forever),
+        usage_limits=UsageLimits(request_limit=3),
+    )
+    rt._record_usage = rec
+    async with rt:
+        await rt.create("swimming", _spec())
+        await rt.send("t", "swimming", "nudge", {})
+        assert await rt.tick() == 0
+    assert calls == [("swimming", 3)]

@@ -743,7 +743,7 @@ class AssistantRuntime:
         """
         factory, spec, address = self._factory, record.spec, record.address
         outputs: list[BaseModel] = []
-        usages: list[tuple[str, RunUsage]] = []
+        usage, names = RunUsage(), []  # usage accumulates in place, even if the run raises
 
         async def run(ctx: WakeContext) -> None:
             if factory is None or spec is None:  # excluded by _runnable; fail, never wedge
@@ -764,17 +764,23 @@ class AssistantRuntime:
             for tool in tools:
                 agent.add_tool(tool)
             prompt = render_wake_prompt(record, batch, memories, ctx.now, known_addresses=known)
-            result = await agent.agent.run(prompt, usage_limits=self._usage_limits)
+            result = await agent.agent.run(prompt, usage=usage, usage_limits=self._usage_limits)
             outputs.append(result.output)
-            used = model or spec.agent.model
-            usages.append((getattr(used, "model_name", str(used)), result.usage()))
+            names.append(getattr(agent.model, "model_name", str(agent.model)))
 
         completed = await self._execute(record, batch, run)
         if completed:
             await remember_run(self._memory, address, batch, outputs[0])
-            data = usage_event_data(address, len(batch), *usages[0])
-            await self._emit("assistant.run.completed", address, data)
-            await self._record_usage(address, usages[0][1])
+            await self._emit(
+                "assistant.run.completed",
+                address,
+                usage_event_data(address, len(batch), names[0], usage),
+            )
+        if usage.requests:  # failed runs are charged too
+            try:
+                await self._record_usage(address, usage)
+            except Exception as exc:
+                logger.warning("usage recording for {a} failed: {e!r}", a=address, e=exc)
         return completed
 
     async def _record_usage(self, address: str, usage: RunUsage) -> None:
