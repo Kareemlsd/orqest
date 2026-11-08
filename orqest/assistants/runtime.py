@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from datetime import UTC, datetime
@@ -83,6 +84,9 @@ _CURRENT_RUN: ContextVar[tuple[AssistantRuntime, str] | None] = ContextVar(
 )
 """``(runtime, address)`` of the run executing in the current task, if any."""
 
+
+WAKE_CONTEXT_TIMEOUT_S = 5.0
+"""Seconds a ``wake_context`` call may take before the wake runs without it."""
 
 _CRASH_LOGGED = "_orqest_crash_logged"
 """Attribute marking an exception :meth:`AssistantRuntime._logged_and_bare` has logged."""
@@ -193,6 +197,8 @@ class AssistantRuntime:
         spend_cap: SpendCap | None = None,
         keeper: Keeper | None = None,
         owner_senders: frozenset[str] = frozenset(),
+        wake_context: Callable[[AssistantRecord, list[Message]], Awaitable[dict[str, Any] | None]]
+        | None = None,
     ) -> None:
         if run_timeout_s is not None and run_timeout_s <= 0:
             raise ValueError("run_timeout_s must be positive or None")
@@ -209,6 +215,7 @@ class AssistantRuntime:
         self._usage_limits = usage_limits
         self._budget = UsageLedger(daily_token_budget, budget_tz)
         self._spend = SpendLedger(spend_cap, budget_tz) if spend_cap is not None else None
+        self._wake_context = wake_context
         self._keeper = keeper
         self._owner_senders = owner_senders
         self._max_attempts = max_attempts
@@ -1169,6 +1176,27 @@ class AssistantRuntime:
             completed += await self._execute(record, [msg], partial(handler.handle, msg))
         return completed
 
+    async def _wake_context_for(
+        self, record: AssistantRecord, batch: list[Message]
+    ) -> dict[str, Any] | None:
+        """The app's context for this wake, or ``None`` (also on any failure)."""
+        if self._wake_context is None:
+            return None
+        try:
+            async with asyncio.timeout(WAKE_CONTEXT_TIMEOUT_S):
+                value = await self._wake_context(record, batch)
+            if value is None:
+                return None
+            if not isinstance(value, dict):
+                raise TypeError("wake_context must return a dict or None")
+            json.dumps(value)
+            return value
+        except Exception as exc:  # incl. TimeoutError; never let it stop the wake
+            logger.warning(
+                "wake_context for {a} failed: {e}", a=record.address, e=type(exc).__name__
+            )
+            return None
+
     async def _process_llm(
         self,
         record: AssistantRecord,
@@ -1243,6 +1271,7 @@ class AssistantRuntime:
                 shown = await self._artifact_store().list(
                     status={"active", "pinned"}, address=address, limit=MAX_PROMPT_ARTIFACTS
                 )
+            context = await self._wake_context_for(record, batch)
             prompt = render_wake_prompt(
                 record,
                 batch,
@@ -1252,6 +1281,7 @@ class AssistantRuntime:
                 contracts=self._contracts,
                 grants=grants,
                 artifacts=shown,
+                context=context,
             )
             try:
                 result = await agent.agent.run(prompt, usage=usage, usage_limits=limits)

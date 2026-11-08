@@ -166,6 +166,7 @@ def render_wake_prompt(
     contracts: ContractRegistry,
     grants: Sequence[Grant] = (),
     artifacts: Sequence[ArtifactMeta] = (),
+    context: dict[str, Any] | None = None,
 ) -> str:
     """Render the user prompt for one wake of an LLM assistant.
 
@@ -179,10 +180,12 @@ def render_wake_prompt(
         contracts: Registry deciding which senders accept only contracted types.
         grants: The assistant's compartment grants.
         artifacts: Its active or pinned artifacts, newest first; at most 20 are shown.
+        context: Data the application supplied for this wake (JSON-serializable);
+            ``None`` leaves the section out. It is not leak-checked.
 
     Returns:
         Markdown with ``## Now``, ``## Your state``, ``## New messages``,
-        ``## Relevant memories`` (if any), ``## Your compartments`` (if any grant),
+        ``## Context`` (if any), ``## Relevant memories`` (if any), ``## Your compartments`` (if any grant),
         ``## Your artifacts`` (if any) and ``## How to act``, in that order.
         Each message carries ``reply_with``: ``[]`` if its sender cannot
         receive messages; the sorted message types this assistant may send
@@ -215,6 +218,8 @@ def render_wake_prompt(
         f"## Your state\n{json.dumps(record.state, indent=2)}",
         f"## New messages\n{json.dumps(new_messages, indent=2)}",
     ]
+    if context is not None:
+        sections.append(f"## Context\n{json.dumps(context, indent=2)}")
     if memories:
         sections.append("## Relevant memories\n" + "\n".join(f"- {m.content}" for m in memories))
     if grants:
