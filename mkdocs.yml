@@ -121,6 +121,7 @@ nav:
       - MCP: concepts/mcp.md
   - Memory & Cognition:
       - Memory: concepts/memory.md
+      - Compartments: concepts/compartments.md
       - Metacognition: concepts/metacognition.md
       - Reasoning: concepts/reasoning.md
       - Optimization: concepts/optimization.md
@@ -140,6 +141,7 @@ nav:
       - Orchestration: api/orchestration.md
       - Hooks: api/hooks.md
       - Memory: api/memory.md
+      - Compartments: api/compartments.md
       - Autonomy: api/autonomy.md
       - Assistants: api/assistants.md
       - MCP: api/mcp.md
