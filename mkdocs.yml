@@ -135,6 +135,7 @@ nav:
       - Self-Healing: concepts/healing.md
       - Sandbox: concepts/sandbox.md
       - Generative UI: concepts/generative_ui.md
+      - Realtime Voice: concepts/realtime.md
   - API Reference:
       - Configuration: api/config.md
       - Agents: api/agents.md
@@ -151,6 +152,7 @@ nav:
       - Healing: api/healing.md
       - Sandbox: api/sandbox.md
       - Generative UI: api/ui.md
+      - Realtime: api/realtime.md
       - Workbench: api/workbench.md
       - Compound Tools: api/compound.md
       - Execution Plan: api/plan.md
