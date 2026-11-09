@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from datetime import UTC, datetime
@@ -52,6 +53,7 @@ from orqest.assistants.messages import Message
 from orqest.assistants.schedule import Wake
 from orqest.assistants.scheduler import Scheduler
 from orqest.assistants.spec import AssistantSpec
+from orqest.assistants.spend import SPEND_EXHAUSTED, SpendCap, SpendLedger, SpendSummary
 from orqest.assistants.store import AssistantRecord, AssistantStatus, AssistantStore
 from orqest.assistants.views import ARTIFACT_VIEW_PREFIX, ViewStore
 from orqest.assistants.workers import log_crash, supervise
@@ -82,6 +84,9 @@ _CURRENT_RUN: ContextVar[tuple[AssistantRuntime, str] | None] = ContextVar(
 )
 """``(runtime, address)`` of the run executing in the current task, if any."""
 
+
+WAKE_CONTEXT_TIMEOUT_S = 5.0
+"""Seconds a ``wake_context`` call may take before the wake runs without it."""
 
 _CRASH_LOGGED = "_orqest_crash_logged"
 """Attribute marking an exception :meth:`AssistantRuntime._logged_and_bare` has logged."""
@@ -151,7 +156,10 @@ class AssistantRuntime:
             view of the same name wins). Code assistants get no fallbacks.
         daily_token_budget: Daily tokens for llm assistants whose spec sets
             none; ``None`` is no limit. See :class:`~orqest.assistants.budget.UsageLedger`.
-        budget_tz: IANA zone whose midnight starts a new budget day.
+        budget_tz: IANA zone whose midnight starts a new budget day (also the
+            spend cap's day).
+        spend_cap: A daily cap on what all assistants spend together (see
+            :class:`~orqest.assistants.spend.SpendCap`); ``None`` is no cap.
         keeper: An open compartments keeper (the application opens and closes it).
             Each wake of an llm assistant reads its grants, which decide its
             compartment tools and whether its sends and memories get a leak check.
@@ -186,8 +194,11 @@ class AssistantRuntime:
         usage_limits: UsageLimits | None = UsageLimits(request_limit=20, tool_calls_limit=40),
         daily_token_budget: int | None = None,
         budget_tz: str = "UTC",
+        spend_cap: SpendCap | None = None,
         keeper: Keeper | None = None,
         owner_senders: frozenset[str] = frozenset(),
+        wake_context: Callable[[AssistantRecord, list[Message]], Awaitable[dict[str, Any] | None]]
+        | None = None,
     ) -> None:
         if run_timeout_s is not None and run_timeout_s <= 0:
             raise ValueError("run_timeout_s must be positive or None")
@@ -203,6 +214,8 @@ class AssistantRuntime:
         self._model_for = model_for
         self._usage_limits = usage_limits
         self._budget = UsageLedger(daily_token_budget, budget_tz)
+        self._spend = SpendLedger(spend_cap, budget_tz) if spend_cap is not None else None
+        self._wake_context = wake_context
         self._keeper = keeper
         self._owner_senders = owner_senders
         self._max_attempts = max_attempts
@@ -243,6 +256,8 @@ class AssistantRuntime:
             async with transaction(self._db):
                 dead = await self._inbox.fail_exhausted(self._max_attempts)
                 await self._budget.load(self._db, self._clock())
+                if self._spend is not None:
+                    await self._spend.load(self._db, self._clock())
                 await self._inbox.recover()
                 for retired in await self._store.list(status="retired"):
                     await self._inbox.fail_pending(retired.address, "recipient retired")
@@ -993,8 +1008,16 @@ class AssistantRuntime:
                 if (exhausted := self._budget.exhausted_event(r, now)) is not None:
                     await self._emit("assistant.budget.exhausted", r.address, exhausted)
                 reason = self._llm_blocker(r, now)
+                # Actual spend only: waiting for a run in flight is not exhaustion.
+                if reason == SPEND_EXHAUSTED and not self._spend_exhausted(r.address, now):
+                    continue
+                if reason == SPEND_EXHAUSTED and self._spend is not None:
+                    if (spent := self._spend.exhausted_event(now)) is not None:
+                        await self._emit("assistant.spend.exhausted", r.address, spent)
                 # Its messages wait until it can run; say so once, not every poll.
                 key = self._budget.warn_key(r.address, reason, now)
+                if reason == SPEND_EXHAUSTED:
+                    key = key + (self._budget.day(now),)
                 if reason is not None and key not in self._warned_blockers:
                     self._warned_blockers.add(key)
                     logger.warning("assistant {a} not run: {r}", a=r.address, r=reason)
@@ -1015,8 +1038,65 @@ class AssistantRuntime:
         return self._factory is not None and self._llm_blocker(record, now) is None
 
     def _llm_blocker(self, record: AssistantRecord, now: datetime) -> str | None:
-        """Why an llm record cannot run now (contracts, then today's token budget)."""
-        return llm_blocker(record, self._contracts) or self._budget.blocker(record, now)
+        """Why an llm record cannot run now (contracts, token budget, then spend cap)."""
+        return (
+            llm_blocker(record, self._contracts)
+            or self._budget.blocker(record, now)
+            or (self._spend.blocker(record.address, now) if self._spend is not None else None)
+        )
+
+    def spend_blocker(self, address: str, now: datetime | None = None) -> str | None:
+        """:data:`~orqest.assistants.spend.SPEND_EXHAUSTED` if the day is used up for ``address``.
+
+        The same rule as ``assistant.spend.exhausted``: ``spent + run_reserve``
+        passes its limit (the cap, or outside ``priority`` the cap less the
+        reserve). Amounts held for runs in flight are ignored, so an application
+        can use it to refuse a direct model call or to say the budget is used
+        without a passing run making that false; only the start of an llm run
+        counts those holds. ``None`` without a ``spend_cap``. Synchronous;
+        ``now`` defaults to the runtime's clock.
+        """
+        if self._spend is None:
+            return None
+        return SPEND_EXHAUSTED if self._spend_exhausted(address, now or self._clock()) else None
+
+    def _spend_exhausted(self, address: str, now: datetime) -> bool:
+        return self._spend is not None and self._spend.exhausted(address, now)
+
+    async def charge(self, address: str, usage: RunUsage, model_name: str | None) -> float:
+        """Charge a model call made outside an llm wake to ``address``.
+
+        Adds the tokens to its daily token budget and the priced amount to the
+        spend. Safe to call from inside a code handler (it runs outside the
+        wake's transaction).
+
+        Returns:
+            The amount charged (``0.0`` without a ``spend_cap``).
+
+        Raises:
+            Exception: A failed write propagates, but the amount still counts in
+                this process (the in-memory mirrors were updated first; a restart
+                loses it). A code handler that lets it propagate is retried, and
+                so charges again.
+        """
+        db, now = self._conn()[0], self._clock()
+        amount, error = 0.0, None
+        if self._spend is not None:
+            try:
+                amount = await self._spend.record(db, address, now, usage, model_name)
+            except Exception as exc:
+                error = exc
+        try:
+            await self._budget.record(db, address, now, usage)
+        except Exception as exc:
+            error = error or exc
+        if error is not None:
+            raise error
+        return amount
+
+    async def spend_today(self) -> SpendSummary | None:
+        """Today's spend by address, or ``None`` without a ``spend_cap``."""
+        return None if self._spend is None else self._spend.summary(self._clock())
 
     async def _claim(
         self, address: str, now: datetime, limit: int
@@ -1057,7 +1137,7 @@ class AssistantRuntime:
 
     async def _claim_llm(
         self, address: str, now: datetime
-    ) -> tuple[AssistantRecord, list[Message], frozenset[str], list[ViewSpec]] | None:
+    ) -> tuple[AssistantRecord, list[Message], frozenset[str], list[ViewSpec], float] | None:
         """Claim an llm recipient's batch plus snapshots of reachable addresses and its views.
 
         Poison isolation: while any due message has failed before, claim only
@@ -1065,18 +1145,26 @@ class AssistantRuntime:
         instead of burning its siblings' retries.
         """
         db, inbox, store = self._conn()
-        async with transaction(db):
-            record = await store.get_decodable(address)
-            if record is None or record.kind != "llm" or not self._runnable(record, now):
-                return None
-            retrying = await inbox.has_due_retry(address, now)
-            limit = 1 if retrying else _MAX_MESSAGES_PER_TICK
-            batch = await inbox.claim(address, now, limit=limit)
-            if not batch:
-                return None
-            known = frozenset(r.address for r in await store.list() if r.status != "retired")
-            stored = await self._view_store().list(address)
-        return record, batch, known, stored
+        held, claimed = 0.0, False
+        try:
+            async with transaction(db):
+                record = await store.get_decodable(address)
+                if record is None or record.kind != "llm" or not self._runnable(record, now):
+                    return None
+                if self._spend is not None:  # no await between the check and the hold
+                    held = self._spend.reserve()
+                retrying = await inbox.has_due_retry(address, now)
+                limit = 1 if retrying else _MAX_MESSAGES_PER_TICK
+                batch = await inbox.claim(address, now, limit=limit)
+                if not batch:
+                    return None
+                known = frozenset(r.address for r in await store.list() if r.status != "retired")
+                stored = await self._view_store().list(address)
+            claimed = True
+        finally:
+            if not claimed and self._spend is not None:
+                self._spend.release(held)  # nothing to run: give the hold back
+        return record, batch, known, stored, held
 
     async def _run_code(self, address: str, now: datetime) -> int:
         """Run a code assistant's due messages one at a time, FIFO."""
@@ -1092,12 +1180,34 @@ class AssistantRuntime:
             completed += await self._execute(record, [msg], partial(handler.handle, msg))
         return completed
 
+    async def _wake_context_for(
+        self, record: AssistantRecord, batch: list[Message]
+    ) -> dict[str, Any] | None:
+        """The app's context for this wake, or ``None`` (also on any failure)."""
+        if self._wake_context is None:
+            return None
+        try:
+            async with asyncio.timeout(WAKE_CONTEXT_TIMEOUT_S):
+                value = await self._wake_context(record, batch)
+            if value is None:
+                return None
+            if not isinstance(value, dict):
+                raise TypeError("wake_context must return a dict or None")
+            json.dumps(value)
+            return value
+        except Exception as exc:  # incl. TimeoutError; never let it stop the wake
+            logger.warning(
+                "wake_context for {a} failed: {e}", a=record.address, e=type(exc).__name__
+            )
+            return None
+
     async def _process_llm(
         self,
         record: AssistantRecord,
         batch: list[Message],
         known: frozenset[str],
         stored: list[ViewSpec],
+        held: float = 0.0,
     ) -> int:
         """Run one model call over the whole batch and commit it as one unit.
 
@@ -1116,12 +1226,16 @@ class AssistantRuntime:
         outputs: list[BaseModel] = []
         usage, names = RunUsage(), []  # usage accumulates in place, even if the run raises
         charged: list[bool] = []  # [stored?] once the run's usage was charged
+        fallback_name = [spec.agent.model if spec is not None else None]  # until the agent exists
         grants: list[Grant] = []  # compartment grants as the run began
 
         async def charge() -> bool:
             """Charge the run's usage once; whether it was stored."""
             if not charged:
                 try:
+                    await self._record_spend(
+                        address, usage, names[0] if names else fallback_name[0]
+                    )
                     await self._record_usage(address, usage)
                     charged.append(True)
                 except Exception as exc:
@@ -1137,6 +1251,7 @@ class AssistantRuntime:
             memories = await recall_memories(self._memory, address, batch)
             model = (self._model_for(record, batch) if self._model_for else None) or self._model
             agent = factory.spawn(spec.agent, model=model)
+            fallback_name[0] = getattr(agent.model, "model_name", None) or fallback_name[0]
             if agent.tools or agent.toolsets:  # spec §8: no capability beyond contracts
                 raise RuntimeError(f"factory gave {address!r} tools outside allowed_contracts")
             remaining = self._budget.remaining(record, ctx.now)
@@ -1156,10 +1271,14 @@ class AssistantRuntime:
             )
             for tool in tools:
                 agent.add_tool(tool)
+            # A model may batch its calls with its output in one response. pydantic-ai's default
+            # ("early") would answer those calls "not executed", and the work would be lost.
+            agent.agent.end_strategy = "exhaustive"
             async with transaction(self._conn()[0]):
                 shown = await self._artifact_store().list(
                     status={"active", "pinned"}, address=address, limit=MAX_PROMPT_ARTIFACTS
                 )
+            context = await self._wake_context_for(record, batch)
             prompt = render_wake_prompt(
                 record,
                 batch,
@@ -1169,6 +1288,7 @@ class AssistantRuntime:
                 contracts=self._contracts,
                 grants=grants,
                 artifacts=shown,
+                context=context,
             )
             try:
                 result = await agent.agent.run(prompt, usage=usage, usage_limits=limits)
@@ -1192,7 +1312,11 @@ class AssistantRuntime:
         try:
             completed = await self._execute(record, batch, run, stored)
         finally:  # failed and cancelled runs are charged too; a CancelledError propagates
-            await charge()
+            try:
+                await charge()
+            finally:
+                if self._spend is not None:
+                    self._spend.release(held)  # exactly once, after the charge
         if completed:
             leak_keeper = self._keeper if has_read_grant(grants) else None
             await remember_run(self._memory, address, batch, outputs[0], leak_keeper=leak_keeper)
@@ -1203,6 +1327,19 @@ class AssistantRuntime:
     async def _record_usage(self, address: str, usage: RunUsage) -> None:
         """Charge ``usage`` to ``address``'s budget day (runs inside its own run)."""
         await self._budget.record(self._conn()[0], address, self._clock(), usage)
+
+    async def _record_spend(self, address: str, usage: RunUsage, model_name: str | None) -> None:
+        """Charge ``usage`` to the spend cap's day; a failed write is logged, not raised.
+
+        The in-memory mirror still holds the cap, and the run's attempt is
+        decided by the token budget's charge alone.
+        """
+        if self._spend is None:
+            return
+        try:
+            await self._spend.record(self._conn()[0], address, self._clock(), usage, model_name)
+        except Exception as exc:
+            logger.warning("spend recording for {a} failed: {e!r}", a=address, e=exc)
 
     async def _execute(
         self,

@@ -203,3 +203,107 @@ def test_how_to_act_asks_to_finish_in_a_few_requests():
         "Each wake has a limited number of model requests; aim to finish in two or three."
         in HOW_TO_ACT
     )
+
+
+@pytest.mark.asyncio
+async def test_calls_batched_with_the_output_still_run(tmp_path):
+    """A response may hold a wake's calls and its output: nothing of it may be lost silently."""
+    batched = [
+        ("update_state", {"patch": {"sessions_done": 1}}),
+        ("planner__time_request", SEND),
+        ("final_result", {"summary": "done"}),
+    ]
+    steps = Steps([batched])
+    async with _runtime(tmp_path, steps, UsageLimits(request_limit=4)) as rt:
+        await _with_planner(rt)
+        await rt.create("swim", _spec())
+        await rt.send("ui", "swim", "ping", {})
+        await rt.tick()
+        record = await rt.get("swim")
+        assert record.state["sessions_done"] == 1
+        sent = await rt.inbox.list(recipient="planner")
+        assert [(m.sender, m.type) for m in sent] == [("swim", "time_request")]
+        message = (await rt.inbox.list(recipient="swim"))[0]
+        assert message.status == "done"
+    assert set(steps.returns) == {1}  # one model request: the batch ended the wake
+
+
+class Filler:
+    """A model that keeps writing its state while it has any tool besides the output."""
+
+    def __init__(self) -> None:
+        self.tools_seen: list[list[str]] = []
+
+    def respond(self, messages, info: AgentInfo) -> ModelResponse:
+        names = [t.name for t in info.function_tools]
+        self.tools_seen.append(names)
+        if "update_state" in names:
+            patch = {"sessions_done": len(self.tools_seen)}
+            return ModelResponse(parts=[ToolCallPart("update_state", {"patch": patch})])
+        return ModelResponse(
+            parts=[ToolCallPart(info.output_tools[0].name, {"summary": "had to end"})]
+        )
+
+
+@pytest.mark.asyncio
+async def test_the_last_allowed_request_can_only_end_the_wake(tmp_path):
+    """A model that must call some tool can fill a wake with state writes; its work is kept."""
+    filler = Filler()
+    rt = AssistantRuntime(
+        tmp_path / "r.db",
+        factory=AgentFactory(),
+        contracts=_contracts(),
+        model=FunctionModel(filler.respond),
+        usage_limits=UsageLimits(request_limit=4),
+        run_timeout_s=30,
+    )
+    async with rt:
+        await _with_planner(rt)
+        await rt.create("swimming", _spec())
+        message_id = await rt.send("t", "swimming", "nudge", {})
+        assert await rt.tick() == 1
+        message = await rt.inbox.get(message_id)
+        assert message.status == "done" and message.attempts == 1
+        assert (await rt.get("swimming")).state["sessions_done"] == 3
+    assert len(filler.tools_seen) == 4
+    assert all("update_state" in names for names in filler.tools_seen[:3])
+    assert filler.tools_seen[3] == []
+
+
+@pytest.mark.asyncio
+async def test_with_no_request_limit_every_tool_stays(tmp_path):
+    steps = Steps([[("update_state", {"patch": {"sessions_done": 1}})]])
+    async with _runtime(tmp_path, steps, UsageLimits(request_limit=None)) as rt:
+        await _with_planner(rt)
+        await rt.create("swimming", _spec())
+        await rt.send("t", "swimming", "nudge", {})
+        assert await rt.tick() == 1
+        assert (await rt.get("swimming")).state["sessions_done"] == 1
+
+
+@pytest.mark.asyncio
+async def test_an_invalid_output_on_the_last_request_cannot_be_repaired(tmp_path):
+    """No request is left for a retry, so the run fails and its work rolls back."""
+
+    def respond(messages, info: AgentInfo) -> ModelResponse:
+        if info.function_tools:
+            patch = {"sessions_done": 1}
+            return ModelResponse(parts=[ToolCallPart("update_state", {"patch": patch})])
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {"wrong": 1})])
+
+    rt = AssistantRuntime(
+        tmp_path / "r.db",
+        factory=AgentFactory(),
+        contracts=_contracts(),
+        model=FunctionModel(respond),
+        usage_limits=UsageLimits(request_limit=4),
+        run_timeout_s=30,
+    )
+    async with rt:
+        await _with_planner(rt)
+        await rt.create("swimming", _spec())
+        message_id = await rt.send("t", "swimming", "nudge", {})
+        await rt.tick()
+        message = await rt.inbox.get(message_id)
+        assert message.status != "done" and "UsageLimitExceeded" in (message.last_error or "")
+        assert (await rt.get("swimming")).state["sessions_done"] == 0  # the write rolled back

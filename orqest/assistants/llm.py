@@ -166,6 +166,7 @@ def render_wake_prompt(
     contracts: ContractRegistry,
     grants: Sequence[Grant] = (),
     artifacts: Sequence[ArtifactMeta] = (),
+    context: dict[str, Any] | None = None,
 ) -> str:
     """Render the user prompt for one wake of an LLM assistant.
 
@@ -179,10 +180,12 @@ def render_wake_prompt(
         contracts: Registry deciding which senders accept only contracted types.
         grants: The assistant's compartment grants.
         artifacts: Its active or pinned artifacts, newest first; at most 20 are shown.
+        context: Data the application supplied for this wake (JSON-serializable);
+            ``None`` leaves the section out. It is not leak-checked.
 
     Returns:
         Markdown with ``## Now``, ``## Your state``, ``## New messages``,
-        ``## Relevant memories`` (if any), ``## Your compartments`` (if any grant),
+        ``## Context`` (if any), ``## Relevant memories`` (if any), ``## Your compartments`` (if any grant),
         ``## Your artifacts`` (if any) and ``## How to act``, in that order.
         Each message carries ``reply_with``: ``[]`` if its sender cannot
         receive messages; the sorted message types this assistant may send
@@ -215,6 +218,8 @@ def render_wake_prompt(
         f"## Your state\n{json.dumps(record.state, indent=2)}",
         f"## New messages\n{json.dumps(new_messages, indent=2)}",
     ]
+    if context is not None:
+        sections.append(f"## Context\n{json.dumps(context, indent=2)}")
     if memories:
         sections.append("## Relevant memories\n" + "\n".join(f"- {m.content}" for m in memories))
     if grants:
@@ -455,6 +460,20 @@ def _nudge(result: str, run: RunContext[Any], limit: int | None) -> str:
     return result + NEARLY_OUT.format(used=used, limit=limit)
 
 
+def _ending_on_last_request(limit: int) -> Any:
+    """A tool ``prepare`` hiding the tool on the run's last allowed model request.
+
+    Text output is off, so a model must call some tool on every request, and one with nothing
+    left to do can fill a wake with state writes until the limit fails the run and loses its
+    work. On the last request the output tool is the only tool, so the wake ends and is kept.
+    """
+
+    async def prepare(run: RunContext[Any], tool_def: Any) -> Any:
+        return None if run.usage.requests >= limit - 1 else tool_def
+
+    return prepare
+
+
 def _nudging[F: Callable[..., Any]](limit: int | None) -> Callable[[F], F]:
     """Decorate a tool taking ``run: RunContext`` first so its result is :func:`_nudge`-d.
 
@@ -555,6 +574,8 @@ def build_runtime_tools(
             Every tool result produced once ``request_limit - 2`` requests
             were made ends with :data:`NEARLY_OUT` (read from the tool's
             ``RunContext``, which is not a model-visible argument).
+            On the last allowed request no tool here is offered, so only the
+            output tool remains and the wake ends with its work kept.
         keeper: The compartments keeper, if there is one.
         grants: ``record``'s grants as this wake began; they select the
             compartment tools. The keeper still decides each call.
@@ -816,6 +837,10 @@ def build_runtime_tools(
                 keeper, record.address, grants, messages, owner_senders, leaks, request_limit
             )
         )
+    if request_limit is not None:
+        prepare = _ending_on_last_request(request_limit)
+        for tool in tools:
+            tool.prepare = prepare
     return tools
 
 

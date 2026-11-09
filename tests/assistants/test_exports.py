@@ -25,6 +25,9 @@ EXPECTED = [
     "merge_patch",
     "ArtifactMeta",
     "UnknownArtifact",
+    "SpendCap",
+    "SpendSummary",
+    "SPEND_EXHAUSTED",
 ]
 
 
