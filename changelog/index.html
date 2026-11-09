@@ -2493,6 +2493,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#fixed" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Fixed
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -2655,7 +2666,7 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#fixed" class="md-nav__link">
+  <a href="#fixed_1" class="md-nav__link">
     <span class="md-ellipsis">
       
         Fixed
@@ -2888,6 +2899,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#fixed" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Fixed
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -3050,7 +3072,7 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#fixed" class="md-nav__link">
+  <a href="#fixed_1" class="md-nav__link">
     <span class="md-ellipsis">
       
         Fixed
@@ -3214,6 +3236,8 @@ follows <a href="https://semver.org/spec/v2.0.0.html">Semantic Versioning</a>.</
 <h2 id="unreleased">[Unreleased]<a class="headerlink" href="#unreleased" title="Permanent link">&para;</a></h2>
 <h3 id="added">Added<a class="headerlink" href="#added" title="Permanent link">&para;</a></h3>
 <ul>
+<li><strong>Context supplied fresh to a wake's prompt.</strong> <code>AssistantRuntime(wake_context=)</code> is an async callback <code>(record, batch) -&gt; dict | None</code>, called once per llm wake before the prompt is built; a dict is rendered as a <code>## Context</code> section after <code>## New messages</code> (<code>render_wake_prompt(context=)</code>). Not stored in any message and not leak-checked. <code>None</code>, an exception, a non-serializable result or a 5 s timeout leaves the section out (warning logs the exception type only) and the wake still runs. Without the callback the prompt is byte-identical. See <code>docs/concepts/assistants.md</code>.</li>
+<li><strong>Daily spend cap across assistants.</strong> <code>AssistantRuntime(spend_cap=SpendCap(daily, price, priority=, reserve=))</code> holds every llm assistant's messages (pending, no attempt counted, like a token-budget hold) once <code>spent &gt;= daily</code>, or, outside <code>priority</code>, once <code>spent &gt;= daily - reserve</code>; they run on the next budget day. Code assistants always run. Runs are charged with the answering model's name (a model or spec name for failed and cancelled runs) through <code>price(model_name, usage)</code>; a raising <code>price</code> is logged at ERROR and charges the rest of the day. Without <code>SpendCap(run_reserve=)</code> every run that starts while money remains can overshoot (up to one run per assistant running at once); with it, the runtime holds <code>run_reserve</code> per run in flight (memory only) and blocks an address when one more run would not fit, so a run overshoots only by its actual cost above the reservation. A failed write raises from <code>charge()</code> but still counts in this process. New: <code>SpendCap</code>, <code>SpendSummary</code>, <code>SPEND_EXHAUSTED</code>, <code>runtime.spend_blocker(address)</code>, <code>await runtime.charge(address, usage, model_name)</code> (for model calls outside an llm wake; adds tokens and spend; safe from a code handler), <code>await runtime.spend_today()</code>, event <code>assistant.spend.exhausted</code> <code>{day, spent, daily, scope}</code> (<code>"background"</code> or <code>"all"</code>, once per scope per day in a process), and an additive <code>spend</code> table. With no cap nothing changes. See <code>docs/concepts/assistants.md</code>.</li>
 <li><strong>Artifact lifecycle over views.</strong> An artifact is a view named <code>art-&lt;artifact_id&gt;</code> plus a row in the new <code>artifacts</code> table, keyed <code>(address, artifact_id)</code> and written in the same transaction as the wake that showed it. LLM assistants get <code>show_artifact(artifact_id, intent, title, a11y_label, root, allowed_actions, expires_in_s, source_refs)</code> (create, or update with version +1) and <code>dismiss_artifact</code>, and a <code>## Your artifacts</code> prompt section; code handlers call <code>ctx.show_artifact</code> / <code>ctx.dismiss_artifact</code>. <code>AssistantRuntime</code> gains <code>list_artifacts(status=)</code>, <code>search_artifacts()</code> (every word in title and intent, NFKC and case folded), <code>pin_artifact(address, id, pinned)</code>, <code>artifact_action(address, id, action, value, *, sender)</code> (sends the owning assistant a <code>ui.action</code> message; refuses an action not in <code>allowed_actions</code> and any action on a frozen artifact) and <code>delete_artifact(address, id)</code> (removes the row, snapshot and view for real: <code>open_db</code> now turns <code>secure_delete</code> on, and the write-ahead log is truncated). Dismissing, expiring or retiring freezes an artifact: its tree is resolved once and kept as a snapshot, its view is removed, and <code>render_view</code> serves the snapshot. In the <code>art-</code> namespace <code>render_view</code> raises <code>UnknownArtifact</code> rather than falling back to raw state, and a freeze with no usable view keeps an empty layout. <code>show_artifact</code> and <code>dismiss_artifact</code> are sequential tools, so a response runs them in order. A pin keeps an artifact from expiring and a model cannot dismiss it; the owner can pin any status. Rollback leaves <code>art-*</code> views alone and <code>publish_view</code> refuses the prefix. Events <code>ui.artifact.show</code> / <code>update</code> / <code>dismiss</code> / <code>expire</code> / <code>pin</code> / <code>delete</code>, each <code>{artifact_id, version, status}</code> (address in <code>agent_name</code>), are emitted after the commit, bounded by <code>run_timeout_s</code>; expiry runs in <code>tick()</code> and <code>run_forever</code> on the injected clock and emits once per artifact, also across restarts. <code>show_artifact</code> runs the leak check for an assistant with a read grant: the tree as in <code>publish_view</code>, plus title, intent, a11y label, source refs and allowed actions. See <code>docs/concepts/generative_ui.md</code>.</li>
 <li><strong><code>pathway</code> and <code>lesson_step</code> UI blocks.</strong> <code>PathwayComponent</code> (title, summary, <code>progress</code> 0–1, steps with <code>todo</code> / <code>current</code> / <code>done</code>, optional action) and <code>LessonStepComponent</code> (kicker, title, progress, objective, at most three cues, sub-steps, safety note, optional <code>https://</code> <code>media_url</code>, voice hint) join <code>default_registry()</code> (24 first-party blocks). Step ids must be unique within a block. Domain-neutral; rendering is the consumer's. See <code>docs/concepts/generative_ui.md</code>.</li>
 <li><strong>Corrigible memory.</strong> <code>MemoryEntry</code> gains <code>provenance</code> (<code>user_stated</code> / <code>inferred</code> / <code>observed</code> / <code>verified</code>, default <code>inferred</code>), <code>superseded_by</code> and <code>last_verified_at</code>; <code>MemoryFilter</code> gains <code>provenance</code> and <code>include_superseded</code>. <code>LocalMemoryStore.supersede()</code> stores a correction and keeps the old version in a chain (<code>ProvenanceConflict</code> when an inference would replace a user-stated entry, <code>KeyError</code> for an unknown id), <code>history()</code> returns the chain oldest first and <code>forget_all_versions()</code> deletes it for real (<code>secure_delete</code> on at open, the full-text index rewritten, any write-ahead log truncated, so the words leave the file). <code>forget()</code> on a live head now takes its older versions with it, and on a superseded version repoints its predecessor at its successor. Recall and <code>list_recent</code> hide superseded entries by default; <code>store()</code> refuses to overwrite a user-stated id with an inference. New <code>CorrigibleMemory</code> Protocol (<code>MemoryStore</code> unchanged). <code>remember_run</code> records <code>provenance="observed"</code>. Existing databases migrate in place and read as <code>inferred</code>. The full-text index triggers now carry the row id, so deletes and replaced rows really leave the search index (opening an older database re-creates them and rebuilds the index once). See <code>docs/concepts/memory.md</code>.</li>
@@ -3277,6 +3301,11 @@ follows <a href="https://semver.org/spec/v2.0.0.html">Semantic Versioning</a>.</
 <h3 id="docs">Docs<a class="headerlink" href="#docs" title="Permanent link">&para;</a></h3>
 <ul>
 <li>Documentation site polish landed in <a href="https://github.com/Kareemlsd/orqest/pull/6">#6</a>: rewrote <code>docs/index.md</code> for v0.8.0; replaced <code>docs/changelog.md</code> with an <code>mkdocs-include-markdown-plugin</code> include directive that pulls the root <code>CHANGELOG.md</code>; added <code>docs/concepts/reasoning.md</code> and <code>docs/concepts/skills.md</code>; added <code>navigation.tabs</code>, social icons, <code>git-revision-date-localized</code>, and several markdown extensions to <code>mkdocs.yml</code>.</li>
+</ul>
+<h3 id="fixed">Fixed<a class="headerlink" href="#fixed" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>A wake that fills up with tool calls ends with its work kept.</strong> This changes every LLM assistant: on the last allowed request (<code>request_limit</code>, including pydantic-ai's default 50 with <code>usage_limits=None</code>) only the output tool is offered, and a run ending that way keeps its work and its messages are <code>done</code>. Before, a model that must call some tool, because text output is off, could fill its wake with no-op <code>update_state</code> calls until the limit failed the run and rolled the work back. A run whose output fails validation on that last request still fails, because no request is left to repair it.</li>
+<li><strong>A wake's calls survive being batched with its output.</strong> This changes every LLM assistant: tool calls in the same response as the output tool now run, and one with invalid arguments is dropped because the run ends with that response. pydantic-ai's default end strategy answered those calls "not executed", so the message was marked done with its work lost; wakes now run with <code>end_strategy="exhaustive"</code>.</li>
 </ul>
 <h2 id="080-2026-05-23">[0.8.0] - 2026-05-23<a class="headerlink" href="#080-2026-05-23" title="Permanent link">&para;</a></h2>
 <h3 id="added_1">Added<a class="headerlink" href="#added_1" title="Permanent link">&para;</a></h3>
@@ -3419,7 +3448,7 @@ follows <a href="https://semver.org/spec/v2.0.0.html">Semantic Versioning</a>.</
 <li>Default model is <code>openai:gpt-4.1</code> everywhere (was <code>openai:gpt-3.5-turbo</code> in config, <code>openai:gpt-4o</code> in autonomy / the MCP server).</li>
 <li>Packaging — the explicit <code>openai</code> dependency is removed (still bundled transitively by <code>pydantic-ai</code>); <code>pytest</code>, the duplicate <code>dotenv</code>, and the unused <code>markdown</code> deps are removed.</li>
 </ul>
-<h3 id="fixed">Fixed<a class="headerlink" href="#fixed" title="Permanent link">&para;</a></h3>
+<h3 id="fixed_1">Fixed<a class="headerlink" href="#fixed_1" title="Permanent link">&para;</a></h3>
 <ul>
 <li><code>on_error</code> hook decisions are now consumed — <code>CompoundTool</code> and <code>MetaOrchestrator</code> honor a <code>Redirect</code> from <code>on_error</code> as a bounded single retry. <code>DiscoveryHook</code> (whose only behaviour is an <code>on_error</code> <code>Redirect</code>) is functional again.</li>
 <li><code>PerKindConfig.decay_on_failure</code> / <code>prune_below</code> are now wired into <code>LocalMemoryStore.update_reliability</code> (the decay factor and prune floor were hardcoded; the config was inert).</li>
