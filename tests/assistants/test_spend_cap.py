@@ -158,20 +158,20 @@ async def test_messages_run_the_next_day(tmp_path):
 
 @pytest.mark.asyncio
 async def test_reserve_blocks_background_but_not_priority(tmp_path):
-    cap = _cap(per_run=0.7, daily=1.0, reserve=0.4, priority=frozenset({"nick"}))
+    cap = _cap(per_run=0.7, daily=1.0, reserve=0.4, priority=frozenset({"owner"}))
     async with _rt(tmp_path, Clock(T0), cap) as rt:
         await rt.create("swimming", _spec())
-        await rt.create("nick", _spec())
+        await rt.create("owner", _spec())
         await rt.send("t", "swimming", "nudge", {})
         assert await rt.tick() == 1  # 0.7 spent: past 0.6, below 1.0
         assert rt.spend_blocker("swimming") == SPEND_EXHAUSTED
-        assert rt.spend_blocker("nick") is None
+        assert rt.spend_blocker("owner") is None
         bg = await rt.send("t", "swimming", "nudge", {})
-        owner = await rt.send("t", "nick", "nudge", {})
+        owner = await rt.send("t", "owner", "nudge", {})
         assert await rt.tick() == 1
         assert (await rt.inbox.get(bg)).status == "pending"
         assert (await rt.inbox.get(owner)).status == "done"
-        assert rt.spend_blocker("nick") == SPEND_EXHAUSTED  # 1.4 >= 1.0: full cap
+        assert rt.spend_blocker("owner") == SPEND_EXHAUSTED  # 1.4 >= 1.0: full cap
 
 
 @pytest.mark.asyncio
@@ -285,10 +285,10 @@ async def test_price_failure_closes_the_day(tmp_path):
 
 @pytest.mark.asyncio
 async def test_priority_is_blocked_at_exactly_the_cap(tmp_path):
-    cap = _cap(daily=1.0, reserve=0.4, priority=frozenset({"nick"}))
+    cap = _cap(daily=1.0, reserve=0.4, priority=frozenset({"owner"}))
     async with _rt(tmp_path, Clock(T0), cap) as rt:
         await rt.charge("x", TOKENS, "m")  # exactly 1.0
-        assert rt.spend_blocker("nick") == SPEND_EXHAUSTED
+        assert rt.spend_blocker("owner") == SPEND_EXHAUSTED
 
 
 class SlowModel:

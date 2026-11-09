@@ -52,12 +52,12 @@ async def test_no_callback_keeps_the_prompt_identical(tmp_path):
 @pytest.mark.asyncio
 async def test_context_appears_after_new_messages(tmp_path):
     async def ctx(record, batch):
-        return {"calendar": ["10:00 dentist"], "n": len(batch), "who": record.address}
+        return {"notes": ["first note"], "n": len(batch), "who": record.address}
 
     prompt = await _wake(tmp_path, ctx)
     msgs, context, rest = prompt.partition("## Context\n")
     assert msgs.rstrip().rsplit("## ", 1)[-1].startswith("New messages")
-    assert '"calendar"' in rest and '"who": "swimming"' in rest and '"n": 1' in rest
+    assert '"notes"' in rest and '"who": "swimming"' in rest and '"n": 1' in rest
     assert rest.index("## How to act") > 0
 
 

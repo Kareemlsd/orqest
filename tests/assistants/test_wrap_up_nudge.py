@@ -279,3 +279,31 @@ async def test_with_no_request_limit_every_tool_stays(tmp_path):
         await rt.send("t", "swimming", "nudge", {})
         assert await rt.tick() == 1
         assert (await rt.get("swimming")).state["sessions_done"] == 1
+
+
+@pytest.mark.asyncio
+async def test_an_invalid_output_on_the_last_request_cannot_be_repaired(tmp_path):
+    """No request is left for a retry, so the run fails and its work rolls back."""
+
+    def respond(messages, info: AgentInfo) -> ModelResponse:
+        if info.function_tools:
+            patch = {"sessions_done": 1}
+            return ModelResponse(parts=[ToolCallPart("update_state", {"patch": patch})])
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {"wrong": 1})])
+
+    rt = AssistantRuntime(
+        tmp_path / "r.db",
+        factory=AgentFactory(),
+        contracts=_contracts(),
+        model=FunctionModel(respond),
+        usage_limits=UsageLimits(request_limit=4),
+        run_timeout_s=30,
+    )
+    async with rt:
+        await _with_planner(rt)
+        await rt.create("swimming", _spec())
+        message_id = await rt.send("t", "swimming", "nudge", {})
+        await rt.tick()
+        message = await rt.inbox.get(message_id)
+        assert message.status != "done" and "UsageLimitExceeded" in (message.last_error or "")
+        assert (await rt.get("swimming")).state["sessions_done"] == 0  # the write rolled back

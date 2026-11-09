@@ -67,8 +67,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **A wake that fills up with tool calls ends with its work kept.** Text output is off, so a model must call some tool on every request. One with nothing left to do filled its wake with no-op `update_state` calls until the request limit failed the run and rolled the work back. On the last allowed request, only the output tool is now offered.
-- **A wake's calls survive being batched with its output.** An LLM assistant's response may now hold tool calls and the output tool together. pydantic-ai's default end strategy answered those calls "not executed", so the message was marked done with its work lost; wakes now run with `end_strategy="exhaustive"`.
+- **A wake that fills up with tool calls ends with its work kept.** This changes every LLM assistant: on the last allowed request (`request_limit`, including pydantic-ai's default 50 with `usage_limits=None`) only the output tool is offered, and a run ending that way keeps its work and its messages are `done`. Before, a model that must call some tool, because text output is off, could fill its wake with no-op `update_state` calls until the limit failed the run and rolled the work back. A run whose output fails validation on that last request still fails, because no request is left to repair it.
+- **A wake's calls survive being batched with its output.** This changes every LLM assistant: tool calls in the same response as the output tool now run, and one with invalid arguments is dropped because the run ends with that response. pydantic-ai's default end strategy answered those calls "not executed", so the message was marked done with its work lost; wakes now run with `end_strategy="exhaustive"`.
 
 ## [0.8.0] - 2026-05-23
 
