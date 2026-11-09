@@ -143,6 +143,25 @@ class SpeechStopped(_Frozen):
     type: Literal["speech_stopped"] = "speech_stopped"
 
 
+class PlaybackStopped(_Frozen):
+    """The response's audio has all been played out: the user has heard all of it.
+
+    Comes after the response's ``ResponseDone``, which marks the end of
+    generation, not of playback. Not every transport reports playback.
+    """
+
+    type: Literal["playback_stopped"] = "playback_stopped"
+    response_id: str
+
+
+class PlaybackCleared(_Frozen):
+    """The response's audio still to be played was dropped (the user talked over
+    it, or the client cut it off): the user didn't hear all of it."""
+
+    type: Literal["playback_cleared"] = "playback_cleared"
+    response_id: str
+
+
 type ResponseStatus = Literal["completed", "cancelled", "failed", "incomplete"]
 
 
@@ -192,6 +211,8 @@ type RealtimeEvent = Annotated[
     | ToolCall
     | SpeechStarted
     | SpeechStopped
+    | PlaybackStopped
+    | PlaybackCleared
     | ResponseDone
     | ProviderError,
     Field(discriminator="type"),

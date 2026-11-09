@@ -101,6 +101,8 @@ Events:
 | `AssistantTranscript` | `text`, `final`, `response_id` | What the model said, from its own output transcript. |
 | `ToolCall` | `call_id`, `name`, `arguments` | A function call, with `arguments` already parsed into a dict. |
 | `SpeechStarted` / `SpeechStopped` | | The provider heard the user start or stop. |
+| `PlaybackStopped` | `response_id` | All of the response's audio has been played out, so the user has heard it all. It comes after `ResponseDone`, which marks the end of generation, not of playback. Use it before acting on what the user says in reply to a line they must hear in full. Not every transport reports playback: OpenAI does over WebRTC and SIP only. |
+| `PlaybackCleared` | `response_id` | The rest of the response's audio was dropped, because the user talked over it or the client cut it off. The user didn't hear all of it. |
 | `ResponseDone` | `response_id`, `usage`, `status`, `cancelled`, `line_id` | A response ended. `status` is `completed`, `cancelled` (cut off, for example by the user talking over it), `failed` or `incomplete`. `cancelled` is shorthand for `status == "cancelled"`: give either one when constructing, and they must agree. `line_id` is set for a scripted line. |
 | `ProviderError` | `message` | The provider reported an error on the event channel. |
 
@@ -137,7 +139,7 @@ It doesn't guess between 12- and 24-hour times (`19:00` against "seven"), and it
 |---|---|
 | `create_client_session` | `POST /v1/realtime/client_secrets` with `expires_after: {anchor: "created_at", seconds: ttl_s}` and a `realtime` session: model, instructions, function tools, `tracing: null` (off), `audio.input.transcription` (model, plus `language` only when set), `audio.input.turn_detection`, `audio.output.voice`, and when set `reasoning.effort`, `max_output_tokens` and `audio.input.noise_reduction.type`. The response's `value` is the secret, and `expires_at` is in Unix seconds. `connect_url` is `https://api.openai.com/v1/realtime/calls`. |
 | `hangup(call_id)` | `POST /v1/realtime/calls/{call_id}/hangup`. A 404 counts as already closed. The id must be 1–100 letters, digits, `_` or `-`, since it comes from the browser (the `Location` header of its connect call). |
-| `parse_event` | `conversation.item.input_audio_transcription.delta` / `.completed`, `response.output_audio_transcript.delta` / `.done`, `response.function_call_arguments.done`, `input_audio_buffer.speech_started` / `.speech_stopped`, `response.done` (`status`, `usage`, `metadata.line_id`) and `error`. |
+| `parse_event` | `conversation.item.input_audio_transcription.delta` / `.completed`, `response.output_audio_transcript.delta` / `.done`, `response.function_call_arguments.done`, `input_audio_buffer.speech_started` / `.speech_stopped`, `output_audio_buffer.stopped` / `.cleared` (`response_id`), `response.done` (`status`, `usage`, `metadata.line_id`) and `error`. |
 | `tool_result` | `conversation.item.create` with a `function_call_output` item, then `response.create`. |
 | `context_update` | `session.update` with `{type: "realtime", instructions}`. |
 | `cost_usd` | The price table below. Any other model raises `ValueError`, so a cost cap never prices a call at zero. |
@@ -160,6 +162,8 @@ The provider prices cached audio and cached text separately. `gpt-realtime-2.1-m
 ### Checked against the provider's docs on 2026-11-09
 
 The OpenAI docs live at `developers.openai.com/api/docs`. Checked: the [client secrets reference](https://developers.openai.com/api/reference/resources/realtime/subresources/client_secrets/methods/create) (request body, a TTL of 10–7200 s, the response's `value` and `expires_at`, and the `server_vad` and `semantic_vad` fields with their defaults), the [server events reference](https://developers.openai.com/api/reference/resources/realtime/server-events) (event names and fields, `response.done` usage details and status values), the [client events reference](https://developers.openai.com/api/reference/resources/realtime/client-events) (`response.create` takes `tool_choice` and `reasoning.effort`), the [conversations guide](https://developers.openai.com/api/docs/guides/realtime-conversations) (out-of-band responses, function call output, `session.update`, and the 60-minute session limit), the [VAD guide](https://developers.openai.com/api/docs/guides/realtime-vad) (no setting for non-speech sounds) and [pricing](https://developers.openai.com/api/docs/pricing).
+
+`output_audio_buffer.stopped` and `output_audio_buffer.cleared` (WebRTC/SIP only, each with `event_id` and `response_id`) were checked on 2026-11-10 against the [server events reference](https://developers.openai.com/api/reference/resources/realtime/server-events) and the `openai` Python SDK 3.46.0 types (`OutputAudioBufferStopped`, `OutputAudioBufferCleared`). `stopped` comes once the output buffer is fully drained, after `response.done`. `cleared` comes when the user interrupts in VAD mode, or when the client sends `output_audio_buffer.clear`.
 
 The hang-up endpoint and the WebRTC connect URL come from a working spike on 2026-11-08 (`POST /v1/realtime/calls` with the client secret, and the call id from the `Location` header).
 

@@ -10,6 +10,8 @@ import orqest.realtime as realtime
 from orqest.realtime import (
     AssistantTranscript,
     ClientSession,
+    PlaybackCleared,
+    PlaybackStopped,
     ProviderError,
     RealtimeEvent,
     RealtimeProvider,
@@ -103,13 +105,15 @@ def test_events_round_trip_through_the_discriminated_union():
         ToolCall(call_id="c1", name="lookup", arguments={"q": 1}),
         SpeechStarted(),
         SpeechStopped(),
+        PlaybackStopped(response_id="r1"),
+        PlaybackCleared(response_id="r1"),
         ResponseDone(response_id="r1", usage=RealtimeUsage(audio_in=3), cancelled=False),
         ResponseDone(response_id="r2", usage=RealtimeUsage(), status="failed"),
         ProviderError(message="boom"),
     ]
     for event in events:
         assert adapter.validate_python(event.model_dump()) == event
-    assert len({event.type for event in events}) == 7
+    assert len({event.type for event in events}) == 9
 
 
 def test_usage_adds_up_and_defaults_to_zero():

@@ -10,6 +10,8 @@ import pytest
 from orqest.realtime import (
     AssistantTranscript,
     OpenAIRealtime,
+    PlaybackCleared,
+    PlaybackStopped,
     ProviderError,
     RealtimeError,
     RealtimeProvider,
@@ -290,6 +292,14 @@ def test_parse_event_maps_the_provider_events():
         p.parse_event({"type": "input_audio_buffer.speech_stopped", "item_id": "i2"})
         == SpeechStopped()
     )
+    assert p.parse_event(
+        {"type": "output_audio_buffer.stopped", "event_id": "e1", "response_id": "r7"}
+    ) == PlaybackStopped(response_id="r7")
+    assert p.parse_event(
+        {"type": "output_audio_buffer.cleared", "event_id": "e2", "response_id": "r7"}
+    ) == PlaybackCleared(response_id="r7")
+    assert p.parse_event({"type": "output_audio_buffer.stopped"}) is None  # no response id
+    assert p.parse_event({"type": "output_audio_buffer.started", "response_id": "r7"}) is None
     assert p.parse_event({"type": "session.created", "session": {}}) is None
     assert p.parse_event({"type": "something.new.next.year"}) is None
 

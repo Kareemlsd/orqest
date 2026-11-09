@@ -18,6 +18,8 @@ from loguru import logger
 from orqest.realtime.types import (
     AssistantTranscript,
     ClientSession,
+    PlaybackCleared,
+    PlaybackStopped,
     ProviderError,
     RealtimeError,
     RealtimeEvent,
@@ -349,6 +351,8 @@ _PARSERS: dict[str, Callable[[dict[str, Any]], RealtimeEvent]] = {
     "response.function_call_arguments.done": _tool_call,
     "input_audio_buffer.speech_started": lambda r: SpeechStarted(),
     "input_audio_buffer.speech_stopped": lambda r: SpeechStopped(),
+    "output_audio_buffer.stopped": lambda r: PlaybackStopped(response_id=r["response_id"]),
+    "output_audio_buffer.cleared": lambda r: PlaybackCleared(response_id=r["response_id"]),
     "response.done": _response_done,
     "error": _error,
 }

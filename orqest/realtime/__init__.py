@@ -9,6 +9,8 @@ from orqest.realtime.openai import OPENAI_REALTIME_PRICES, OpenAIRealtime
 from orqest.realtime.types import (
     AssistantTranscript,
     ClientSession,
+    PlaybackCleared,
+    PlaybackStopped,
     ProviderError,
     RealtimeError,
     RealtimeEvent,
@@ -31,6 +33,8 @@ __all__ = [
     "AssistantTranscript",
     "ClientSession",
     "OpenAIRealtime",
+    "PlaybackCleared",
+    "PlaybackStopped",
     "ProviderError",
     "RealtimeError",
     "RealtimeEvent",
