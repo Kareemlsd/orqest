@@ -60,6 +60,41 @@ def test_session_config_carries_tools_and_optional_language():
     assert config.tools[0].name == "lookup"
 
 
+def test_session_config_optional_tuning_is_validated():
+    base = {
+        "instructions": "x",
+        "tools": [],
+        "voice": "v",
+        "model": "m",
+        "transcription_model": "t",
+        "turn_detection": TurnDetection(),
+    }
+    config = SessionConfig(**base)
+    assert config.reasoning_effort is None
+    assert config.max_output_tokens is None
+    assert config.noise_reduction is None
+    with pytest.raises(ValidationError):
+        SessionConfig(**base, reasoning_effort="extreme")
+    with pytest.raises(ValidationError):
+        SessionConfig(**base, max_output_tokens=0)
+    with pytest.raises(ValidationError):
+        SessionConfig(**base, noise_reduction="studio")
+
+
+def test_response_done_status_and_cancelled_agree():
+    usage = RealtimeUsage()
+    assert ResponseDone(response_id="r", usage=usage, cancelled=True).status == "cancelled"
+    assert ResponseDone(response_id="r", usage=usage, cancelled=False).status == "completed"
+    assert ResponseDone(response_id="r", usage=usage, status="failed").cancelled is False
+    assert ResponseDone(response_id="r", usage=usage, status="cancelled").cancelled is True
+    with pytest.raises(ValidationError):
+        ResponseDone(response_id="r", usage=usage, cancelled=True, status="completed")
+    with pytest.raises(ValidationError):
+        ResponseDone(response_id="r", usage=usage, cancelled=False, status="cancelled")
+    with pytest.raises(ValidationError):
+        ResponseDone(response_id="r", usage=usage)
+
+
 def test_events_round_trip_through_the_discriminated_union():
     adapter = TypeAdapter(RealtimeEvent)
     events = [
@@ -69,11 +104,12 @@ def test_events_round_trip_through_the_discriminated_union():
         SpeechStarted(),
         SpeechStopped(),
         ResponseDone(response_id="r1", usage=RealtimeUsage(audio_in=3), cancelled=False),
+        ResponseDone(response_id="r2", usage=RealtimeUsage(), status="failed"),
         ProviderError(message="boom"),
     ]
     for event in events:
         assert adapter.validate_python(event.model_dump()) == event
-    assert len({event.type for event in events}) == len(events)
+    assert len({event.type for event in events}) == 7
 
 
 def test_usage_adds_up_and_defaults_to_zero():

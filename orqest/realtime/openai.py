@@ -61,6 +61,7 @@ SPEECH_ONLY_THRESHOLD_BOOST = 0.1
 
 SCRIPTED_INSTRUCTIONS = "Say exactly the following, word for word, and nothing else: "
 
+_STATUSES = frozenset({"completed", "cancelled", "failed", "incomplete"})
 _CALL_ID = re.compile(r"[A-Za-z0-9_-]{1,100}")
 _KEY_LIKE = re.compile(r"\b(?:sk|ek)[-_][\w*-]+")
 
@@ -134,7 +135,13 @@ class OpenAIRealtime:
         transcription: dict[str, Any] = {"model": config.transcription_model}
         if config.language is not None:
             transcription["language"] = config.language
-        return {
+        audio_input: dict[str, Any] = {
+            "transcription": transcription,
+            "turn_detection": _turn_detection(config.turn_detection),
+        }
+        if config.noise_reduction is not None:
+            audio_input["noise_reduction"] = {"type": config.noise_reduction}
+        payload: dict[str, Any] = {
             "type": "realtime",
             "model": config.model,
             "instructions": config.instructions,
@@ -148,14 +155,13 @@ class OpenAIRealtime:
                 for tool in config.tools
             ],
             "tracing": None,
-            "audio": {
-                "input": {
-                    "transcription": transcription,
-                    "turn_detection": _turn_detection(config.turn_detection),
-                },
-                "output": {"voice": config.voice},
-            },
+            "audio": {"input": audio_input, "output": {"voice": config.voice}},
         }
+        if config.reasoning_effort is not None:
+            payload["reasoning"] = {"effort": config.reasoning_effort}
+        if config.max_output_tokens is not None:
+            payload["max_output_tokens"] = config.max_output_tokens
+        return payload
 
     # -- events from the provider --------------------------------------------
 
@@ -178,7 +184,8 @@ class OpenAIRealtime:
     def scripted_line(self, text: str, *, line_id: str) -> dict[str, Any]:
         # Out of band (``conversation: none``, empty ``input``): the model sees
         # only the instruction, so nothing in the conversation can colour the
-        # words, and the line is not added to the conversation.
+        # words, and the line is not added to the conversation. No tools, and
+        # minimal reasoning: there is nothing to decide, only words to say.
         return {
             "type": "response.create",
             "response": {
@@ -186,6 +193,7 @@ class OpenAIRealtime:
                 "input": [],
                 "output_modalities": ["audio"],
                 "tool_choice": "none",
+                "reasoning": {"effort": "minimal"},
                 "metadata": {"line_id": line_id},
                 "instructions": SCRIPTED_INSTRUCTIONS + text,
             },
@@ -269,19 +277,31 @@ def _turn_detection(td: TurnDetection) -> dict[str, Any]:
     }
 
 
-def _usage(raw: dict[str, Any] | None) -> RealtimeUsage:
-    if raw is None:
-        return RealtimeUsage()
-    inp = raw.get("input_token_details") or {}
-    cached = inp.get("cached_tokens_details") or {}
-    out = raw.get("output_token_details") or {}
+def _usage(raw: Any) -> RealtimeUsage:
+    """Odd or missing counts read as 0 rather than losing the whole response
+    and its spend; cached tokens never push a count below 0."""
+    raw = _mapping(raw)
+    inp = _mapping(raw.get("input_token_details"))
+    cached = _mapping(inp.get("cached_tokens_details"))
+    out = _mapping(raw.get("output_token_details"))
     return RealtimeUsage(
-        audio_in=inp.get("audio_tokens", 0) - cached.get("audio_tokens", 0),
-        text_in=inp.get("text_tokens", 0) - cached.get("text_tokens", 0),
-        cached_in=inp.get("cached_tokens", 0),
-        audio_out=out.get("audio_tokens", 0),
-        text_out=out.get("text_tokens", 0),
+        audio_in=max(0, _count(inp.get("audio_tokens")) - _count(cached.get("audio_tokens"))),
+        text_in=max(0, _count(inp.get("text_tokens")) - _count(cached.get("text_tokens"))),
+        cached_in=_count(inp.get("cached_tokens")),
+        audio_out=_count(out.get("audio_tokens")),
+        text_out=_count(out.get("text_tokens")),
     )
+
+
+def _mapping(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _count(value: Any) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError, OverflowError):
+        return 0
 
 
 def _response_done(raw: dict[str, Any]) -> ResponseDone:
@@ -289,10 +309,14 @@ def _response_done(raw: dict[str, Any]) -> ResponseDone:
     # Odd metadata must not cost the usage, which a spend cap depends on.
     metadata = response.get("metadata")
     line_id = metadata.get("line_id") if isinstance(metadata, dict) else None
+    # Only the provider's own word makes a response completed; a missing or
+    # unrecognised status (``in_progress`` should never end a response) is
+    # read as incomplete.
+    status = response.get("status")
     return ResponseDone(
         response_id=response["id"],
         usage=_usage(response.get("usage")),
-        cancelled=response.get("status") == "cancelled",
+        status=status if status in _STATUSES else "incomplete",
         line_id=line_id if isinstance(line_id, str) else None,
     )
 

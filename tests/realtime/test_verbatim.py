@@ -47,6 +47,11 @@ def test_verbatim_tolerates_punctuation_and_number_words():
         ("om zeven uur", "om 7"),
         ("at 7 o clock", "at 07:00"),
         ("€12", "12"),
+        ("€3.50", "3.50"),
+        ("-5 degrees", "minus five degrees"),
+        ("−5", "-5"),
+        ("07:00-08:00", "07:00 08:00"),
+        ("it costs 5.", "it costs 5"),
         ("", ""),
     ],
 )
@@ -65,6 +70,13 @@ def test_equivalent_forms_match(expected, spoken):
         ("19:00", "seven"),  # 24-hour vs 12-hour is not guessed: a mismatch is the safe answer
         ("not", "no"),
         ("twenty one hundred", "100"),  # only "one", "a" or "een" make a hundred
+        ("€0.05", "€0.5"),
+        ("€3.05", "€3.5"),
+        ("€1,000", "€1.0"),
+        ("at 7:05", "at 7.5"),
+        ("om 7.05 uur", "om 7.5 uur"),
+        ("-5 degrees", "5 degrees"),
+        ("−5 degrees", "5 degrees"),
     ],
 )
 def test_different_words_do_not_match(expected, spoken):

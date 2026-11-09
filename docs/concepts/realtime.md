@@ -85,7 +85,7 @@ asyncio.run(main())
 |---|---|
 | `TurnDetection` | How the provider decides a turn started and ended: `mode` (`server` or `semantic`), `silence_ms` 300, `threshold` 0.6, `prefix_ms` 300, `eagerness` `auto`, `interrupt_on_speech_only` true. Frozen. |
 | `ToolDef` | A function the model may call: `name`, `description`, JSON Schema `parameters`. |
-| `SessionConfig` | `instructions`, `tools`, `voice`, `model`, `transcription_model`, `turn_detection`, and `language` (`None` leaves transcription free to recognise any language). |
+| `SessionConfig` | `instructions`, `tools`, `voice`, `model`, `transcription_model`, `turn_detection`, and `language` (`None` leaves transcription free to recognise any language). Optional tuning, sent only when set (the provider's defaults apply otherwise): `reasoning_effort` (`minimal`, `low`, `medium` or `high`; less is faster), `max_output_tokens` (a cap per response) and `noise_reduction` (`near_field` for a phone or headset, `far_field` for a laptop or room). |
 | `ClientSession` | `provider`, `client_secret`, `expires_at`, `connect_url`, `model`. |
 | `RealtimeUsage` | Tokens for one response: `audio_in`, `audio_out`, `text_in`, `text_out`, `cached_in`. `audio_in` and `text_in` exclude cached input, which `cached_in` counts. Usages add with `+`. |
 | `RealtimeEvent` | A union discriminated on `type`, listed below. |
@@ -101,16 +101,16 @@ Events:
 | `AssistantTranscript` | `text`, `final`, `response_id` | What the model said, from its own output transcript. |
 | `ToolCall` | `call_id`, `name`, `arguments` | A function call, with `arguments` already parsed into a dict. |
 | `SpeechStarted` / `SpeechStopped` | | The provider heard the user start or stop. |
-| `ResponseDone` | `response_id`, `usage`, `cancelled`, `line_id` | A response ended. `cancelled` is true when it was cut off, for example by the user talking over it. `line_id` is set for a scripted line. |
+| `ResponseDone` | `response_id`, `usage`, `status`, `cancelled`, `line_id` | A response ended. `status` is `completed`, `cancelled` (cut off, for example by the user talking over it), `failed` or `incomplete`. `cancelled` is shorthand for `status == "cancelled"`: give either one when constructing, and they must agree. `line_id` is set for a scripted line. |
 | `ProviderError` | `message` | The provider reported an error on the event channel. |
 
-`parse_event` never raises. An unknown event type, or a known one with missing or mistyped fields, gives `None` and a DEBUG log. That includes a function call whose arguments aren't a JSON object. A `response.done` with odd metadata still keeps its usage, since a spend cap depends on it.
+`parse_event` never raises. An unknown event type, or a known one with missing or mistyped fields, gives `None` and a DEBUG log. That includes a function call whose arguments aren't a JSON object. A `response.done` keeps its usage whatever else is odd about it, since a spend cap depends on it: a missing, null or non-numeric count reads as 0, cached tokens never push a count below 0, and odd metadata is ignored. Only the provider's own `completed` makes a response completed; a missing or unrecognised status reads as `incomplete`.
 
 `ResponseDone.line_id` is an addition to the original sketch of the seam. Without it, a server can't tell which response was the scripted line it asked for, so it can't check that line's transcript.
 
 ## Scripted lines
 
-Some words have to be exact: amounts, dates, read-backs before an action. `scripted_line(text, line_id=...)` builds an out-of-band `response.create`. It sets `conversation: "none"` and an empty `input`, so the model sees only the instruction ("Say exactly the following, word for word, and nothing else: …"). It also sets `tool_choice: "none"` and `metadata: {"line_id": ...}`.
+Some words have to be exact: amounts, dates, read-backs before an action. `scripted_line(text, line_id=...)` builds an out-of-band `response.create`. It sets `conversation: "none"` and an empty `input`, so the model sees only the instruction ("Say exactly the following, word for word, and nothing else: …"). It also sets `tool_choice: "none"` (no tool calls), `reasoning: {effort: "minimal"}` (there is nothing to decide, only words to say) and `metadata: {"line_id": ...}`. The client events reference lists `tool_choice` and `reasoning` on `response.create` (checked 2026-11-09).
 
 The provider has no guaranteed verbatim mode: compliance comes from the instruction. So check every line. Collect the `AssistantTranscript` events for the response whose `ResponseDone.line_id` matches, and compare them with `verbatim_match`.
 
@@ -121,7 +121,11 @@ The model's transcript is its own record of what it generated, not proof of what
 - case, whitespace, punctuation, curly quotes, dashes and accents;
 - apostrophes (`o'clock`, `I'll`, `'s avonds`);
 - numbers 0–100 as digits or English or Dutch words (`twenty-one`, `eenentwintig`, `tweeëntwintig`, `a hundred`);
-- clock times (`07:00` is `7`, `07:30` is `7 30`, `19.00 uur` is `19`), with `o'clock` and `uur` dropped after any number.
+- clock times (`07:00` is `7`, `07:30` is `7 30`, `19.00 uur` is `19`), with `o'clock` and `uur` dropped after any number;
+- currency symbols, which are ignored (`€12` is `12`);
+- a minus sign before a digit, which is the word "minus" (`-5` is "minus five", and isn't `5`).
+
+Decimals and thousands stay as written: `0.05` is neither `0.5` nor `0,05`, and `1,000` isn't `1000`. Leading zeros are dropped only from a standalone whole number (`07` is `7`).
 
 It doesn't guess between 12- and 24-hour times (`19:00` against "seven"), and it doesn't read "half past" or "half acht". Those come back as mismatches. That's the safe answer for a check whose failures go to a person. It is symmetric and reflexive, and property tests hold it to both.
 
@@ -131,9 +135,9 @@ It doesn't guess between 12- and 24-hour times (`19:00` against "seven"), and it
 
 | Seam | OpenAI |
 |---|---|
-| `create_client_session` | `POST /v1/realtime/client_secrets` with `expires_after: {anchor: "created_at", seconds: ttl_s}` and a `realtime` session: model, instructions, function tools, `tracing: null` (off), `audio.input.transcription` (model, plus `language` only when set), `audio.input.turn_detection`, `audio.output.voice`. The response's `value` is the secret, and `expires_at` is in Unix seconds. `connect_url` is `https://api.openai.com/v1/realtime/calls`. |
+| `create_client_session` | `POST /v1/realtime/client_secrets` with `expires_after: {anchor: "created_at", seconds: ttl_s}` and a `realtime` session: model, instructions, function tools, `tracing: null` (off), `audio.input.transcription` (model, plus `language` only when set), `audio.input.turn_detection`, `audio.output.voice`, and when set `reasoning.effort`, `max_output_tokens` and `audio.input.noise_reduction.type`. The response's `value` is the secret, and `expires_at` is in Unix seconds. `connect_url` is `https://api.openai.com/v1/realtime/calls`. |
 | `hangup(call_id)` | `POST /v1/realtime/calls/{call_id}/hangup`. A 404 counts as already closed. The id must be 1–100 letters, digits, `_` or `-`, since it comes from the browser (the `Location` header of its connect call). |
-| `parse_event` | `conversation.item.input_audio_transcription.delta` / `.completed`, `response.output_audio_transcript.delta` / `.done`, `response.function_call_arguments.done`, `input_audio_buffer.speech_started` / `.speech_stopped`, `response.done` (status `cancelled`, `usage`, `metadata.line_id`) and `error`. |
+| `parse_event` | `conversation.item.input_audio_transcription.delta` / `.completed`, `response.output_audio_transcript.delta` / `.done`, `response.function_call_arguments.done`, `input_audio_buffer.speech_started` / `.speech_stopped`, `response.done` (`status`, `usage`, `metadata.line_id`) and `error`. |
 | `tool_result` | `conversation.item.create` with a `function_call_output` item, then `response.create`. |
 | `context_update` | `session.update` with `{type: "realtime", instructions}`. |
 | `cost_usd` | The price table below. Any other model raises `ValueError`, so a cost cap never prices a call at zero. |
@@ -155,7 +159,7 @@ The provider prices cached audio and cached text separately. `gpt-realtime-2.1-m
 
 ### Checked against the provider's docs on 2026-11-09
 
-The OpenAI docs live at `developers.openai.com/api/docs`. Checked: the [client secrets reference](https://developers.openai.com/api/reference/resources/realtime/subresources/client_secrets/methods/create) (request body, a TTL of 10–7200 s, the response's `value` and `expires_at`, and the `server_vad` and `semantic_vad` fields with their defaults), the [server events reference](https://developers.openai.com/api/reference/resources/realtime/server-events) (event names and fields, `response.done` usage details and status values), the [conversations guide](https://developers.openai.com/api/docs/guides/realtime-conversations) (out-of-band responses, function call output, `session.update`, and the 60-minute session limit), the [VAD guide](https://developers.openai.com/api/docs/guides/realtime-vad) (no setting for non-speech sounds) and [pricing](https://developers.openai.com/api/docs/pricing).
+The OpenAI docs live at `developers.openai.com/api/docs`. Checked: the [client secrets reference](https://developers.openai.com/api/reference/resources/realtime/subresources/client_secrets/methods/create) (request body, a TTL of 10–7200 s, the response's `value` and `expires_at`, and the `server_vad` and `semantic_vad` fields with their defaults), the [server events reference](https://developers.openai.com/api/reference/resources/realtime/server-events) (event names and fields, `response.done` usage details and status values), the [client events reference](https://developers.openai.com/api/reference/resources/realtime/client-events) (`response.create` takes `tool_choice` and `reasoning.effort`), the [conversations guide](https://developers.openai.com/api/docs/guides/realtime-conversations) (out-of-band responses, function call output, `session.update`, and the 60-minute session limit), the [VAD guide](https://developers.openai.com/api/docs/guides/realtime-vad) (no setting for non-speech sounds) and [pricing](https://developers.openai.com/api/docs/pricing).
 
 The hang-up endpoint and the WebRTC connect URL come from a working spike on 2026-11-08 (`POST /v1/realtime/calls` with the client secret, and the call id from the `Location` header).
 

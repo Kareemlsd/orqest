@@ -161,6 +161,20 @@ def test_interrupt_on_speech_only_raises_the_threshold_by_a_tenth():
     assert capped["threshold"] == 1.0
 
 
+def test_optional_session_fields_are_sent_only_when_set():
+    p = OpenAIRealtime("sk-x")
+    bare = p.session_payload(_config())
+    assert "reasoning" not in bare
+    assert "max_output_tokens" not in bare
+    assert "noise_reduction" not in bare["audio"]["input"]
+    tuned = p.session_payload(
+        _config(reasoning_effort="minimal", max_output_tokens=600, noise_reduction="near_field")
+    )
+    assert tuned["reasoning"] == {"effort": "minimal"}
+    assert tuned["max_output_tokens"] == 600
+    assert tuned["audio"]["input"]["noise_reduction"] == {"type": "near_field"}
+
+
 def test_semantic_turn_detection_maps_to_semantic_vad():
     payload = _turn_detection_payload(TurnDetection(mode="semantic", eagerness="low"))
     assert payload == {
@@ -307,6 +321,7 @@ def test_parse_event_reads_usage_and_cancellation_from_response_done():
         response_id="r9",
         usage=RealtimeUsage(audio_in=500, audio_out=1200, text_in=50, text_out=50, cached_in=150),
         cancelled=True,
+        status="cancelled",
         line_id="readback-1",
     )
 
@@ -316,6 +331,75 @@ def test_response_done_without_usage_counts_nothing():
         {"type": "response.done", "response": {"id": "r1", "status": "completed"}}
     )
     assert event == ResponseDone(response_id="r1", usage=RealtimeUsage(), cancelled=False)
+    assert event.status == "completed"
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        ("completed", "completed"),
+        ("cancelled", "cancelled"),
+        ("failed", "failed"),
+        ("incomplete", "incomplete"),
+        ("in_progress", "incomplete"),
+        ("something_new", "incomplete"),
+        (None, "incomplete"),
+    ],
+)
+def test_response_done_status_is_never_read_as_completed_unless_it_says_so(status, expected):
+    response = {"id": "r1"}
+    if status is not None:
+        response["status"] = status
+    event = OpenAIRealtime("sk-x").parse_event({"type": "response.done", "response": response})
+    assert isinstance(event, ResponseDone)
+    assert event.status == expected
+    assert event.cancelled is (expected == "cancelled")
+
+
+def test_odd_usage_counts_are_zero_and_keep_the_rest_of_the_spend():
+    event = OpenAIRealtime("sk-x").parse_event(
+        {
+            "type": "response.done",
+            "response": {
+                "id": "r1",
+                "status": "completed",
+                "metadata": ["not", "a", "dict"],
+                "usage": {
+                    "input_token_details": {
+                        "audio_tokens": None,
+                        "text_tokens": "many",
+                        "cached_tokens": 7.0,
+                        "cached_tokens_details": "odd",
+                    },
+                    "output_token_details": {"audio_tokens": 1200, "text_tokens": None},
+                },
+            },
+        }
+    )
+    assert event == ResponseDone(
+        response_id="r1",
+        usage=RealtimeUsage(audio_in=0, text_in=0, cached_in=7, audio_out=1200, text_out=0),
+        cancelled=False,
+    )
+
+
+def test_cached_tokens_above_the_total_never_go_negative():
+    event = OpenAIRealtime("sk-x").parse_event(
+        {
+            "type": "response.done",
+            "response": {
+                "id": "r1",
+                "status": "completed",
+                "usage": {
+                    "input_token_details": {
+                        "audio_tokens": 10,
+                        "cached_tokens_details": {"audio_tokens": 50},
+                    }
+                },
+            },
+        }
+    )
+    assert event.usage.audio_in == 0
 
 
 def test_provider_errors_are_events_without_the_key():
@@ -341,10 +425,6 @@ def test_provider_errors_are_events_without_the_key():
         None,
         {"type": "response.done"},
         {"type": "response.done", "response": "x"},
-        {
-            "type": "response.done",
-            "response": {"id": "r", "usage": {"input_token_details": {"audio_tokens": "many"}}},
-        },
         {"type": "conversation.item.input_audio_transcription.completed"},
         {
             "type": "response.function_call_arguments.done",
@@ -375,6 +455,7 @@ def test_scripted_line_asks_for_exact_words_out_of_band():
     assert response["output_modalities"] == ["audio"]
     assert response["metadata"] == {"line_id": "readback-1"}
     assert response["tool_choice"] == "none"
+    assert response["reasoning"] == {"effort": "minimal"}
     assert response["instructions"].endswith("Booked: Mon 07:00.")
     assert "word for word" in response["instructions"]
 

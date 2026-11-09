@@ -12,7 +12,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Annotated, Any, Literal, Protocol, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class _Frozen(BaseModel):
@@ -49,7 +49,14 @@ class ToolDef(_Frozen):
 
 class SessionConfig(_Frozen):
     """Everything a session starts with. ``language=None`` leaves
-    transcription free to recognise any language."""
+    transcription free to recognise any language.
+
+    The last three fields are optional tuning, sent only when set (otherwise
+    the provider's defaults apply): how much the model reasons before
+    answering (less is faster), a cap on output tokens per response, and
+    microphone noise reduction for a close (``near_field``, a phone or
+    headset) or distant (``far_field``, a laptop or room) microphone.
+    """
 
     instructions: str
     tools: list[ToolDef]
@@ -58,6 +65,9 @@ class SessionConfig(_Frozen):
     transcription_model: str
     turn_detection: TurnDetection
     language: str | None = None
+    reasoning_effort: Literal["minimal", "low", "medium", "high"] | None = None
+    max_output_tokens: int | None = Field(default=None, ge=1)
+    noise_reduction: Literal["near_field", "far_field"] | None = None
 
 
 class ClientSession(_Frozen):
@@ -133,16 +143,40 @@ class SpeechStopped(_Frozen):
     type: Literal["speech_stopped"] = "speech_stopped"
 
 
+type ResponseStatus = Literal["completed", "cancelled", "failed", "incomplete"]
+
+
 class ResponseDone(_Frozen):
-    """A response ended, finished or cancelled (for example by the user
-    talking over it). ``line_id`` is set when the response was a scripted
-    line, so its transcript can be checked against the words asked for."""
+    """A response ended.
+
+    ``status`` says how: ``completed``, ``cancelled`` (for example the user
+    talked over it), ``failed`` or ``incomplete`` (cut short, or a status the
+    adapter didn't recognise). ``cancelled`` is kept as a shorthand for
+    ``status == "cancelled"``; give either one, and both must agree.
+    ``line_id`` is set when the response was a scripted line, so its
+    transcript can be checked against the words asked for.
+    """
 
     type: Literal["response_done"] = "response_done"
     response_id: str
     usage: RealtimeUsage
+    status: ResponseStatus
     cancelled: bool
     line_id: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _status_and_cancelled_agree(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        status, cancelled = data.get("status"), data.get("cancelled")
+        if status is None and cancelled is not None:
+            data = {**data, "status": "cancelled" if cancelled else "completed"}
+        elif cancelled is None and status is not None:
+            data = {**data, "cancelled": status == "cancelled"}
+        elif status is not None and bool(cancelled) != (status == "cancelled"):
+            raise ValueError(f"cancelled={cancelled!r} contradicts status={status!r}")
+        return data
 
 
 class ProviderError(_Frozen):

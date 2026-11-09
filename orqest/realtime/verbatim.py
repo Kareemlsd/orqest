@@ -5,7 +5,10 @@ transcript is free to vary: case, whitespace, punctuation, curly quotes,
 dashes and accents, and numbers written as digits or words (0–100 and clock
 times, in English and Dutch). It does not guess between 12- and 24-hour
 times or read fractions like "half past": those come back as a mismatch,
-which is the safe answer for a check that flags lines to a human.
+which is the safe answer for a check that flags lines to a human. Currency
+symbols are ignored ("€12" is "12"); decimals and thousands stay as written
+("0.05" is neither "0.5" nor "0,05"), and a minus sign before a digit is the
+word "minus".
 """
 
 from __future__ import annotations
@@ -126,7 +129,10 @@ _QUOTES = str.maketrans(
 _DASHES = re.compile(r"[‐-―−-]")
 _CLOCK = re.compile(r"(?<![0-9])([0-9]{1,2}):([0-9]{2})(?![0-9])")
 _DUTCH_CLOCK = re.compile(r"(?<![0-9])([0-9]{1,2})\.([0-9]{2})(?=\s*uur\b)")
-_NON_WORD = re.compile(r"[\W_]+")
+# A minus sign before a digit, not a dash inside a word or a range ("07:00-08:00").
+_SIGN = re.compile(r"(?<![\w])[-\u2212](?=[0-9])")
+# Digit groups joined by "." or "," stay one token: "0.05" is not "0 5".
+_TOKEN = re.compile(r"[0-9]+(?:[.,][0-9]+)+|[^\W_]+")
 
 
 def verbatim_match(expected: str, spoken: str) -> bool:
@@ -137,11 +143,12 @@ def verbatim_match(expected: str, spoken: str) -> bool:
 def _words(text: str) -> list[str]:
     text = unicodedata.normalize("NFKC", text).casefold()
     text = "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
-    text = _DASHES.sub(" ", text.translate(_QUOTES))
+    text = _SIGN.sub(" minus ", text.translate(_QUOTES))
+    text = _DASHES.sub(" ", text)
     text = _CLOCK.sub(_clock, text)
     text = _DUTCH_CLOCK.sub(_clock, text)
     text = text.replace("'", "")  # o'clock, I'll, 's avonds
-    return _canonical(_NON_WORD.sub(" ", text).split())
+    return _canonical(_TOKEN.findall(text))
 
 
 def _clock(match: re.Match[str]) -> str:
@@ -178,7 +185,7 @@ def _canonical(tokens: list[str]) -> list[str]:
             out.pop()
             out.append("100")
             after_number, previous = True, token
-        elif token.isascii() and token.isdigit():
+        elif token.isascii() and token.isdigit():  # a standalone integer: "07" is "7"
             out.append(token.lstrip("0") or "0")
             after_number, previous = True, token
         elif token in _NUMBER_WORDS:
