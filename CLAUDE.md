@@ -146,6 +146,11 @@ orqest/
 │       ├── stat_tile.py · checklist.py · timeline.py · map.py · media.py   # the five view blocks
 │       ├── pathway.py · lesson_step.py   # guided progress blocks
 │
+├── realtime/                # Realtime voice seam: browser holds the WebRTC call, server mints secrets + reads/writes events
+│   ├── types.py             # TurnDetection, ToolDef, SessionConfig, ClientSession, RealtimeUsage, RealtimeEvent union, RealtimeProvider Protocol (no provider names)
+│   ├── openai.py            # OpenAIRealtime — client_secrets, calls/{id}/hangup, event parsing, scripted lines, prices (unknown model raises)
+│   └── verbatim.py          # verbatim_match — scripted words vs spoken transcript (EN + NL numbers 0–100, clock times)
+│
 ├── tools/                   # First-party reusable pydantic-ai Tools
 │   └── web.py               # web_search, web_fetch + result models (tavily/exa/brave/serper)
 │
@@ -367,7 +372,7 @@ python -m build
 **All five novel vision features ship.**
 
 Outstanding work:
-- **Concept docs** — ✅ shipped 2026-05-02; mkdocs nav wires all 28 concept docs: `skills` plus four groups (Composition / Autonomy / Memory & Cognition / Production).
+- **Concept docs** — ✅ shipped 2026-05-02; mkdocs nav wires all 29 concept docs: `skills` plus four groups (Composition / Autonomy / Memory & Cognition / Production).
 - **Production memory backend** — Supabase pgvector (known gap; purely additive — `MemoryStore` Protocol and `MemoryConfig` already accommodate it).
 - **`ToolSandbox`** — generated-tool-code safety surface (Phase 3's deferred safety item; relevant for agents that author + run their own tools).
 - **PyPI release pipeline** — `0.1.0` and `0.2.0` are cut in CHANGELOG; not yet published to PyPI.
@@ -375,7 +380,7 @@ Outstanding work:
 ## Known Doc Gaps (to fix when touched)
 
 - `README.md` carries the current elevator pitch.
-- `mkdocs.yml` nav wires all 28 concept docs: `skills` plus four groups; `mkdocs build --strict` is clean.
+- `mkdocs.yml` nav wires all 29 concept docs: `skills` plus four groups; `mkdocs build --strict` is clean.
 - `CHANGELOG.md` cut into `[0.0.1] - 2025-07-21`, `[0.1.0] - 2026-04-24` (Phases 2–5), `[0.2.0] - 2026-04-25` (Waves 1–3), `[0.3.0] - 2026-05-14` (the reconcile pass), `[0.4.0] - 2026-05-14` (the advance pass — preview tier finished into Tier 1), and `[0.8.0] - 2026-05-23` (`orqest.optimization` battery + Tier-2 Docker sandbox + per-user persisted MCP tool library + runtime topology design + dynamic tool spawning + reasoning); fresh `[Unreleased]` for the next ship.
 
 ## Operating Mode
