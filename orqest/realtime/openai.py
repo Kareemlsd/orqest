@@ -201,14 +201,18 @@ class OpenAIRealtime:
             },
         }
 
-    def tool_result(self, call_id: str, output: str) -> list[dict[str, Any]]:
-        return [
+    def tool_result(
+        self, call_id: str, output: str, *, respond: bool = True
+    ) -> list[dict[str, Any]]:
+        events: list[dict[str, Any]] = [
             {
                 "type": "conversation.item.create",
                 "item": {"type": "function_call_output", "call_id": call_id, "output": output},
-            },
-            {"type": "response.create"},
+            }
         ]
+        if respond:
+            events.append({"type": "response.create"})
+        return events
 
     def context_update(self, instructions: str) -> dict[str, Any]:
         return {
@@ -329,6 +333,12 @@ def _tool_call(raw: dict[str, Any]) -> ToolCall:
     )
 
 
+def _item_id(raw: dict[str, Any]) -> str | None:
+    """A speech event's ``item_id``; a missing or odd one mustn't lose the event."""
+    item_id = raw.get("item_id")
+    return item_id if isinstance(item_id, str) and item_id else None
+
+
 def _error(raw: dict[str, Any]) -> ProviderError:
     error = raw.get("error")
     message = error.get("message") if isinstance(error, dict) else None
@@ -349,8 +359,8 @@ _PARSERS: dict[str, Callable[[dict[str, Any]], RealtimeEvent]] = {
         text=r["transcript"], final=True, response_id=r["response_id"]
     ),
     "response.function_call_arguments.done": _tool_call,
-    "input_audio_buffer.speech_started": lambda r: SpeechStarted(),
-    "input_audio_buffer.speech_stopped": lambda r: SpeechStopped(),
+    "input_audio_buffer.speech_started": lambda r: SpeechStarted(item_id=_item_id(r)),
+    "input_audio_buffer.speech_stopped": lambda r: SpeechStopped(item_id=_item_id(r)),
     "output_audio_buffer.stopped": lambda r: PlaybackStopped(response_id=r["response_id"]),
     "output_audio_buffer.cleared": lambda r: PlaybackCleared(response_id=r["response_id"]),
     "response.done": _response_done,

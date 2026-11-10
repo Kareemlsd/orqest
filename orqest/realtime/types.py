@@ -136,11 +136,24 @@ class ToolCall(_Frozen):
 
 
 class SpeechStarted(_Frozen):
+    """The provider heard the user start speaking.
+
+    ``item_id`` is the user item this speech becomes, the same id its
+    ``UserTranscript`` carries, so a transcript can be tied to when its speech
+    began (transcripts arrive late, often after later speech started).
+    ``None`` when the provider didn't say.
+    """
+
     type: Literal["speech_started"] = "speech_started"
+    item_id: str | None = None
 
 
 class SpeechStopped(_Frozen):
+    """The provider heard the user stop speaking; ``item_id`` as for
+    :class:`SpeechStarted`."""
+
     type: Literal["speech_stopped"] = "speech_stopped"
+    item_id: str | None = None
 
 
 class PlaybackStopped(_Frozen):
@@ -248,9 +261,13 @@ class RealtimeProvider(Protocol):
         """The client event that makes the model say exactly ``text``."""
         ...
 
-    def tool_result(self, call_id: str, output: str) -> list[dict[str, Any]]:
-        """The client events that hand a function result back and let the
-        model continue."""
+    def tool_result(
+        self, call_id: str, output: str, *, respond: bool = True
+    ) -> list[dict[str, Any]]:
+        """The client events that hand a function result back and, with
+        ``respond``, let the model continue. ``respond=False`` only records
+        the result: the model says nothing more about it until the next turn
+        (for a result it has already acknowledged)."""
         ...
 
     def context_update(self, instructions: str) -> dict[str, Any]:

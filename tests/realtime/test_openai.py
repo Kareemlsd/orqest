@@ -284,14 +284,12 @@ def test_parse_event_maps_the_provider_events():
             "arguments": '{"zone": "Europe/Amsterdam"}',
         }
     ) == ToolCall(call_id="call_1", name="get_time", arguments={"zone": "Europe/Amsterdam"})
-    assert (
-        p.parse_event({"type": "input_audio_buffer.speech_started", "item_id": "i2"})
-        == SpeechStarted()
-    )
-    assert (
-        p.parse_event({"type": "input_audio_buffer.speech_stopped", "item_id": "i2"})
-        == SpeechStopped()
-    )
+    assert p.parse_event(
+        {"type": "input_audio_buffer.speech_started", "item_id": "i2"}
+    ) == SpeechStarted(item_id="i2")
+    assert p.parse_event(
+        {"type": "input_audio_buffer.speech_stopped", "item_id": "i2"}
+    ) == SpeechStopped(item_id="i2")
     assert p.parse_event(
         {"type": "output_audio_buffer.stopped", "event_id": "e1", "response_id": "r7"}
     ) == PlaybackStopped(response_id="r7")
@@ -483,6 +481,24 @@ def test_tool_result_hands_back_the_output_and_asks_for_a_response():
         },
         {"type": "response.create"},
     ]
+
+
+def test_tool_result_without_a_response_hands_back_the_output_only():
+    events = OpenAIRealtime("sk-x").tool_result("call_1", "Passed.", respond=False)
+    assert events == [
+        {
+            "type": "conversation.item.create",
+            "item": {"type": "function_call_output", "call_id": "call_1", "output": "Passed."},
+        }
+    ]
+
+
+def test_speech_events_without_an_item_id_still_parse():
+    p = OpenAIRealtime("sk-x")
+    assert p.parse_event({"type": "input_audio_buffer.speech_started"}) == SpeechStarted()
+    assert SpeechStarted().item_id is None
+    odd = p.parse_event({"type": "input_audio_buffer.speech_stopped", "item_id": 7})
+    assert odd == SpeechStopped()
 
 
 def test_context_update_replaces_the_instructions():
