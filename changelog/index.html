@@ -1391,6 +1391,8 @@
       
         
       
+        
+      
     
     
     
@@ -1632,6 +1634,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../concepts/realtime/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Realtime Voice
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -1647,6 +1677,8 @@
   
     
     
+      
+        
       
         
       
@@ -2144,6 +2176,34 @@
     
   
     Generative UI
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/realtime/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Realtime
   
 
     
@@ -3236,6 +3296,7 @@ follows <a href="https://semver.org/spec/v2.0.0.html">Semantic Versioning</a>.</
 <h2 id="unreleased">[Unreleased]<a class="headerlink" href="#unreleased" title="Permanent link">&para;</a></h2>
 <h3 id="added">Added<a class="headerlink" href="#added" title="Permanent link">&para;</a></h3>
 <ul>
+<li><strong><code>orqest.realtime</code> — a provider-neutral seam for realtime voice, with an OpenAI adapter.</strong> The browser holds the WebRTC call; the server holds the key. <code>RealtimeProvider</code> (runtime-checkable) has <code>create_client_session(SessionConfig) -&gt; ClientSession</code> (a short-lived secret and the URL the browser posts its SDP offer to), <code>hangup(call_id)</code>, <code>parse_event(raw)</code> (typed <code>RealtimeEvent</code>s: <code>UserTranscript</code>, <code>AssistantTranscript</code>, <code>ToolCall</code>, <code>SpeechStarted</code> and <code>SpeechStopped</code> (each with the <code>item_id</code> its transcript will carry, or <code>None</code>, so a late transcript can be tied to when its speech began), <code>PlaybackStopped</code> and <code>PlaybackCleared</code> (by <code>response_id</code>: the response's audio was played out in full, or dropped because the user talked over it; <code>ResponseDone</code> marks the end of generation, not of playback), <code>ResponseDone</code> with <code>RealtimeUsage</code>, <code>cancelled</code> and <code>line_id</code>, <code>ProviderError</code>; unknown or malformed events give <code>None</code> and never raise), <code>scripted_line(text, line_id=)</code>, <code>tool_result(call_id, output, respond=True)</code> (<code>respond=False</code> hands the result back without asking for another response, for a result the model already acknowledged), <code>context_update</code> and <code>cost_usd</code> (an unknown model raises <code>ValueError</code>). <code>TurnDetection</code> defaults to server VAD (300 ms silence, threshold 0.6, 300 ms prefix). <code>SessionConfig</code> takes optional <code>reasoning_effort</code>, <code>max_output_tokens</code> and <code>noise_reduction</code>, sent only when set. <code>ResponseDone.status</code> is <code>completed</code> / <code>cancelled</code> / <code>failed</code> / <code>incomplete</code> (a missing or unknown provider status reads as <code>incomplete</code>), and odd usage counts read as 0 rather than losing the response's spend. <code>OpenAIRealtime(api_key, http=, ttl_s=60)</code> uses <code>POST /v1/realtime/client_secrets</code> (tracing off; transcription language only when set) and <code>POST /v1/realtime/calls/{id}/hangup</code> (404 counts as closed; call ids are checked), maps <code>server</code>/<code>semantic</code> to <code>server_vad</code>/<code>semantic_vad</code>, and, because OpenAI has no setting that tells a cough from speech, <code>interrupt_on_speech_only</code> raises the server VAD threshold by 0.1. Scripted lines are out-of-band responses (<code>conversation: none</code>, empty input, no tools) with minimal reasoning, carrying <code>line_id</code> in metadata. Prices for <code>gpt-realtime-2.1</code> and <code>gpt-realtime-2.1-mini</code>, checked 2026-11-09. Errors never carry the key. <code>verbatim_match(expected, spoken)</code> checks a transcript against the scripted words, ignoring case, whitespace, punctuation, quotes, dashes, accents and currency symbols and reading numbers 0–100 and clock times as digits or English or Dutch words; decimals and thousands stay as written, a minus sign counts, and it does not guess 12- against 24-hour times. No new dependency. See <code>docs/concepts/realtime.md</code>.</li>
 <li><strong>Context supplied fresh to a wake's prompt.</strong> <code>AssistantRuntime(wake_context=)</code> is an async callback <code>(record, batch) -&gt; dict | None</code>, called once per llm wake before the prompt is built; a dict is rendered as a <code>## Context</code> section after <code>## New messages</code> (<code>render_wake_prompt(context=)</code>). Not stored in any message and not leak-checked. <code>None</code>, an exception, a non-serializable result or a 5 s timeout leaves the section out (warning logs the exception type only) and the wake still runs. Without the callback the prompt is byte-identical. See <code>docs/concepts/assistants.md</code>.</li>
 <li><strong>Daily spend cap across assistants.</strong> <code>AssistantRuntime(spend_cap=SpendCap(daily, price, priority=, reserve=))</code> holds every llm assistant's messages (pending, no attempt counted, like a token-budget hold) once <code>spent &gt;= daily</code>, or, outside <code>priority</code>, once <code>spent &gt;= daily - reserve</code>; they run on the next budget day. Code assistants always run. Runs are charged with the answering model's name (a model or spec name for failed and cancelled runs) through <code>price(model_name, usage)</code>; a raising <code>price</code> is logged at ERROR and charges the rest of the day. Without <code>SpendCap(run_reserve=)</code> every run that starts while money remains can overshoot (up to one run per assistant running at once); with it, the runtime holds <code>run_reserve</code> per run in flight (memory only) and blocks an address when one more run would not fit, so a run overshoots only by its actual cost above the reservation. A failed write raises from <code>charge()</code> but still counts in this process. New: <code>SpendCap</code>, <code>SpendSummary</code>, <code>SPEND_EXHAUSTED</code>, <code>runtime.spend_blocker(address)</code>, <code>await runtime.charge(address, usage, model_name)</code> (for model calls outside an llm wake; adds tokens and spend; safe from a code handler), <code>await runtime.spend_today()</code>, event <code>assistant.spend.exhausted</code> <code>{day, spent, daily, scope}</code> (<code>"background"</code> or <code>"all"</code>, once per scope per day in a process), and an additive <code>spend</code> table. With no cap nothing changes. See <code>docs/concepts/assistants.md</code>.</li>
 <li><strong>Artifact lifecycle over views.</strong> An artifact is a view named <code>art-&lt;artifact_id&gt;</code> plus a row in the new <code>artifacts</code> table, keyed <code>(address, artifact_id)</code> and written in the same transaction as the wake that showed it. LLM assistants get <code>show_artifact(artifact_id, intent, title, a11y_label, root, allowed_actions, expires_in_s, source_refs)</code> (create, or update with version +1) and <code>dismiss_artifact</code>, and a <code>## Your artifacts</code> prompt section; code handlers call <code>ctx.show_artifact</code> / <code>ctx.dismiss_artifact</code>. <code>AssistantRuntime</code> gains <code>list_artifacts(status=)</code>, <code>search_artifacts()</code> (every word in title and intent, NFKC and case folded), <code>pin_artifact(address, id, pinned)</code>, <code>artifact_action(address, id, action, value, *, sender)</code> (sends the owning assistant a <code>ui.action</code> message; refuses an action not in <code>allowed_actions</code> and any action on a frozen artifact) and <code>delete_artifact(address, id)</code> (removes the row, snapshot and view for real: <code>open_db</code> now turns <code>secure_delete</code> on, and the write-ahead log is truncated). Dismissing, expiring or retiring freezes an artifact: its tree is resolved once and kept as a snapshot, its view is removed, and <code>render_view</code> serves the snapshot. In the <code>art-</code> namespace <code>render_view</code> raises <code>UnknownArtifact</code> rather than falling back to raw state, and a freeze with no usable view keeps an empty layout. <code>show_artifact</code> and <code>dismiss_artifact</code> are sequential tools, so a response runs them in order. A pin keeps an artifact from expiring and a model cannot dismiss it; the owner can pin any status. Rollback leaves <code>art-*</code> views alone and <code>publish_view</code> refuses the prefix. Events <code>ui.artifact.show</code> / <code>update</code> / <code>dismiss</code> / <code>expire</code> / <code>pin</code> / <code>delete</code>, each <code>{artifact_id, version, status}</code> (address in <code>agent_name</code>), are emitted after the commit, bounded by <code>run_timeout_s</code>; expiry runs in <code>tick()</code> and <code>run_forever</code> on the injected clock and emits once per artifact, also across restarts. <code>show_artifact</code> runs the leak check for an assistant with a read grant: the tree as in <code>publish_view</code>, plus title, intent, a11y label, source refs and allowed actions. See <code>docs/concepts/generative_ui.md</code>.</li>
